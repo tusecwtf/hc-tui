@@ -4,6 +4,7 @@
 //! and safe `http(s)` URL resolution / opening for `Ctrl+Click`.
 
 use std::collections::BTreeMap;
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -137,24 +138,48 @@ fn unmatched_closer(text: &str, open: char, close: char) -> bool {
 /// without blocking the TUI event loop or leaking stdio into the screen.
 pub(crate) fn open_url(raw: &str) -> Result<(), String> {
     let url = safe_web_url(raw).ok_or_else(|| "unsupported link URL".to_owned())?;
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(not(target_os = "macos"))]
-    let program = "xdg-open";
+    #[cfg(windows)]
+    {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let status = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                1, // SW_SHOWNORMAL
+            )
+        } as isize;
+        if status <= 32 {
+            return Err(format!("ShellExecuteW failed ({status})"));
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "macos")]
+        let program = "open";
+        #[cfg(not(target_os = "macos"))]
+        let program = "xdg-open";
 
-    let mut child = Command::new(program)
-        .arg(&url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| format!("{program}: {err}"))?;
-    // Reap the launcher child off-thread so repeated clicks never leave
-    // zombie processes behind.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+        let mut child = Command::new(program)
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("{program}: {err}"))?;
+        // Reap the launcher child off-thread so repeated clicks never leave
+        // zombie processes behind.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
 }
 
 /// Screen-space OSC 8 hyperlink table for one composed frame.

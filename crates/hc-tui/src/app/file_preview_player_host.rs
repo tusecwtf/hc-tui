@@ -2,16 +2,23 @@
 //! macOS `afplay`). Always compiled so clippy and cross-platform builds verify
 //! it, while tests inject a silent stub spawner.
 
+#[cfg(not(windows))]
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(windows)]
+use std::io::Read;
+#[cfg(not(windows))]
 use std::path::PathBuf;
-use std::process::{Child, ChildStderr, Command, Stdio};
+use std::process::{Child, ChildStderr};
+#[cfg(not(windows))]
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::file_preview_player::{
-    AudioPlayerHandle, FinishedHandle, PlaybackPoll, PlaybackRequest, build_wav_header,
-    pcm_slice_range,
+    AudioPlayerHandle, FinishedHandle, PlaybackPoll, PlaybackRequest, pcm_slice_range,
 };
+#[cfg(not(windows))]
+use super::file_preview_player::build_wav_header;
 
 #[cfg_attr(test, allow(dead_code))]
 pub(super) fn spawn_host_audio_player(
@@ -21,11 +28,16 @@ pub(super) fn spawn_host_audio_player(
     if remaining == 0 {
         return Ok(Box::new(FinishedHandle));
     }
+    #[cfg(windows)]
+    {
+        let _ = offset;
+        Err("Audio preview playback is not supported on Windows yet".into())
+    }
     #[cfg(target_os = "macos")]
     {
         spawn_macos_afplay(&req, offset, remaining)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
         spawn_stdin_wav_player(&req, offset, remaining)
     }
@@ -136,7 +148,7 @@ fn spawn_macos_afplay(
     }))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 #[cfg_attr(test, allow(dead_code))]
 fn spawn_stdin_wav_player(
     req: &PlaybackRequest,
@@ -207,7 +219,7 @@ fn spawn_stdin_wav_player(
     }))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 #[cfg_attr(test, allow(dead_code))]
 fn detect_stdin_wav_player() -> Option<(&'static str, PathBuf, &'static [&'static str])> {
     if pipewire_socket_present()
@@ -233,7 +245,7 @@ fn detect_stdin_wav_player() -> Option<(&'static str, PathBuf, &'static [&'stati
     None
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 #[cfg_attr(test, allow(dead_code))]
 fn pipewire_socket_present() -> bool {
     if std::env::var_os("PIPEWIRE_REMOTE").is_some() {
@@ -244,6 +256,7 @@ fn pipewire_socket_present() -> bool {
         .is_some_and(|dir| dir.join("pipewire-0").exists())
 }
 
+#[cfg(not(windows))]
 #[cfg_attr(test, allow(dead_code))]
 fn find_in_path(program: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
@@ -263,10 +276,4 @@ fn is_executable_file(path: &std::path::Path) -> bool {
     std::fs::metadata(path)
         .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
         .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-#[cfg_attr(test, allow(dead_code))]
-fn is_executable_file(path: &std::path::Path) -> bool {
-    path.is_file()
 }

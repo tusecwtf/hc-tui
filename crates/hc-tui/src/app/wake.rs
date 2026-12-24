@@ -7,6 +7,8 @@ use super::*;
 use std::time::Duration;
 use tokio::sync::mpsc::error::TryRecvError;
 
+/// Bounded consecutive drag events collapsed per loop turn for chrome/selection drags.
+const DRAG_COALESCE_LIMIT: usize = 256;
 /// Bounded consecutive mouse-motion/wheel batch per loop turn.
 const INPUT_BATCH_LIMIT: usize = 32;
 const INPUT_BATCH_BUDGET: Duration = Duration::from_millis(1);
@@ -22,6 +24,19 @@ pub(super) struct InputBatch {
     pub dirty: bool,
     pub serviced_pane: bool,
     pub yield_after: bool,
+    pub lightweight_mouse: bool,
+}
+
+pub(super) fn is_coalescable_drag(first: &UiEvent, next: &UiEvent) -> bool {
+    matches!(
+        (first, next),
+        (UiEvent::Mouse(a), UiEvent::Mouse(b))
+            if a.mods == b.mods
+                && matches!(
+                    (a.kind, b.kind),
+                    (input::MouseEventKind::Drag(b1), input::MouseEventKind::Drag(b2)) if b1 == b2
+                )
+    )
 }
 
 pub(super) fn is_batchable_mouse(ev: &UiEvent) -> bool {
@@ -166,6 +181,7 @@ impl App {
             .chain(self.image_read.as_ref().map(|read| read.deadline))
             .chain(self.install_tick_deadline())
             .chain(self.audio_preview_deadline())
+            .chain(self.interactive_timer.deadline())
             .min()
     }
 
@@ -208,13 +224,60 @@ impl App {
         pane_open: &mut bool,
         consecutive_mouse_turns: &mut u8,
     ) -> InputBatch {
+        let is_drag = matches!(
+            &first,
+            UiEvent::Mouse(m) if matches!(m.kind, input::MouseEventKind::Drag(_))
+        );
+        let is_move = matches!(
+            &first,
+            UiEvent::Mouse(m) if m.kind == input::MouseEventKind::Moved
+        );
         let batchable = is_batchable_mouse(&first);
         let focused_before = self.focused.clone();
+        let mode_before = self.mode.clone();
         let start = Instant::now();
         let mut count = 1usize;
-        let mut dirty = self.on_input(first, self.area.0);
         let mut hit_budget = false;
-        if batchable && self.focused == focused_before && self.can_batch_mouse() {
+        let mut dirty;
+        let mut lightweight_mouse = false;
+        let mut mouse_turn = batchable || is_drag;
+
+        if is_drag
+            && (self.chrome_drag.is_some()
+                || self.tab_press.is_some()
+                || self.active_selection_pane().is_some())
+        {
+            // Collapse consecutive same-button/mod drags to the latest coordinate
+            // so chrome/split/scrollbar/selection dragging never lags behind a backlog.
+            let mut latest = first;
+            while count < DRAG_COALESCE_LIMIT {
+                match events.try_recv() {
+                    Ok(next) => {
+                        if is_coalescable_drag(&latest, &next) {
+                            latest = next;
+                            count += 1;
+                        } else {
+                            *pending = Some(next);
+                            break;
+                        }
+                    }
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+                }
+            }
+            dirty = self.on_input(latest, self.area.0);
+            lightweight_mouse = self.focused == focused_before
+                && self.mode == mode_before
+                && (self.chrome_drag.is_some() || self.active_selection_pane().is_some());
+        } else if is_drag && self.pane_mouse_gesture.is_some() {
+            let drag_key = match &first {
+                UiEvent::Mouse(m) => Some((m.kind, m.mods)),
+                _ => None,
+            };
+            let mut prev_pos = match &first {
+                UiEvent::Mouse(m) => Some((m.col, m.row, m.mods)),
+                _ => None,
+            };
+            dirty = self.on_input(first, self.area.0);
             while count < INPUT_BATCH_LIMIT {
                 if start.elapsed() >= INPUT_BATCH_BUDGET {
                     hit_budget = true;
@@ -225,21 +288,70 @@ impl App {
                 }
                 match events.try_recv() {
                     Ok(next) => {
-                        if !is_batchable_mouse(&next) {
+                        let same_drag = matches!(
+                            (&drag_key, &next),
+                            (Some((k, mods)), UiEvent::Mouse(m)) if m.kind == *k && m.mods == *mods
+                        );
+                        if !same_drag {
                             *pending = Some(next);
                             break;
                         }
+                        if let UiEvent::Mouse(m) = &next {
+                            let pos = (m.col, m.row, m.mods);
+                            if prev_pos == Some(pos) {
+                                count += 1;
+                                continue;
+                            }
+                            prev_pos = Some(pos);
+                        }
                         dirty |= self.on_input(next, self.area.0);
                         count += 1;
-                        if self.focused != focused_before || !self.can_batch_mouse() {
+                        if self.focused != focused_before || self.pane_mouse_gesture.is_none() {
                             break;
                         }
                     }
                     Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
                 }
             }
+        } else {
+            let mut saw_non_move = !is_move;
+            dirty = self.on_input(first, self.area.0);
+            if batchable && self.focused == focused_before && self.can_batch_mouse() {
+                while count < INPUT_BATCH_LIMIT {
+                    if start.elapsed() >= INPUT_BATCH_BUDGET {
+                        hit_budget = true;
+                        break;
+                    }
+                    if wake.is_some_and(|due| Instant::now() >= due) {
+                        break;
+                    }
+                    match events.try_recv() {
+                        Ok(next) => {
+                            if !is_batchable_mouse(&next) {
+                                *pending = Some(next);
+                                break;
+                            }
+                            if !matches!(
+                                &next,
+                                UiEvent::Mouse(m) if m.kind == input::MouseEventKind::Moved
+                            ) {
+                                saw_non_move = true;
+                            }
+                            dirty |= self.on_input(next, self.area.0);
+                            count += 1;
+                            if self.focused != focused_before || !self.can_batch_mouse() {
+                                break;
+                            }
+                        }
+                        Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+                    }
+                }
+            }
+            lightweight_mouse =
+                !saw_non_move && self.focused == focused_before && self.mode == mode_before;
+            mouse_turn = batchable;
         }
-        if batchable {
+        if mouse_turn {
             *consecutive_mouse_turns = consecutive_mouse_turns.saturating_add(1);
         } else {
             *consecutive_mouse_turns = 0;
@@ -260,6 +372,7 @@ impl App {
             dirty,
             serviced_pane,
             yield_after: sustained,
+            lightweight_mouse,
         }
     }
 
@@ -332,6 +445,7 @@ impl App {
         wake: Option<Instant>,
         arm_dirty: bool,
         serviced_pane: bool,
+        lightweight_mouse: bool,
     ) {
         let now = Instant::now();
         let mut dirty = arm_dirty;
@@ -375,14 +489,31 @@ impl App {
             self.drain_bells();
             dirty |= self.drain_clipboard_writes();
         }
-        if kind.shares() {
+        if kind.shares() && !lightweight_mouse {
             self.share_seen();
         }
-        if kind.title() {
+        if kind.title() && !lightweight_mouse {
             self.update_window_title();
         }
+        let active_drag_or_selection = self.chrome_drag.is_some()
+            || self.tab_press.is_some()
+            || self.pane_mouse_gesture.is_some()
+            || self.active_selection_pane().is_some();
+        let interactive_active =
+            (matches!(kind, WakeKind::Input) && !lightweight_mouse) || active_drag_or_selection;
+        if interactive_active {
+            self.interactive_timer.touch(now);
+        } else if deadline_due {
+            self.interactive_timer.expire(now);
+        }
         if dirty {
-            self.sched.mark_dirty(now);
+            if interactive_active
+                || (matches!(kind, WakeKind::Pane) && self.interactive_timer.is_active(now))
+            {
+                self.sched.mark_dirty(now);
+            } else {
+                self.sched.mark_background_dirty(now);
+            }
         }
     }
 
@@ -390,8 +521,13 @@ impl App {
     /// on input/view turns (or the first pass that seeds the pre-loop
     /// `on_view`), never on pane/reply/seen/deadline wakes; keyboard
     /// and pixel-mouse modes track everything but idle/seen wakes.
-    pub(super) fn post_draw_sync(&mut self, kind: WakeKind, need_pane_sync: &mut bool) {
-        if *need_pane_sync || kind.retargets() {
+    pub(super) fn post_draw_sync(
+        &mut self,
+        kind: WakeKind,
+        need_pane_sync: &mut bool,
+        lightweight_mouse: bool,
+    ) {
+        if *need_pane_sync || (kind.retargets() && !lightweight_mouse) {
             self.sync_target();
             self.sync_observers();
             *need_pane_sync = false;

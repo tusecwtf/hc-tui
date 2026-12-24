@@ -4,6 +4,10 @@ use hc_tui::cli::{Action, Options, SKILL, help_text, parse, run_options, upgrade
 use hc_tui::restart::exec_installed;
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if let Some(code) = hc_tui::clipboard::windows::maybe_run_worker() {
+        return code;
+    }
     match parse(std::env::args().skip(1)) {
         Ok(Action::Help) => {
             println!("{}", help_text());

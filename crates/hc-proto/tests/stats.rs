@@ -2,6 +2,8 @@
 //! connection counts once it is established, and each establishment after
 //! the first is a reconnect. Scratch sockets only; nothing touches a core.
 
+#![cfg(unix)]
+
 mod common;
 
 use std::sync::Arc;

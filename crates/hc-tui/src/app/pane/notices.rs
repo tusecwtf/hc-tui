@@ -12,7 +12,7 @@ impl Pane {
     // allocation. Comparing against `allocated` (rather than `registered_grid`)
     // surfaces mismatches even when local geometry updated passively, while
     // suppressing transient warnings while an authorized resize is queued.
-    pub(super) fn has_size_mismatch(&self) -> bool {
+    pub(crate) fn has_size_mismatch(&self) -> bool {
         matches!(&self.state, State::Live(live)
             if live.spec.role == Role::Active
                 && !live.resize_echoes.waiting()

@@ -2,15 +2,24 @@
 //! One input owner with lossless backpressure and cancellable waits.
 
 mod control;
+#[cfg(any(windows, test))]
+mod windows_translate;
+#[cfg(unix)]
 mod worker;
+#[cfg(windows)]
+mod worker_windows;
 
+#[cfg(unix)]
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+#[cfg(unix)]
 use signal_hook::iterator::Signals;
 use tokio::sync::mpsc;
 
@@ -67,6 +76,7 @@ impl Drop for Reader {
     }
 }
 
+#[cfg(unix)]
 pub fn spawn_reader(
     capacity: usize,
     mouse_capture: bool,
@@ -85,6 +95,53 @@ pub fn spawn_reader(
     )
 }
 
+#[cfg(windows)]
+pub fn spawn_reader(
+    capacity: usize,
+    mouse_capture: bool,
+    queries_pending: bool,
+    cell_size_pending: bool,
+    probe: Arc<crate::app::Probe>,
+) -> io::Result<Reader> {
+    if capacity == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "zero input capacity",
+        ));
+    }
+    let (ui_tx, ui) = mpsc::channel(capacity);
+    let (reply_tx, replies) = mpsc::channel(capacity);
+    let wake = control::WakeEvent::new()?;
+    let control = Arc::new(Control::new(wake, cell_size_pending, mouse_capture));
+    let mut reader = Reader {
+        ui,
+        replies,
+        control,
+        input: None,
+        signals: None,
+    };
+    let worker_control = reader.control.clone();
+    let settings = worker_windows::Settings {
+        mouse_capture,
+        queries_pending,
+        cell_size_pending,
+        probe,
+    };
+    reader.input = Some(
+        std::thread::Builder::new()
+            .name("hc-raw-input".into())
+            .spawn(move || {
+                if let Err(error) = worker_windows::run(&worker_control, ui_tx, reply_tx, settings)
+                {
+                    worker_control.fail(error);
+                }
+                worker_control.stop();
+            })?,
+    );
+    Ok(reader)
+}
+
+#[cfg(unix)]
 fn spawn_from(
     input: File,
     capacity: usize,
@@ -109,6 +166,7 @@ fn spawn_from(
         wake_write,
         signals.handle(),
         cell_size_pending,
+        mouse_capture,
     ));
     let input = Arc::new(input);
     let mut reader = Reader {
@@ -165,12 +223,14 @@ fn spawn_from(
 /// The `TIOC*WINSZ` ioctl requests: `libc` names them on Linux and the
 /// BSDs but not on Apple targets, where the values are the fixed Darwin
 /// ABI (`sys/ttycom.h`).
+#[cfg(unix)]
 #[cfg(target_os = "macos")]
 mod winsz {
     pub const TIOCGWINSZ: libc::c_ulong = 0x4008_7468;
     #[cfg(test)]
     pub const TIOCSWINSZ: libc::c_ulong = 0x8008_7467;
 }
+#[cfg(unix)]
 #[cfg(not(target_os = "macos"))]
 mod winsz {
     pub use libc::TIOCGWINSZ;
@@ -178,6 +238,7 @@ mod winsz {
     pub use libc::TIOCSWINSZ;
 }
 
+#[cfg(unix)]
 fn terminal_size(fd: std::os::fd::RawFd) -> Option<(u16, u16)> {
     let mut size = std::mem::MaybeUninit::<libc::winsize>::zeroed();
     // SAFETY: this descriptor stays owned by Arc<File>, and TIOCGWINSZ
@@ -190,5 +251,5 @@ fn terminal_size(fd: std::os::fd::RawFd) -> Option<(u16, u16)> {
     (size.ws_col > 0 && size.ws_row > 0).then_some((size.ws_col, size.ws_row))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

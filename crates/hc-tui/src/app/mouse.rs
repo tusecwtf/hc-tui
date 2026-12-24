@@ -37,7 +37,7 @@ pub(crate) enum ChromeDrag {
         hit: Box<super::layout_mouse::SplitHit>,
         edit: Box<crate::operations::Edit>,
         grab: i32,
-        last: Option<Instant>,
+        preview_ratio: Option<f32>,
         core: String,
     },
     SidebarWidth,

@@ -10,7 +10,7 @@ pub mod app;
 pub mod chrome;
 pub mod cli;
 mod cli_endpoint;
-mod clipboard;
+pub mod clipboard;
 mod clipdrop;
 pub mod config;
 pub(crate) mod copy_buffer;
@@ -31,7 +31,6 @@ pub(crate) mod install_source;
 pub mod raw_events;
 pub mod raw_frames;
 pub mod raw_input;
-#[cfg(unix)]
 pub mod reader;
 pub mod selection;
 pub mod sidebar;

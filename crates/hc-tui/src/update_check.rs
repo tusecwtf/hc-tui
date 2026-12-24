@@ -111,13 +111,14 @@ async fn check(
 /// component is the release tag. `-f` makes any HTTP failure a nonzero
 /// exit; every failure mode returns `None` — the check is silent.
 async fn fetch_latest_tag() -> Option<String> {
+    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let output = tokio::time::timeout(
         FETCH_TIMEOUT,
         tokio::process::Command::new("curl")
             .args([
                 "-fsSIL",
                 "-o",
-                "/dev/null",
+                null_device,
                 "-w",
                 "%{url_effective}",
                 "--connect-timeout",
@@ -152,8 +153,9 @@ fn fresh_cached_tag(state: &crate::update_state::UpdateCheckState) -> Option<Str
 }
 
 /// `$XDG_STATE_HOME/hc-tui/update-check.json`, falling back to
-/// `~/.local/state` — `None` when neither root is set (the check still
-/// runs; it just doesn't persist).
+/// `~/.local/state`, then Windows `%LOCALAPPDATA%` /
+/// `%USERPROFILE%\.local\state` — `None` when no root is set (the
+/// check still runs; it just doesn't persist).
 fn cache_path(env: &Env) -> Option<PathBuf> {
     let root = env
         .get(OsStr::new("XDG_STATE_HOME"))
@@ -161,6 +163,16 @@ fn cache_path(env: &Env) -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| {
             env.get(OsStr::new("HOME"))
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/state"))
+        })
+        .or_else(|| {
+            env.get(OsStr::new("LOCALAPPDATA"))
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            env.get(OsStr::new("USERPROFILE"))
                 .filter(|v| !v.is_empty())
                 .map(|home| PathBuf::from(home).join(".local/state"))
         })?;
@@ -330,6 +342,19 @@ mod tests {
         assert_eq!(
             cache_path(&env),
             Some(PathBuf::from("/home/.local/state/hc-tui/update-check.json"))
+        );
+        let env = env_with(&[
+            ("LOCALAPPDATA", "/localappdata"),
+            ("USERPROFILE", "/profile"),
+        ]);
+        assert_eq!(
+            cache_path(&env),
+            Some(PathBuf::from("/localappdata/hc-tui/update-check.json"))
+        );
+        let env = env_with(&[("USERPROFILE", "/profile")]);
+        assert_eq!(
+            cache_path(&env),
+            Some(PathBuf::from("/profile/.local/state/hc-tui/update-check.json"))
         );
         assert_eq!(cache_path(&env_with(&[])), None);
     }

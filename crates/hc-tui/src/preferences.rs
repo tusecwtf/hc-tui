@@ -88,14 +88,25 @@ pub struct ClientChromePreferences {
     pub collapsed_endpoints: Vec<String>,
 }
 
-/// The resolved state root: `$XDG_STATE_HOME`, else `~/.local/state` —
-/// the same root `update_check`'s cache resolves.
+/// The resolved state root: `$XDG_STATE_HOME`, else `~/.local/state`,
+/// else Windows `%LOCALAPPDATA%` / `%USERPROFILE%\.local\state` — the
+/// same root `update_check`'s cache resolves.
 fn state_root(env: &Env) -> Option<PathBuf> {
     env.get(OsStr::new("XDG_STATE_HOME"))
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             env.get(OsStr::new("HOME"))
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/state"))
+        })
+        .or_else(|| {
+            env.get(OsStr::new("LOCALAPPDATA"))
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            env.get(OsStr::new("USERPROFILE"))
                 .filter(|v| !v.is_empty())
                 .map(|home| PathBuf::from(home).join(".local/state"))
         })

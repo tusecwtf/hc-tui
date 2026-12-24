@@ -181,3 +181,75 @@ fn floating_terminals_keep_their_foreign_tab_membership() {
     assert_eq!(spaces.len(), 1);
     assert_eq!(spaces[0].tabs[0].root.terminals(), ["t1", "t2"]);
 }
+
+#[test]
+fn windows_paths_use_last_directory_component_for_labels_and_jobs() {
+    assert_eq!(super::reader::basename_for_test(r"C:\Users\alice"), "alice");
+    assert_eq!(super::reader::basename_for_test(r"C:\Users\alice\"), "alice");
+    assert_eq!(
+        super::reader::basename_for_test(r"D:\work\demo\proj-a\"),
+        "proj-a"
+    );
+    assert_eq!(super::reader::basename_for_test(r"C:\"), "C:");
+
+    assert_eq!(
+        crate::app::creation::suggested_name(r"C:\Users\alice\"),
+        "alice"
+    );
+    assert_eq!(
+        crate::app::creation::suggested_name(r"D:\work\demo\proj-a\"),
+        "proj-a"
+    );
+    assert!(crate::workspace_branch::at_home(
+        r"C:\Users\alice\",
+        r"C:\Users\alice"
+    ));
+
+    let mut term = crate::sidebar::fixture::term("t1");
+    term.cwd = r"C:\Users\alice".into();
+    assert_eq!(crate::project::space_of(&term).1, "alice");
+
+    let mut fg_term = crate::sidebar::fixture::term("t2");
+    fg_term.cwd = r"D:\work\demo\proj-a\".into();
+    fg_term.foreground = Some(hc_proto::terminal::Foreground {
+        pid: 42,
+        name: "pwsh.exe".into(),
+        argv: vec![r"C:\Program Files\PowerShell\7\pwsh.exe".into()],
+        cwd: r"D:\work\demo\proj-a\".into(),
+    });
+    fg_term
+        .labels
+        .insert("herdr.space".into(), "a5babd5581185712b11d2c8f24aba221".into());
+    fg_term
+        .labels
+        .insert("herdr.tab".into(), "c6195323c9aa19cd85f372ce965448f4".into());
+    let doc = json!({
+        "spaces": [{
+            "id": "spe96e138746b3a8dc776f949d9b3b3f2f",
+            "folder": r"C:\Users\alice\",
+            "tabs": [{
+                "id": "tb016b0a64634cbde50d28e33bd3f10eb3",
+                "root": {"type": "block", "content": {"terminal": "t1"}}
+            }]
+        }]
+    });
+    let spaces = read(&[&term, &fg_term], &doc, None);
+    let app_space = spaces.iter().find(|s| s.from_app).expect("app space");
+    assert_eq!(app_space.name, "alice");
+    let cwd_space = spaces.iter().find(|s| !s.from_app).expect("cwd space");
+    assert_eq!(cwd_space.name, "a5babd5581185712b11d2c8f24aba221");
+
+    let snap = crate::project::endpoint_snapshot(&[&term, &fg_term], Some("t2"), 1, 1);
+    let fg_ws = snap
+        .workspaces
+        .iter()
+        .find(|w| w.workspace_id.contains("a5babd5581185712b11d2c8f24aba221"))
+        .expect("fg workspace");
+    assert_eq!(fg_ws.label, "proj-a");
+    let fg_tab = snap
+        .tabs
+        .iter()
+        .find(|t| t.tab_id.contains("c6195323c9aa19cd85f372ce965448f4"))
+        .expect("fg tab");
+    assert_eq!(fg_tab.label, "pwsh.exe");
+}

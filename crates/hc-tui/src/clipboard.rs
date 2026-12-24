@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::thread;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Instant;
@@ -24,7 +24,7 @@ pub(crate) const MAX_CLIPBOARD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 /// About how long one clipboard read may run before its owner is
 /// declared hung. Kept a named constant so tests can shrink it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 const READER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One image read off the local clipboard or a dropped file.
@@ -97,7 +97,11 @@ pub(crate) fn read_clipboard_image() -> ClipboardRead {
     {
         read_macos_clipboard_image(&ClipboardEnv::current(), READER_TIMEOUT)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::read(READER_TIMEOUT)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         ClipboardRead::Unavailable("This platform has no clipboard image reader")
     }
@@ -288,6 +292,9 @@ pub(crate) fn bytes_match_image_signature(extension: &str, bytes: &[u8]) -> bool
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 #[cfg(target_os = "linux")]
 fn read_linux_clipboard_image(env: &ClipboardEnv, timeout: Duration) -> ClipboardRead {

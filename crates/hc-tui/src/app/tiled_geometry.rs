@@ -55,7 +55,12 @@ impl App {
         // member before the CAS lands — a transient un-zoomed split that
         // must not resize panes the confirmed layout will cover. Geometry
         // still draws; size claims wait for the write to settle.
-        let settling = self.pending_actions > 0;
+        let dragging_geometry = matches!(
+            self.chrome_drag,
+            Some(super::mouse::ChromeDrag::SidebarWidth)
+                | Some(super::mouse::ChromeDrag::PaneSplit { .. })
+        );
+        let settling = self.pending_actions > 0 || dragging_geometry;
         self.sizing
             .sync_ownership(&self.pane, &self.size_leases, &self.view);
         for info in infos {
@@ -72,6 +77,7 @@ impl App {
                 tile_grid,
                 settling,
                 &self.view,
+                self.shell.auto_claim_size,
             );
             if info.is_focused && !settling {
                 self.pane.allocate(cols, rows, alloc_intent);

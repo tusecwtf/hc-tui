@@ -10,13 +10,17 @@ use std::io;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(unix, test))]
 use std::time::Duration;
 
 use hc_proto::endpoint::{Endpoint, Env, Local};
 use tokio::sync::oneshot;
 
 /// The official core installer, quoted in the missing-`hc` notice.
+#[cfg(not(windows))]
 const INSTALL_URL: &str = "https://releases.herdr.dev/core/install.sh";
+#[cfg(windows)]
+const INSTALL_URL: &str = "https://releases.herdr.dev/core/install.ps1";
 
 /// A notice for the app to show: title and body.
 pub type Notice = (String, String);
@@ -90,10 +94,11 @@ async fn start(local: &Local, hc: &OsStr) -> Option<Notice> {
     let child = match command.spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Some((
-                "hc isn't installed".into(),
-                format!("install it: curl -fsSL {INSTALL_URL} | sh"),
-            ));
+            #[cfg(windows)]
+            let body = format!("install it: powershell -c \"irm {INSTALL_URL} | iex\"");
+            #[cfg(not(windows))]
+            let body = format!("install it: curl -fsSL {INSTALL_URL} | sh");
+            return Some(("hc isn't installed".into(), body));
         }
         Err(e) => return Some(("Core start failed".into(), format!("hc server start: {e}"))),
     };
@@ -141,9 +146,15 @@ async fn socket_connect(socket: &Path) -> io::Result<()> {
     }
 }
 
-/// The Unix-socket probe is the whole point; off Unix there is no
-/// local socket to start a core behind.
-#[cfg(not(unix))]
+/// On Windows, probe the named pipe directly without invoking any launcher.
+#[cfg(windows)]
+async fn socket_connect(socket: &Path) -> io::Result<()> {
+    tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(socket)
+        .map(|_| ())
+}
+
+#[cfg(not(any(unix, windows)))]
 async fn socket_connect(_socket: &Path) -> io::Result<()> {
     Ok(())
 }
@@ -301,6 +312,7 @@ mod tests {
     }
 
     /// A listening socket answers: the probe sees it and nothing runs.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_answering_socket_starts_nothing() {
         let scratch = Scratch::new();
@@ -312,6 +324,7 @@ mod tests {
     /// Missing and refused sockets are both dead ends a fresh core
     /// fixes: a socket left behind with nothing listening refuses
     /// connects.
+    #[cfg(unix)]
     #[tokio::test]
     async fn missing_or_refused_sockets_are_dead() {
         let scratch = Scratch::new();

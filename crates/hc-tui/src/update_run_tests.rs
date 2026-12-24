@@ -59,6 +59,7 @@ async fn output_streams_and_the_exit_code_follows() {
     assert_eq!(exit, Some(Some(3)));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn sigterm_reaches_every_process_in_the_group() {
     let (tx, mut rx) = mpsc::channel(16);
@@ -85,6 +86,7 @@ async fn sigterm_reaches_every_process_in_the_group() {
     assert_eq!(exit, None, "the shell died from a signal, not a status");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_group_that_survives_the_grace_period_is_killed() {
     let signals = std::sync::Mutex::new(Vec::new());
@@ -111,6 +113,7 @@ async fn a_group_that_survives_the_grace_period_is_killed() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_version_probe_reads_the_binary_and_a_failure_is_none() {
     use std::os::unix::fs::PermissionsExt;

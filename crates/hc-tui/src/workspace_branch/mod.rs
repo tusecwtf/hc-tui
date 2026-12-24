@@ -92,7 +92,7 @@ pub(crate) fn folder(term: &Terminal) -> Option<&str> {
 /// branch for a local terminal there (`folder_info`), so a home kept
 /// under Git (dotfiles) does not label every new shell with its branch.
 pub(crate) fn at_home(cwd: &str, home: &str) -> bool {
-    cwd.trim_end_matches('/') == home.trim_end_matches('/')
+    cwd.trim_end_matches(['/', '\\']) == home.trim_end_matches(['/', '\\'])
 }
 
 /// A live terminal without the core's own repository observation. A
@@ -169,15 +169,21 @@ impl Answer {
 /// Repository display name from `--git-common-dir` (matches herdr-app's `repoName`).
 fn repo_name_from_common_dir(common: &str) -> String {
     fn base(path: &str) -> &str {
-        path.rsplit('/').next().unwrap_or(path)
+        path.rsplit(['/', '\\']).next().unwrap_or(path)
     }
-    let trimmed = common.trim_end_matches('/');
-    if let Some(prefix) = trimmed.strip_suffix("/.git") {
+    let trimmed = common.trim_end_matches(['/', '\\']);
+    if let Some(prefix) = trimmed
+        .strip_suffix("/.git")
+        .or_else(|| trimmed.strip_suffix("\\.git"))
+    {
         return base(prefix).to_owned();
     }
     let own = base(trimmed);
     if own == ".bare" {
-        let parent = trimmed.strip_suffix("/.bare").unwrap_or(trimmed);
+        let parent = trimmed
+            .strip_suffix("/.bare")
+            .or_else(|| trimmed.strip_suffix("\\.bare"))
+            .unwrap_or(trimmed);
         return base(parent).to_owned();
     }
     own.strip_suffix(".git").unwrap_or(own).to_owned()

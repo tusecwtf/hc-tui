@@ -274,13 +274,15 @@ impl SizingState {
     }
 
     /// Consumes the pending focus intent for an active-pane retarget.
-    /// Claims only when `target` is newly created/authorized or was already
-    /// locally size-owned during a deliberate local switch.
+    /// Claims when `target` is newly created/authorized, already locally
+    /// size-owned during a deliberate local switch, or when `auto_claim` is
+    /// enabled for classic single-user behavior.
     pub(super) fn take_active_open_intent(
         &mut self,
         target: Option<&str>,
         alloc: (u16, u16),
         view: &View,
+        auto_claim: bool,
     ) -> OpenIntent {
         let local_switch = std::mem::replace(&mut self.local_focus_switch, true);
         let Some(target) = target else {
@@ -288,7 +290,10 @@ impl SizingState {
         };
         let authorized = self.claim_next.remove(target);
         let owned = self.owned.contains_key(target);
-        if authorized || (local_switch && owned) {
+        if authorized || (local_switch && (owned || auto_claim)) {
+            if local_switch && auto_claim {
+                self.local_layout_geometry = true;
+            }
             self.record_claimed(target, alloc, view);
             OpenIntent::LOCAL
         } else {
@@ -310,6 +315,7 @@ impl SizingState {
         tile_grid: (u16, u16),
         settling: bool,
         view: &View,
+        auto_claim: bool,
     ) -> (SizeIntent, OpenIntent) {
         if settling {
             return (SizeIntent::Passive, OpenIntent::PASSIVE);
@@ -322,7 +328,7 @@ impl SizingState {
         let claim = self.local_layout_geometry
             || authorized
             || gutter_change
-            || (self.local_geometry && self.owned.contains_key(id));
+            || (self.local_geometry && (self.owned.contains_key(id) || auto_claim));
         if claim {
             self.record_claimed_tile(id, alloc, tile_grid, view);
             (SizeIntent::Claim, OpenIntent::LOCAL)
@@ -369,6 +375,6 @@ impl App {
         self.sizing
             .sync_ownership(&self.pane, &self.size_leases, &self.view);
         self.sizing
-            .take_active_open_intent(target, alloc, &self.view)
+            .take_active_open_intent(target, alloc, &self.view, self.shell.auto_claim_size)
     }
 }

@@ -983,3 +983,173 @@ async fn closing_locally_owned_split_via_shell_exit_expands_owned_sibling_withou
         "remote close fallback must remain passive"
     );
 }
+
+#[tokio::test]
+async fn auto_claim_size_claims_on_startup_focus_gain_and_tab_switch_without_ping_pong() {
+    let (mut app, mut requests) = test_app(vec![
+        make_term("t1", "tab1", 1, 150, 45),
+        make_term("t2", "tab2", 2, 160, 50),
+    ]);
+    app.shell.auto_claim_size = true;
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+    // 1. Startup claims size immediately without showing a "Terminal size" banner.
+    app.focused = Some("t1".into());
+    app.refresh_projection();
+    app.sync_target();
+    let (mut active, params) = serve_until(&mut requests, &app, "t1", false).await;
+    assert!(
+        !params.resumed,
+        "auto_claim_size must claim PTY size on startup"
+    );
+    let startup_alloc = (params.cols, params.rows);
+    active
+        .send_stream(CH, Kind::Data, b"\x1b[?9001lready")
+        .await;
+    while !app.pane.has_fresh_paint() {
+        drive_one(&mut app).await;
+    }
+    draw_now(&mut app, &mut term);
+    drain_events(&mut app).await;
+    let startup_resize = read_kind(&mut active, Kind::Resize).await;
+    assert_eq!(
+        (
+            u16::from_le_bytes([startup_resize.payload[0], startup_resize.payload[1]]),
+            u16::from_le_bytes([startup_resize.payload[2], startup_resize.payload[3]])
+        ),
+        startup_alloc
+    );
+    let mut startup_echo = Vec::with_capacity(4);
+    startup_echo.extend_from_slice(&startup_alloc.0.to_le_bytes());
+    startup_echo.extend_from_slice(&startup_alloc.1.to_le_bytes());
+    active.send_stream(CH, Kind::Resize, &startup_echo).await;
+    drive_one(&mut app).await;
+    drain_events(&mut app).await;
+    // Drain any initial startup Focus/Facts frames before checking foreign-resize silence.
+    while matches!(
+        timeout(std::time::Duration::from_millis(20), active.try_read_frame()).await,
+        Ok(Some(_))
+    ) {}
+    assert!(app.sizing.owns("t1"));
+    assert!(app.pane.notice().is_none());
+
+    // 2. Foreign resize (e.g. phone/other PC taking over) must NOT trigger ping-pong.
+    let mut foreign = Vec::with_capacity(4);
+    foreign.extend_from_slice(&90u16.to_le_bytes());
+    foreign.extend_from_slice(&28u16.to_le_bytes());
+    active.send_stream(CH, Kind::Resize, &foreign).await;
+    while app.pane.notice().is_none() {
+        drive_one(&mut app).await;
+    }
+    app.sizing
+        .sync_ownership(&app.pane, &app.size_leases, &app.view);
+    assert!(!app.sizing.owns("t1"));
+    draw_now(&mut app, &mut term);
+    drain_events(&mut app).await;
+    assert_no_claiming_or_focus_frames(&mut active, 40).await;
+
+    // 3. Regaining outer window focus reclaims local PTY size immediately.
+    let expected_alloc = app.pane.allocated_size();
+    app.on_input(UiEvent::Focus(true), 120);
+    let reclaim = read_kind(&mut active, Kind::Resize).await;
+    assert_eq!(
+        (
+            u16::from_le_bytes([reclaim.payload[0], reclaim.payload[1]]),
+            u16::from_le_bytes([reclaim.payload[2], reclaim.payload[3]])
+        ),
+        expected_alloc
+    );
+    let mut echo = Vec::with_capacity(4);
+    echo.extend_from_slice(&expected_alloc.0.to_le_bytes());
+    echo.extend_from_slice(&expected_alloc.1.to_le_bytes());
+    active.send_stream(CH, Kind::Resize, &echo).await;
+    while app.pane.notice().is_some() {
+        drive_one(&mut app).await;
+    }
+
+    // 4. Switching to unowned `t2` opens claiming instead of passive.
+    app.sizing.authorize_local_focus();
+    app.focused = Some("t2".into());
+    app.refresh_projection();
+    app.sync_target();
+    let (_active2, params2) = serve_until(&mut requests, &app, "t2", false).await;
+    assert!(
+        !params2.resumed,
+        "auto_claim_size must claim size when switching to an unowned terminal"
+    );
+}
+
+#[tokio::test]
+async fn auto_claim_size_click_in_reporting_pane_draws_and_clears_layout_geometry() {
+    let (mut app, mut requests) = test_app(vec![make_term("t1", "tab1", 1, 150, 45)]);
+    app.shell.auto_claim_size = true;
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+    app.focused = Some("t1".into());
+    app.refresh_projection();
+    app.sync_target();
+    let (mut active, params) = serve_until(&mut requests, &app, "t1", false).await;
+    let startup_alloc = (params.cols, params.rows);
+    // Enable mouse reporting (SGR + button press tracking).
+    active
+        .send_stream(CH, Kind::Data, b"\x1b[?9001l\x1b[?1000;1006hready")
+        .await;
+    while !app.pane.has_fresh_paint() {
+        drive_one(&mut app).await;
+    }
+    draw_now(&mut app, &mut term);
+    drain_events(&mut app).await;
+    let _ = read_kind(&mut active, Kind::Resize).await;
+    let mut startup_echo = Vec::with_capacity(4);
+    startup_echo.extend_from_slice(&startup_alloc.0.to_le_bytes());
+    startup_echo.extend_from_slice(&startup_alloc.1.to_le_bytes());
+    active.send_stream(CH, Kind::Resize, &startup_echo).await;
+    drive_one(&mut app).await;
+    drain_events(&mut app).await;
+    while matches!(
+        timeout(std::time::Duration::from_millis(20), active.try_read_frame()).await,
+        Ok(Some(_))
+    ) {}
+
+    // Left-click inside the already-focused mouse-reporting pane.
+    let hit = app
+        .hit_map
+        .panes
+        .iter()
+        .find(|p| p.pane_id == "t1")
+        .expect("pane hit")
+        .clone();
+    let click = input::MouseInput {
+        kind: input::MouseEventKind::Down(input::MouseButton::Left),
+        col: hit.inner_rect.x,
+        row: hit.inner_rect.y,
+        mods: Mods::NONE,
+        sgr_position: None,
+    };
+    let dirty = app.on_input(UiEvent::Mouse(click), 120);
+    assert!(
+        dirty,
+        "auto_claim_size click in reporting pane must request a draw so layout geometry clears immediately"
+    );
+    draw_now(&mut app, &mut term);
+    drain_events(&mut app).await;
+    while matches!(
+        timeout(std::time::Duration::from_millis(20), active.try_read_frame()).await,
+        Ok(Some(_))
+    ) {}
+
+    // Subsequent foreign resize (e.g. from phone/other PC) must NOT be fought.
+    let mut foreign = Vec::with_capacity(4);
+    foreign.extend_from_slice(&88u16.to_le_bytes());
+    foreign.extend_from_slice(&26u16.to_le_bytes());
+    active.send_stream(CH, Kind::Resize, &foreign).await;
+    while app.pane.notice().is_none() {
+        drive_one(&mut app).await;
+    }
+    app.sizing
+        .sync_ownership(&app.pane, &app.size_leases, &app.view);
+    assert!(!app.sizing.owns("t1"));
+    draw_now(&mut app, &mut term);
+    drain_events(&mut app).await;
+    assert_no_claiming_or_focus_frames(&mut active, 40).await;
+}

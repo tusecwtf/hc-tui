@@ -154,8 +154,8 @@ pub(crate) fn space_of(term: &Terminal) -> (String, String) {
     }
     let cwd = repository::folder(term);
     let base = cwd
-        .trim_end_matches('/')
-        .rsplit('/')
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
         .next()
         .filter(|b| !b.is_empty())
         .unwrap_or(cwd);
@@ -367,7 +367,7 @@ mod snapshot_builder;
 #[path = "project_worker_rows.rs"]
 mod worker_rows;
 #[cfg(test)]
-use snapshot_builder::endpoint_snapshot;
+pub(crate) use snapshot_builder::endpoint_snapshot;
 use snapshot_builder::structured_snapshot_from_spaces;
 
 pub(crate) fn layout_key(machine: Option<&str>, id: &str) -> String {

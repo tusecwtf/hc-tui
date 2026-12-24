@@ -29,140 +29,164 @@ pub(crate) fn color_to_u32(color: ratatui::style::Color) -> u32 {
     }
 }
 
-fn color_to_sgr_fg(val: u32) -> String {
-    match val >> 24 {
-        0x00 => match val & 0xFF {
-            0x00 => "39".to_owned(), // Reset
-            0x01 => "30".to_owned(), // Black
-            0x02 => "31".to_owned(), // Red
-            0x03 => "32".to_owned(), // Green
-            0x04 => "33".to_owned(), // Yellow
-            0x05 => "34".to_owned(), // Blue
-            0x06 => "35".to_owned(), // Magenta
-            0x07 => "36".to_owned(), // Cyan
-            0x08 => "37".to_owned(), // Gray (light gray)
-            0x09 => "90".to_owned(), // DarkGray
-            0x0A => "91".to_owned(), // LightRed
-            0x0B => "92".to_owned(), // LightGreen
-            0x0C => "93".to_owned(), // LightYellow
-            0x0D => "94".to_owned(), // LightBlue
-            0x0E => "95".to_owned(), // LightMagenta
-            0x0F => "96".to_owned(), // LightCyan
-            0x10 => "97".to_owned(), // White
-            _ => "39".to_owned(),    // Unknown → Reset
-        },
-        0x01 => format!("38;5;{}", val & 0xFF), // Indexed
-        0x02 => {
-            // RGB
-            let r = (val >> 16) & 0xFF;
-            let g = (val >> 8) & 0xFF;
-            let b = val & 0xFF;
-            format!("38;2;{r};{g};{b}")
+#[inline]
+fn push_u8(out: &mut Vec<u8>, mut n: u8) {
+    let mut buf = [0u8; 3];
+    let mut i = 3;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10);
+        n /= 10;
+        if n == 0 {
+            break;
         }
-        _ => "39".to_owned(), // Unknown → Reset
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
+pub(super) fn push_u16(out: &mut Vec<u8>, mut n: u16) {
+    let mut buf = [0u8; 5];
+    let mut i = 5;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
+pub(super) fn push_cup(out: &mut Vec<u8>, x: u16, y: u16) {
+    out.extend_from_slice(b"\x1b[");
+    push_u16(out, y.saturating_add(1));
+    out.push(b';');
+    push_u16(out, x.saturating_add(1));
+    out.push(b'H');
+}
+
+#[inline]
+fn push_sgr_color(out: &mut Vec<u8>, val: u32, is_fg: bool) {
+    match val >> 24 {
+        0x00 => {
+            let code: &[u8] = match (is_fg, val & 0xFF) {
+                (true, 0x00) => b"39",
+                (true, 0x01) => b"30",
+                (true, 0x02) => b"31",
+                (true, 0x03) => b"32",
+                (true, 0x04) => b"33",
+                (true, 0x05) => b"34",
+                (true, 0x06) => b"35",
+                (true, 0x07) => b"36",
+                (true, 0x08) => b"37",
+                (true, 0x09) => b"90",
+                (true, 0x0A) => b"91",
+                (true, 0x0B) => b"92",
+                (true, 0x0C) => b"93",
+                (true, 0x0D) => b"94",
+                (true, 0x0E) => b"95",
+                (true, 0x0F) => b"96",
+                (true, 0x10) => b"97",
+                (true, _) => b"39",
+                (false, 0x00) => b"49",
+                (false, 0x01) => b"40",
+                (false, 0x02) => b"41",
+                (false, 0x03) => b"42",
+                (false, 0x04) => b"43",
+                (false, 0x05) => b"44",
+                (false, 0x06) => b"45",
+                (false, 0x07) => b"46",
+                (false, 0x08) => b"47",
+                (false, 0x09) => b"100",
+                (false, 0x0A) => b"101",
+                (false, 0x0B) => b"102",
+                (false, 0x0C) => b"103",
+                (false, 0x0D) => b"104",
+                (false, 0x0E) => b"105",
+                (false, 0x0F) => b"106",
+                (false, 0x10) => b"107",
+                (false, _) => b"49",
+            };
+            out.extend_from_slice(code);
+        }
+        0x01 => {
+            out.extend_from_slice(if is_fg { b"38;5;" } else { b"48;5;" });
+            push_u8(out, (val & 0xFF) as u8);
+        }
+        0x02 => {
+            out.extend_from_slice(if is_fg { b"38;2;" } else { b"48;2;" });
+            push_u8(out, ((val >> 16) & 0xFF) as u8);
+            out.push(b';');
+            push_u8(out, ((val >> 8) & 0xFF) as u8);
+            out.push(b';');
+            push_u8(out, (val & 0xFF) as u8);
+        }
+        _ => out.extend_from_slice(if is_fg { b"39" } else { b"49" }),
     }
 }
 
-/// Converts a packed u32 color to a background SGR fragment.
-fn color_to_sgr_bg(val: u32) -> String {
-    match val >> 24 {
-        0x00 => match val & 0xFF {
-            0x00 => "49".to_owned(),  // Reset
-            0x01 => "40".to_owned(),  // Black
-            0x02 => "41".to_owned(),  // Red
-            0x03 => "42".to_owned(),  // Green
-            0x04 => "43".to_owned(),  // Yellow
-            0x05 => "44".to_owned(),  // Blue
-            0x06 => "45".to_owned(),  // Magenta
-            0x07 => "46".to_owned(),  // Cyan
-            0x08 => "47".to_owned(),  // Gray (light gray)
-            0x09 => "100".to_owned(), // DarkGray
-            0x0A => "101".to_owned(), // LightRed
-            0x0B => "102".to_owned(), // LightGreen
-            0x0C => "103".to_owned(), // LightYellow
-            0x0D => "104".to_owned(), // LightBlue
-            0x0E => "105".to_owned(), // LightMagenta
-            0x0F => "106".to_owned(), // LightCyan
-            0x10 => "107".to_owned(), // White
-            _ => "49".to_owned(),     // Unknown → Reset
-        },
-        0x01 => format!("48;5;{}", val & 0xFF), // Indexed
-        0x02 => {
-            let r = (val >> 16) & 0xFF;
-            let g = (val >> 8) & 0xFF;
-            let b = val & 0xFF;
-            format!("48;2;{r};{g};{b}")
-        }
-        _ => "49".to_owned(),
-    }
-}
+/// Writes a complete SGR escape sequence directly into `out` with zero heap
+/// allocations per style transition.
+#[inline]
+pub(super) fn write_sgr(out: &mut Vec<u8>, fg: u32, bg: u32, modifier: u16) {
+    const BOLD: u16 = 1 << 0;
+    const DIM: u16 = 1 << 1;
+    const ITALIC: u16 = 1 << 2;
+    const UNDERLINED: u16 = 1 << 3;
+    const SLOW_BLINK: u16 = 1 << 4;
+    const RAPID_BLINK: u16 = 1 << 5;
+    const HIDDEN: u16 = 1 << 7;
+    const CROSSED_OUT: u16 = 1 << 8;
 
-// ---------------------------------------------------------------------------
-// Modifier → SGR
-// ---------------------------------------------------------------------------
-
-/// Converts a u16 modifier bitmask to SGR escape sequence fragments.
-///
-/// Returns a Vec of SGR parameter strings (e.g., "1" for bold, "3" for italic).
-fn modifier_to_sgr_parts(val: u16) -> Vec<&'static str> {
-    let mut parts = Vec::new();
-
-    // ratatui::Modifier bits (from bitflags)
-    const BOLD: u16 = 1 << 0; // 0x01
-    const DIM: u16 = 1 << 1; // 0x02
-    const ITALIC: u16 = 1 << 2; // 0x04
-    const UNDERLINED: u16 = 1 << 3; // 0x08
-    const SLOW_BLINK: u16 = 1 << 4; // 0x10
-    const RAPID_BLINK: u16 = 1 << 5; // 0x20
-    const HIDDEN: u16 = 1 << 7; // 0x80
-    const CROSSED_OUT: u16 = 1 << 8; // 0x100
-
-    if val & BOLD != 0 {
-        parts.push("1");
+    out.extend_from_slice(b"\x1b[0");
+    if modifier & BOLD != 0 {
+        out.extend_from_slice(b";1");
     }
-    if val & DIM != 0 {
-        parts.push("2");
+    if modifier & DIM != 0 {
+        out.extend_from_slice(b";2");
     }
-    if val & ITALIC != 0 {
-        parts.push("3");
+    if modifier & ITALIC != 0 {
+        out.extend_from_slice(b";3");
     }
-    if val & UNDERLINED != 0 {
-        parts.push(match underline_style_from_modifier(val) {
-            2 => "4:2",
-            3 => "4:3",
-            4 => "4:4",
-            5 => "4:5",
-            _ => "4",
-        });
+    if modifier & UNDERLINED != 0 {
+        let code: &[u8] = match underline_style_from_modifier(modifier) {
+            2 => b";4:2",
+            3 => b";4:3",
+            4 => b";4:4",
+            5 => b";4:5",
+            _ => b";4",
+        };
+        out.extend_from_slice(code);
     }
-    if val & SLOW_BLINK != 0 {
-        parts.push("5");
+    if modifier & SLOW_BLINK != 0 {
+        out.extend_from_slice(b";5");
     }
-    if val & RAPID_BLINK != 0 {
-        parts.push("6");
+    if modifier & RAPID_BLINK != 0 {
+        out.extend_from_slice(b";6");
     }
-    if val & REVERSED_MODIFIER != 0 {
-        parts.push("7");
+    if modifier & REVERSED_MODIFIER != 0 {
+        out.extend_from_slice(b";7");
     }
-    if val & HIDDEN != 0 {
-        parts.push("8");
+    if modifier & HIDDEN != 0 {
+        out.extend_from_slice(b";8");
     }
-    if val & CROSSED_OUT != 0 {
-        parts.push("9");
+    if modifier & CROSSED_OUT != 0 {
+        out.extend_from_slice(b";9");
     }
-
-    parts
+    out.push(b';');
+    push_sgr_color(out, fg, true);
+    out.push(b';');
+    push_sgr_color(out, bg, false);
+    out.push(b'm');
 }
 
 /// Builds a complete SGR escape sequence for a cell's style.
+#[cfg(test)]
 pub(super) fn build_sgr(fg: u32, bg: u32, modifier: u16) -> String {
-    let mut parts = vec!["0".to_owned()];
-    parts.extend(
-        modifier_to_sgr_parts(modifier)
-            .into_iter()
-            .map(str::to_owned),
-    );
-    parts.push(color_to_sgr_fg(fg));
-    parts.push(color_to_sgr_bg(bg));
-    format!("\x1b[{}m", parts.join(";"))
+    let mut out = Vec::with_capacity(48);
+    write_sgr(&mut out, fg, bg, modifier);
+    String::from_utf8(out).expect("SGR is ASCII")
 }

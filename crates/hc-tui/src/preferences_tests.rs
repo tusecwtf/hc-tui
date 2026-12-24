@@ -67,6 +67,29 @@ fn state_root_prefers_xdg_then_home() {
             .unwrap(),
         Path::new("/home/.local/state/hc-tui/client-shell")
     );
+    assert_eq!(
+        path_for_local_endpoint(
+            &env_with(&[
+                ("LOCALAPPDATA", "/localappdata"),
+                ("USERPROFILE", "/profile")
+            ]),
+            Path::new("/s.sock")
+        )
+        .unwrap()
+        .parent()
+        .unwrap(),
+        Path::new("/localappdata/hc-tui/client-shell")
+    );
+    assert_eq!(
+        path_for_local_endpoint(
+            &env_with(&[("USERPROFILE", "/profile")]),
+            Path::new("/s.sock")
+        )
+        .unwrap()
+        .parent()
+        .unwrap(),
+        Path::new("/profile/.local/state/hc-tui/client-shell")
+    );
     assert!(path_for_local_endpoint(&env_with(&[]), Path::new("/s.sock")).is_none());
 }
 

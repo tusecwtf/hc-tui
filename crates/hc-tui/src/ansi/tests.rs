@@ -428,3 +428,45 @@ fn hyperlink_only_change_repaints_the_cell_with_updated_osc8() {
     assert!(s.contains("\x1b[1;1H") && s.contains("X"), "{s:?}");
     assert!(!s.contains("https://one.example"), "{s:?}");
 }
+
+#[test]
+fn zero_alloc_sgr_and_cup_match_expected_sequences() {
+    use ratatui::style::Color;
+    assert_eq!(
+        style::build_sgr(
+            style::color_to_u32(Color::Reset),
+            style::color_to_u32(Color::Reset),
+            0
+        ),
+        "\x1b[0;39;49m"
+    );
+    assert_eq!(
+        style::build_sgr(
+            style::color_to_u32(Color::LightCyan),
+            style::color_to_u32(Color::DarkGray),
+            Modifier::BOLD.bits() | Modifier::ITALIC.bits() | Modifier::REVERSED.bits()
+        ),
+        "\x1b[0;1;3;7;96;100m"
+    );
+    assert_eq!(
+        style::build_sgr(
+            style::color_to_u32(Color::Indexed(196)),
+            style::color_to_u32(Color::Rgb(12, 34, 255)),
+            Modifier::UNDERLINED.bits() | (3u16 << 12) | Modifier::CROSSED_OUT.bits()
+        ),
+        "\x1b[0;4:3;9;38;5;196;48;2;12;34;255m"
+    );
+    let mut cup = Vec::new();
+    style::push_cup(&mut cup, 119, 39);
+    assert_eq!(cup, b"\x1b[40;120H");
+}
+
+#[test]
+fn cached_terminal_size_avoids_backend_queries_until_updated() {
+    let mut bytes = Vec::new();
+    let mut backend = AnsiBackend::new(&mut bytes);
+    backend.set_terminal_size(Some((132, 43)));
+    assert_eq!(backend.size().unwrap(), Size { width: 132, height: 43 });
+    backend.set_terminal_size(Some((80, 24)));
+    assert_eq!(backend.size().unwrap(), Size { width: 80, height: 24 });
+}

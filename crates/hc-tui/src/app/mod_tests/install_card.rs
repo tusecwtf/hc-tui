@@ -153,6 +153,7 @@ async fn a_nonzero_exit_reaches_failed_with_the_reason_and_the_tail() {
     assert!(install.tail[0].starts_with("curl:"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn cancel_signals_the_whole_group_and_returns_to_opened() {
     let dir = scratch("cancel");

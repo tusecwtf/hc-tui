@@ -8,12 +8,32 @@
 
 use std::time::{Duration, Instant};
 
-/// The redraw cap: one frame every ~16.7 ms.
+/// The redraw cap: one frame every ~16.7 ms (~60 FPS).
 pub const FRAME: Duration = Duration::from_nanos(16_666_667);
 
+/// Default background PTY/projection redraw interval on Windows (25 FPS) to
+/// keep OpenConsole software rendering low on GPU-less virtual desktops.
+#[cfg(windows)]
+pub const DEFAULT_BACKGROUND_FRAME: Duration = Duration::from_millis(40);
+#[cfg(not(windows))]
+pub const DEFAULT_BACKGROUND_FRAME: Duration = FRAME;
+
+fn parse_fps_interval(raw: &str, min_fps: u32, max_fps: u32) -> Option<Duration> {
+    let fps: u32 = raw.trim().parse().ok()?;
+    if fps == 0 {
+        return None;
+    }
+    let clamped = fps.clamp(min_fps, max_fps);
+    Some(Duration::from_nanos(1_000_000_000 / u64::from(clamped)))
+}
+
 /// Dirty/deadline state plus instrumentation counters for tests.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Scheduler {
+    /// Minimum spacing for interactive draws.
+    interactive_frame: Duration,
+    /// Minimum spacing for background draws (always >= `interactive_frame`).
+    background_frame: Duration,
     /// When the last draw completed; `None` until the first.
     last_draw: Option<Instant>,
     /// The armed draw deadline; `Some` only while dirty work waits.
@@ -26,21 +46,73 @@ pub struct Scheduler {
     marks: u64,
 }
 
+impl Default for Scheduler {
+    fn default() -> Self {
+        Self {
+            interactive_frame: FRAME,
+            background_frame: FRAME,
+            last_draw: None,
+            due: None,
+            draws: 0,
+            armed: 0,
+            marks: 0,
+        }
+    }
+}
+
 impl Scheduler {
+    /// Constructs a scheduler with explicit interactive and background frame
+    /// intervals, ensuring background pacing is never faster than interactive.
+    pub fn with_intervals(interactive_frame: Duration, background_frame: Duration) -> Self {
+        Self {
+            interactive_frame,
+            background_frame: background_frame.max(interactive_frame),
+            ..Self::default()
+        }
+    }
+
+    /// Constructs the runtime scheduler, honoring optional `HC_TUI_MAX_FPS`
+    /// (`10..=120`) and `HC_TUI_BG_FPS` (`5..=120`) environment overrides.
+    pub fn for_runtime() -> Self {
+        let interactive_frame = std::env::var("HC_TUI_MAX_FPS")
+            .ok()
+            .and_then(|raw| parse_fps_interval(&raw, 10, 120))
+            .unwrap_or(FRAME);
+        let background_frame = std::env::var("HC_TUI_BG_FPS")
+            .ok()
+            .and_then(|raw| parse_fps_interval(&raw, 5, 120))
+            .unwrap_or(DEFAULT_BACKGROUND_FRAME);
+        Self::with_intervals(interactive_frame, background_frame)
+    }
+
     /// Dirty requests taken so far.
     pub fn marks(&self) -> u64 {
         self.marks
     }
 
-    /// State changed: schedule the earliest allowed draw. `now` means
-    /// "immediately allowed" — still a scheduled draw, not a sleep.
+    /// State changed interactively: schedule at `interactive_frame` and pull
+    /// forward any slower pending background deadline.
     pub fn mark_dirty(&mut self, now: Instant) {
+        self.mark_dirty_with_interval(now, self.interactive_frame);
+    }
+
+    /// Background output/projection changed: schedule at `background_frame`.
+    pub fn mark_background_dirty(&mut self, now: Instant) {
+        self.mark_dirty_with_interval(now, self.background_frame);
+    }
+
+    fn mark_dirty_with_interval(&mut self, now: Instant, interval: Duration) {
         self.marks += 1;
-        if self.due.is_some() {
-            return; // coalesced: an armed deadline covers new dirt
+        let target = self
+            .last_draw
+            .map(|last| last + interval)
+            .unwrap_or(now)
+            .max(now);
+        match self.due {
+            None => self.due = Some(target),
+            Some(existing) if target < existing => self.due = Some(target),
+            Some(_) => {}
         }
-        let earliest = self.last_draw.map(|last| last + FRAME).unwrap_or(now);
-        self.due = Some(earliest.max(now));
     }
 
     /// The armed deadline, when dirty work is waiting.
@@ -175,5 +247,57 @@ mod tests {
         assert_eq!(sched.deadline(), None);
         sched.mark_dirty(t0);
         assert!(sched.due_now(t0));
+    }
+
+    #[test]
+    fn background_dirty_paces_at_background_interval() {
+        let bg = Duration::from_millis(40);
+        let mut sched = Scheduler::with_intervals(FRAME, bg);
+        let t0 = t(0);
+        sched.mark_background_dirty(t0);
+        assert!(sched.due_now(t0));
+        sched.drew(t0);
+        sched.mark_background_dirty(t0 + Duration::from_millis(5));
+        assert_eq!(sched.deadline(), Some(t0 + bg));
+        assert!(!sched.due_now(t0 + FRAME));
+        assert!(!sched.due_now(t0 + Duration::from_millis(39)));
+        assert!(sched.due_now(t0 + bg));
+    }
+
+    #[test]
+    fn interactive_dirty_pulls_forward_slower_background_deadline() {
+        let bg = Duration::from_millis(40);
+        let mut sched = Scheduler::with_intervals(FRAME, bg);
+        let t0 = t(0);
+        sched.mark_background_dirty(t0);
+        sched.drew(t0);
+        sched.mark_background_dirty(t0 + Duration::from_millis(2));
+        assert_eq!(sched.deadline(), Some(t0 + bg));
+        sched.mark_dirty(t0 + Duration::from_millis(5));
+        assert_eq!(sched.deadline(), Some(t0 + FRAME));
+        assert!(sched.due_now(t0 + FRAME));
+        // A later background dirty mark never pushes the deadline back out.
+        sched.mark_background_dirty(t0 + Duration::from_millis(6));
+        assert_eq!(sched.deadline(), Some(t0 + FRAME));
+    }
+
+    #[test]
+    fn parse_fps_interval_clamps_and_rejects_invalid() {
+        assert_eq!(parse_fps_interval("", 5, 120), None);
+        assert_eq!(parse_fps_interval("0", 5, 120), None);
+        assert_eq!(parse_fps_interval("-10", 5, 120), None);
+        assert_eq!(parse_fps_interval("abc", 5, 120), None);
+        assert_eq!(
+            parse_fps_interval("1", 5, 120),
+            Some(Duration::from_nanos(1_000_000_000 / 5))
+        );
+        assert_eq!(
+            parse_fps_interval("240", 5, 120),
+            Some(Duration::from_nanos(1_000_000_000 / 120))
+        );
+        assert_eq!(
+            parse_fps_interval(" 25 ", 5, 120),
+            Some(Duration::from_nanos(40_000_000))
+        );
     }
 }

@@ -311,6 +311,7 @@ pub struct App {
     /// The worker-peek overlay — herdr-app's `terminal-peek`.
     peek: Option<popup::PeekState>,
     sched: sched::Scheduler,
+    interactive_timer: crate::term::InteractiveTimerLease,
     /// What the host terminal holds of pane images (`terminal.kitty_graphics`).
     graphics: crate::kitty_graphics::HostGraphics,
     /// Placements the last composed frame wants shown.
@@ -481,6 +482,8 @@ pub struct App {
     seen: u64,
     /// The area the pane was last allocated (for spec sizing).
     area: (u16, u16),
+    /// Latest host resize to push into `FrameCursor::set_terminal_size`.
+    pending_backend_size: Option<(u16, u16)>,
     /// The cursor the last frame asked for — resolved into the
     /// host-cursor state the backend emits inside the frame.
     pub(crate) want_cursor: draw::CursorWish,

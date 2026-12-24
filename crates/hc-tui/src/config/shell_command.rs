@@ -36,7 +36,11 @@ pub(crate) fn popup_command_is_shell(command: &str) -> bool {
     if program.contains("$SHELL") || program.contains("${SHELL") {
         return true;
     }
-    let basename = program.rsplit('/').next().unwrap_or(program);
+    let basename = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let basename_lower = basename.to_ascii_lowercase();
+    let basename = basename_lower
+        .strip_suffix(".exe")
+        .unwrap_or(&basename_lower);
     SHELLS.contains(&basename)
 }
 
@@ -63,6 +67,9 @@ mod tests {
             "/bin/bash",
             "/usr/bin/nu",
             "exec /bin/sh -l",
+            "pwsh.exe",
+            r"C:\pwsh\pwsh.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\pwsh.EXE",
         ] {
             assert!(popup_command_is_shell(command), "{command}");
         }

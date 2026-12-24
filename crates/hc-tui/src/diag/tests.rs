@@ -5,6 +5,7 @@ use hc_proto::client::AttachConn;
 use hc_proto::endpoint::{Endpoint, Local};
 use hc_proto::stats::ConnStats;
 use serde_json::json;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
@@ -110,6 +111,7 @@ fn snapshot_has_the_documented_shape_and_counts() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_write_is_private_and_leaves_only_the_snapshot_behind() {
     let dir = Scratch::new("write");

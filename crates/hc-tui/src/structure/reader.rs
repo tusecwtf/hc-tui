@@ -325,9 +325,14 @@ pub(crate) fn is_opaque_id(label: &str) -> bool {
 }
 
 fn basename(path: &str) -> &str {
-    path.trim_end_matches('/')
-        .rsplit('/')
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(path)
+}
+
+#[cfg(test)]
+pub(super) fn basename_for_test(path: &str) -> &str {
+    basename(path)
 }

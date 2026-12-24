@@ -53,7 +53,7 @@ impl App {
             grab: i32::from(hit.split.pos) - i32::from(pointer),
             hit: Box::new(hit),
             edit: Box::new(edit),
-            last: None,
+            preview_ratio: None,
             core: self
                 .view
                 .core
@@ -68,8 +68,8 @@ impl App {
             hit,
             edit,
             grab,
-            last,
             core,
+            ..
         }) = &self.chrome_drag
         else {
             return;
@@ -80,12 +80,6 @@ impl App {
             self.chrome_drag = None;
             return;
         }
-        let now = Instant::now();
-        if !finish
-            && last.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(33))
-        {
-            return;
-        }
         let (pointer, origin, length) = if hit.split.direction == Direction::Horizontal {
             (point.0, hit.split.area.x, hit.split.area.width)
         } else {
@@ -94,12 +88,21 @@ impl App {
         let ratio = ((i32::from(pointer) + grab - i32::from(origin)) as f32
             / f32::from(length.max(1)))
         .clamp(0.1, 0.9);
+        if let Some(layout) = self.projection.layouts.get_mut(&hit.tab)
+            && let Some(root) = layout.root.as_mut()
+        {
+            root.set_ratio_at(&hit.split.path, ratio);
+        }
+        if !finish {
+            if let Some(mouse::ChromeDrag::PaneSplit { preview_ratio, .. }) = &mut self.chrome_drag
+            {
+                *preview_ratio = Some(ratio);
+            }
+            return;
+        }
         let mut edit: Edit = (**edit).clone();
         if let Change::Ratio { ratio: target, .. } = &mut edit.change {
             *target = ratio;
-        }
-        if let Some(mouse::ChromeDrag::PaneSplit { last, .. }) = &mut self.chrome_drag {
-            *last = Some(now);
         }
         self.submit_action(Action::Edit(edit));
     }

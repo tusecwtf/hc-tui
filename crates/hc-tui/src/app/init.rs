@@ -202,7 +202,8 @@ impl App {
             popup_pending: None,
             command_overlay: None,
             peek: None,
-            sched: sched::Scheduler::default(),
+            sched: sched::Scheduler::for_runtime(),
+            interactive_timer: crate::term::InteractiveTimerLease::new(),
             graphics: crate::kitty_graphics::HostGraphics::default(),
             graphics_frame: Vec::new(),
             graphics_occlusion: crate::kitty_graphics::Occlusion::default(),
@@ -291,6 +292,7 @@ impl App {
             project_cache: Default::default(),
             seen: 0,
             area: (80, 24),
+            pending_backend_size: None,
             want_cursor: draw::CursorWish {
                 pos: None,
                 anchor: None,

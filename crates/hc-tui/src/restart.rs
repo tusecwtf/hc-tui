@@ -4,14 +4,27 @@
 
 use std::ffi::OsString;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 
 /// Replaces this process with `program`; returns only when `exec` fails.
 pub fn exec_installed(program: &Path, argv: impl IntoIterator<Item = OsString>) -> io::Error {
     restart_with(program, argv, |program, argv| {
-        Command::new(program).args(argv).exec()
+        #[cfg(unix)]
+        {
+            Command::new(program).args(argv).exec()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (program, argv);
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "in-place restart is not supported on Windows",
+            )
+        }
     })
 }
 

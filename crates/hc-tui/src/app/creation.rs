@@ -3,12 +3,46 @@ use super::*;
 use crate::operations::{Action, Change, Creation, Member, Promotion};
 use std::collections::BTreeMap;
 
+fn fallback_opaque_bytes() -> [u8; 16] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let mut out = [0u8; 16];
+    for (i, slot) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(seq);
+        h.write_u128(nanos);
+        h.write_u32(pid);
+        h.write_usize(i);
+        slot.copy_from_slice(&h.finish().to_le_bytes());
+    }
+    out
+}
+
 fn opaque_id() -> Result<String, String> {
-    use std::io::Read;
     let mut bytes = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut bytes))
+            .is_err()
+        {
+            bytes = fallback_opaque_bytes();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        bytes = fallback_opaque_bytes();
+    }
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 pub(super) fn raw_id(id: &str, kind: &str) -> Option<String> {
@@ -455,14 +489,47 @@ impl App {
 /// The reference's fallback workspace label for a non-checkout cwd: the
 /// path's basename, `~` for the home directory, `workspace` otherwise.
 pub(crate) fn suggested_name(cwd: &str) -> String {
-    let home = std::env::var_os("HOME").map(|h| h.to_string_lossy().into_owned());
-    if home.as_deref().is_some_and(|h| !h.is_empty() && h == cwd) {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| h.to_string_lossy().into_owned());
+    let trimmed = cwd.trim_end_matches(['/', '\\']);
+    if home
+        .as_deref()
+        .is_some_and(|h| !h.is_empty() && h.trim_end_matches(['/', '\\']) == trimmed)
+    {
         return "~".into();
     }
-    cwd.trim_end_matches('/')
-        .rsplit('/')
+    trimmed
+        .rsplit(['/', '\\'])
         .next()
         .filter(|b| !b.is_empty())
         .unwrap_or("workspace")
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opaque_id_is_32_lowercase_hex_and_unique() {
+        let first = opaque_id().expect("first opaque_id");
+        let second = opaque_id().expect("second opaque_id");
+        assert_eq!(first.len(), 32);
+        assert_eq!(second.len(), 32);
+        assert!(
+            first
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert!(
+            second
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert_ne!(first, second);
+        let f1 = fallback_opaque_bytes();
+        let f2 = fallback_opaque_bytes();
+        assert_ne!(f1, f2);
+    }
 }

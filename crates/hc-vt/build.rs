@@ -30,9 +30,12 @@ fn main() {
         "-Doptimize=ReleaseFast",
         "-Dcpu=baseline",
     ]);
-    // Cross-compiling (the static musl Linux build): Zig must target it too.
+    // Cross-compiling (the static musl Linux or Windows build): Zig must target it too.
     if target != host {
         build.arg(format!("-Dtarget={}", zig_target(&target)));
+    }
+    if target.ends_with("windows-gnu") {
+        build.arg("-j1");
     }
     let status = build
         .arg("--prefix")
@@ -49,12 +52,27 @@ fn main() {
     // Keep only the static archive in the search path so the linker can't pick
     // the shared one.
     let lib = out.join("lib");
+    let zig_lib = out.join("zig-out/lib");
     std::fs::create_dir_all(&lib).unwrap();
-    std::fs::copy(
-        out.join("zig-out/lib").join("libghostty-vt.a"),
-        lib.join("libghostty-vt.a"),
-    )
-    .unwrap();
+    if target.ends_with("windows-gnu") {
+        let src_lib = ["libghostty-vt.a", "ghostty-vt-static.lib", "ghostty-vt.lib"]
+            .into_iter()
+            .map(|name| zig_lib.join(name))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| panic!("no static ghostty-vt archive found in {}", zig_lib.display()));
+        std::fs::copy(&src_lib, lib.join("libghostty-vt.a")).unwrap();
+        println!("cargo:rustc-link-lib=dylib=ntdll");
+        println!("cargo:rustc-link-lib=dylib=kernel32");
+    } else if target.ends_with("windows-msvc") {
+        let src_lib = ["ghostty-vt-static.lib", "ghostty-vt.lib"]
+            .into_iter()
+            .map(|name| zig_lib.join(name))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| panic!("no static ghostty-vt archive found in {}", zig_lib.display()));
+        std::fs::copy(&src_lib, lib.join("ghostty-vt.lib")).unwrap();
+    } else {
+        std::fs::copy(zig_lib.join("libghostty-vt.a"), lib.join("libghostty-vt.a")).unwrap();
+    }
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=static=ghostty-vt");
 }

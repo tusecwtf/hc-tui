@@ -23,6 +23,7 @@ impl App {
         match ev {
             UiEvent::Resize { cols, rows } => {
                 self.area = (cols, rows);
+                self.pending_backend_size = Some((cols, rows));
                 self.sizing.authorize_local_geometry();
                 // Last frame's overlay hit rectangles no longer match
                 // the screen: the next draw rebuilds them, and a stale
@@ -51,6 +52,13 @@ impl App {
                     self.release_pane_leases();
                 }
                 self.pane.focused(focused);
+                if focused && self.shell.auto_claim_size {
+                    self.sizing.authorize_local_layout_geometry();
+                    if self.pane.has_size_mismatch() {
+                        self.pane.take_control();
+                    }
+                    self.sched.mark_dirty(Instant::now());
+                }
             }
             UiEvent::Paste(text) => {
                 // Paste is never parsed as UI keys. The image bridge
@@ -186,27 +194,34 @@ impl App {
     /// host push escalates to report-all while the pane negotiates it
     /// or a binding mode is active — pop + push, same base flags.
     pub(super) fn sync_keyboard_report_all(&mut self) {
-        const REPORT_ALL: u8 = 0b0000_1000;
-        let pane_wants = self
-            .pane
-            .vt()
-            .and_then(|vt| vt.kitty_flags().ok())
-            .is_some_and(|f| f & REPORT_ALL != 0);
-        let desired = pane_wants || self.mode == Mode::Navigate || self.prefix.armed();
-        if desired == self.host_reports_all_keys {
+        #[cfg(windows)]
+        {
             return;
         }
-        let mut sequence = b"\x1b[<u".to_vec(); // pop
-        sequence.extend_from_slice(if desired {
-            // base 1|2|4 + REPORT_ALL_KEYS (8) + ASSOCIATED_TEXT
-            // (16) = 31: `terminal_modes.rs`.
-            b"\x1b[>31u".as_slice()
-        } else {
-            // `ime_compatible_keyboard_enhancement_flags` = 7.
-            b"\x1b[>7u".as_slice()
-        });
-        if (self.host_control)(&sequence).is_ok() {
-            self.host_reports_all_keys = desired;
+        #[cfg(not(windows))]
+        {
+            const REPORT_ALL: u8 = 0b0000_1000;
+            let pane_wants = self
+                .pane
+                .vt()
+                .and_then(|vt| vt.kitty_flags().ok())
+                .is_some_and(|f| f & REPORT_ALL != 0);
+            let desired = pane_wants || self.mode == Mode::Navigate || self.prefix.armed();
+            if desired == self.host_reports_all_keys {
+                return;
+            }
+            let mut sequence = b"\x1b[<u".to_vec(); // pop
+            sequence.extend_from_slice(if desired {
+                // base 1|2|4 + REPORT_ALL_KEYS (8) + ASSOCIATED_TEXT
+                // (16) = 31: `terminal_modes.rs`.
+                b"\x1b[>31u".as_slice()
+            } else {
+                // `ime_compatible_keyboard_enhancement_flags` = 7.
+                b"\x1b[>7u".as_slice()
+            });
+            if (self.host_control)(&sequence).is_ok() {
+                self.host_reports_all_keys = desired;
+            }
         }
     }
 

@@ -153,6 +153,17 @@ pub(crate) fn parse_file_uri(raw: &str) -> Option<FileLink> {
         Some(idx) => decoded[idx + "/sandbox:".len()..].to_owned(),
         None => decoded,
     };
+    // Strip the leading `/` from RFC 8089 Windows drive URIs like `file:///C:/foo`.
+    let decoded = if decoded.len() >= 4
+        && decoded.as_bytes()[0] == b'/'
+        && decoded.as_bytes()[1].is_ascii_alphabetic()
+        && decoded.as_bytes()[2] == b':'
+        && decoded.as_bytes()[3] == b'/'
+    {
+        decoded[1..].to_owned()
+    } else {
+        decoded
+    };
     let frag_loc = fragment.and_then(parse_fragment_location);
     let (path, (line, end_line, column)) = if let Some(loc) = frag_loc {
         (decoded, loc)

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
@@ -59,6 +60,7 @@ pub(crate) fn plan(dir: &Path, latest: &str) -> Plan {
 /// Starts `sh -c script` in its own process group and streams its
 /// output lines, then one `Exited` event, to `events`. Returns the
 /// group id (the child's pid, since the child leads its group).
+#[cfg(unix)]
 pub(crate) fn spawn_group(
     script: &str,
     events: mpsc::Sender<UpdateEvent>,
@@ -86,7 +88,20 @@ pub(crate) fn spawn_group(
     Ok(pgid)
 }
 
+#[cfg(not(unix))]
+pub(crate) fn spawn_group(
+    _script: &str,
+    _events: mpsc::Sender<UpdateEvent>,
+    _generation: u64,
+) -> std::io::Result<i32> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "in-client updates are not supported on Windows",
+    ))
+}
+
 /// Each line of one pipe becomes an `Output` event until it closes.
+#[cfg(unix)]
 async fn stream_lines<R>(pipe: Option<R>, events: mpsc::Sender<UpdateEvent>, generation: u64)
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -106,6 +121,7 @@ where
 
 /// Sends `signal` to every process in group `pgid`. A group that is
 /// already gone is not an error.
+#[cfg(unix)]
 pub(crate) fn signal_group(pgid: i32, signal: i32) {
     if pgid > 0 {
         // SAFETY: `kill` takes plain integers; a negative pid addresses a
@@ -116,9 +132,18 @@ pub(crate) fn signal_group(pgid: i32, signal: i32) {
     }
 }
 
+#[cfg(not(unix))]
+pub(crate) fn signal_group(_pgid: i32, _signal: i32) {}
+
 /// Whether group `pgid` still has a live member.
+#[cfg(unix)]
 pub(crate) fn group_alive(pgid: i32) -> bool {
     pgid > 0 && unsafe { libc::kill(-pgid, 0) == 0 }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn group_alive(_pgid: i32) -> bool {
+    false
 }
 
 /// Runs `<bin> --version` with a three-second bound and returns its
@@ -153,7 +178,11 @@ pub(crate) async fn reap_after(
 ) {
     tokio::time::sleep(grace).await;
     if alive(pgid) {
-        signal(pgid, libc::SIGKILL);
+        #[cfg(unix)]
+        let sigkill = libc::SIGKILL;
+        #[cfg(not(unix))]
+        let sigkill = 9;
+        signal(pgid, sigkill);
     }
 }
 

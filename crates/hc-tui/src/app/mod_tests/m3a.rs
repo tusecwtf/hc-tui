@@ -170,3 +170,104 @@ async fn zoom_keeps_multi_pane_outer_borders_and_resize_mode_uses_base_keyboard_
     app.sync_keyboard_report_all();
     assert!(!app.host_reports_all_keys);
 }
+
+#[tokio::test]
+async fn split_drag_previews_optimistically_and_commits_only_on_release() {
+    let mut app = app_with_spaces(&[("t1", "work"), ("t2", "work")]);
+    pending(&mut app);
+    app.area = (120, 40);
+    app.sync_observers();
+    draw_to(&mut app, 120, 40);
+    let hit = app.hit_map.pane_splits.first().unwrap().clone();
+    let tab = hit.tab.clone();
+    let before_pending = app.pending_actions;
+    assert!(app.grab_split((hit.rect.x, hit.rect.y + 1)));
+
+    // Mid-drag updates layout preview immediately without submitting an RPC edit.
+    let target_x = hit.rect.x.saturating_add(12);
+    app.drag_split((target_x, hit.rect.y + 1), false);
+    assert_eq!(app.pending_actions, before_pending);
+    assert!(app.notice.is_none(), "drag must not call submit_action");
+    let super::super::mouse::ChromeDrag::PaneSplit {
+        preview_ratio: Some(preview),
+        ..
+    } = app.chrome_drag.as_ref().unwrap()
+    else {
+        panic!("expected preview_ratio to be recorded");
+    };
+    let expected_preview = *preview;
+    let applied_ratio = app
+        .projection
+        .layouts
+        .get(&tab)
+        .unwrap()
+        .root
+        .as_ref()
+        .unwrap()
+        .layout(None)
+        .0
+        .splits(ratatui::layout::Rect::new(0, 0, 120, 40))[0]
+        .ratio;
+    assert!((applied_ratio - expected_preview).abs() < 1e-5);
+
+    // Release clears chrome_drag and submits exactly one ratio edit
+    // (with no RPC sink wired in this unit test, submit_action records one notice).
+    app.mouse_release((target_x, hit.rect.y + 1));
+    assert!(app.chrome_drag.is_none());
+    assert!(
+        app.notice.is_some(),
+        "release must invoke submit_action for the final split ratio"
+    );
+}
+
+#[tokio::test]
+async fn wake_coalesces_consecutive_chrome_drags_and_preserves_release() {
+    let mut app = app_with_spaces(&[("t1", "work"), ("t2", "work")]);
+    pending(&mut app);
+    app.area = (120, 40);
+    draw_to(&mut app, 120, 40);
+    app.chrome_drag = Some(super::super::mouse::ChromeDrag::SidebarWidth);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let first = UiEvent::Mouse(input::MouseInput {
+        kind: input::MouseEventKind::Drag(input::MouseButton::Left),
+        col: 20,
+        row: 5,
+        mods: Mods::NONE,
+        sgr_position: None,
+    });
+    for col in 21..=35u16 {
+        tx.try_send(UiEvent::Mouse(input::MouseInput {
+            kind: input::MouseEventKind::Drag(input::MouseButton::Left),
+            col,
+            row: 5,
+            mods: Mods::NONE,
+            sgr_position: None,
+        }))
+        .unwrap();
+    }
+    tx.try_send(UiEvent::Mouse(input::MouseInput {
+        kind: input::MouseEventKind::Up(input::MouseButton::Left),
+        col: 35,
+        row: 5,
+        mods: Mods::NONE,
+        sgr_position: None,
+    }))
+    .unwrap();
+
+    let mut parked = None;
+    let mut pane_open = false;
+    let mut consecutive = 0;
+    let batch = app.drain_input_batch(first, None, &mut rx, &mut parked, &mut pane_open, &mut consecutive);
+    assert!(batch.dirty);
+    assert!(batch.lightweight_mouse);
+    assert_eq!(app.sidebar_width, 36);
+    assert!(matches!(
+        parked,
+        Some(UiEvent::Mouse(input::MouseInput {
+            kind: input::MouseEventKind::Up(input::MouseButton::Left),
+            col: 35,
+            ..
+        }))
+    ));
+}

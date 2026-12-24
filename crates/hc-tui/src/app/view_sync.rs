@@ -54,6 +54,18 @@ impl App {
                 .projections
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        if let Some(super::mouse::ChromeDrag::PaneSplit {
+            hit,
+            preview_ratio: Some(ratio),
+            core,
+            ..
+        }) = &self.chrome_drag
+            && self.view.core.as_ref().is_some_and(|c| &c.id == core)
+            && let Some(layout) = self.projection.layouts.get_mut(&hit.tab)
+            && let Some(root) = layout.root.as_mut()
+        {
+            root.set_ratio_at(&hit.split.path, *ratio);
+        }
         self.update_tab_status(Instant::now());
         self.update_window_title();
         // The reference's `apply_active_snapshot` copy arms: pane loss
@@ -302,7 +314,7 @@ impl App {
     pub(super) fn mark_active_seen(&mut self) {
         // A focus request alone cannot acknowledge unseen output. Source only
         // acknowledges a matching surface after it has actually been drawn.
-        self.sched.mark_dirty(Instant::now());
+        self.sched.mark_background_dirty(Instant::now());
     }
 }
 

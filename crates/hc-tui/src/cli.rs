@@ -126,6 +126,7 @@ pub fn upgrade_with(
 
 /// Run the official installer with stdio inherited, optionally into
 /// `dir` (`HC_TUI_INSTALL_DIR`); its exit code propagates.
+#[cfg(unix)]
 fn run_installer(dir: Option<PathBuf>) -> u8 {
     let mut command = std::process::Command::new("sh");
     command
@@ -145,6 +146,12 @@ fn run_installer(dir: Option<PathBuf>) -> u8 {
             1
         }
     }
+}
+
+#[cfg(not(unix))]
+fn run_installer(_dir: Option<PathBuf>) -> u8 {
+    eprintln!("error: upgrade: self-upgrade via install.sh is not supported on Windows");
+    1
 }
 
 /// Builds the app over the endpoint's real connections and runs it
@@ -211,6 +218,12 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
     app.set_operations(rpc);
     apply_endpoint_app(&mut app, endpoint, env);
 
+    #[cfg(windows)]
+    let backend = crate::ansi::AnsiBackend::new(HostOutput::new(
+        crate::term::WindowsConsoleWriter::new(),
+        Arc::clone(&probe),
+    ));
+    #[cfg(not(windows))]
     let backend =
         crate::ansi::AnsiBackend::new(HostOutput::new(std::io::stdout(), Arc::clone(&probe)));
     let mut terminal = ratatui::Terminal::new(backend).map_err(|e| format!("terminal: {e}"))?;

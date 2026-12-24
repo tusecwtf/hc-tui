@@ -220,7 +220,7 @@ impl App {
                 _ => false,
             });
         if self.waiting.len() < before && self.apply_waiting_overlay() {
-            self.sched.mark_dirty(now);
+            self.sched.mark_background_dirty(now);
         }
         // Without a started worker (`set_operations` has not run) or a
         // live pair of lanes, nothing probes and nothing re-arms.
@@ -317,7 +317,7 @@ impl App {
         // the next probe may be closer than the armed one.
         self.waiting_due = self.waiting_next_due();
         if flipped && self.apply_waiting_overlay() {
-            self.sched.mark_dirty(Instant::now());
+            self.sched.mark_background_dirty(Instant::now());
         }
     }
 

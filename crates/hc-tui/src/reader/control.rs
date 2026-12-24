@@ -1,6 +1,9 @@
 //! Coalesced controls wake both OS polling and channel-capacity waits.
 
-use std::io::{self, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -11,6 +14,58 @@ pub(super) const APPEARANCE: u8 = 2;
 pub(super) const CELL_SIZE: u8 = 4;
 pub(super) const MOUSE_CHANGED: u8 = 8;
 
+#[cfg(windows)]
+pub(super) struct WakeEvent(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+// SAFETY: Win32 Event handles are kernel objects safe to signal/wait across threads.
+unsafe impl Send for WakeEvent {}
+#[cfg(windows)]
+unsafe impl Sync for WakeEvent {}
+
+#[cfg(windows)]
+impl WakeEvent {
+    pub(super) fn new() -> io::Result<Self> {
+        let handle = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                1, // manual-reset
+                0, // initially unsignaled
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+
+    pub(super) fn as_raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.0
+    }
+
+    pub(super) fn set(&self) {
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(self.0);
+        }
+    }
+
+    pub(super) fn reset(&self) {
+        unsafe {
+            windows_sys::Win32::System::Threading::ResetEvent(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
 pub(super) struct Control {
     stopped: AtomicBool,
     queries: AtomicU8,
@@ -18,21 +73,27 @@ pub(super) struct Control {
     cell_query: bool,
     resize: Mutex<Option<(u16, u16)>>,
     failure: Mutex<Option<String>>,
+    #[cfg(unix)]
     wake: UnixStream,
+    #[cfg(unix)]
     signals: signal_hook::iterator::Handle,
+    #[cfg(windows)]
+    pub(super) wake: WakeEvent,
     changed: Notify,
 }
 
 impl Control {
+    #[cfg(unix)]
     pub(super) fn new(
         wake: UnixStream,
         signals: signal_hook::iterator::Handle,
         cell_query: bool,
+        mouse_capture: bool,
     ) -> Self {
         Self {
             stopped: AtomicBool::new(false),
             queries: AtomicU8::new(0),
-            mouse_capture: AtomicBool::new(false),
+            mouse_capture: AtomicBool::new(mouse_capture),
             cell_query,
             resize: Mutex::new(None),
             failure: Mutex::new(None),
@@ -42,15 +103,37 @@ impl Control {
         }
     }
 
+    #[cfg(windows)]
+    pub(super) fn new(wake: WakeEvent, cell_query: bool, mouse_capture: bool) -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            queries: AtomicU8::new(0),
+            mouse_capture: AtomicBool::new(mouse_capture),
+            cell_query,
+            resize: Mutex::new(None),
+            failure: Mutex::new(None),
+            wake,
+            changed: Notify::new(),
+        }
+    }
+
     fn wake(&self) {
-        // A full socket already carries a wake. The actual controls are
-        // retained separately, so coalescing the wake cannot lose them.
-        let _ = (&self.wake).write(&[1]);
+        #[cfg(unix)]
+        {
+            // A full socket already carries a wake. The actual controls are
+            // retained separately, so coalescing the wake cannot lose them.
+            let _ = (&self.wake).write(&[1]);
+        }
+        #[cfg(windows)]
+        {
+            self.wake.set();
+        }
         self.changed.notify_one();
     }
 
     pub(super) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        #[cfg(unix)]
         self.signals.close();
         self.wake();
     }

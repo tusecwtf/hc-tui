@@ -2,6 +2,8 @@
 //! loop is busy. The test owns this process's SIGUSR1 disposition, so its
 //! checks run in order inside one test.
 
+#![cfg(unix)]
+
 #[path = "common/loopcore.rs"]
 mod loopcore;
 mod support;

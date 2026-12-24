@@ -125,7 +125,7 @@ impl App {
             .answers
             .retain(|address, _| live.contains_key(address));
         if self.branch.answers.len() < before && self.apply_branch_overlay() {
-            self.sched.mark_dirty(now);
+            self.sched.mark_background_dirty(now);
         }
         if !enabled
             || self.branch.req_rx.is_some()
@@ -215,7 +215,7 @@ impl App {
         }
         self.branch.due = workspace_branch::next_due(&self.branch.checks);
         if changed && self.apply_branch_overlay() {
-            self.sched.mark_dirty(Instant::now());
+            self.sched.mark_background_dirty(Instant::now());
         }
     }
 

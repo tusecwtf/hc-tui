@@ -30,6 +30,9 @@ impl App {
             if fallback.is_some() {
                 if self.sizing.is_bootstrapped() {
                     self.sizing.mark_passive_focus();
+                } else if self.shell.auto_claim_size {
+                    self.sizing.authorize_local_focus();
+                    self.sizing.authorize_local_layout_geometry();
                 } else {
                     self.sizing.mark_bootstrapped();
                 }
@@ -123,6 +126,10 @@ impl App {
                     .and_then(|spec| self.observers.get(&spec.terminal))
                     .and_then(pane::Pane::warm_ticket),
             );
+            if !self.sizing.is_bootstrapped() && self.shell.auto_claim_size {
+                self.sizing.authorize_local_focus();
+                self.sizing.authorize_local_layout_geometry();
+            }
             let intent =
                 self.active_open_intent(desired.as_ref().map(|spec| spec.terminal.as_str()), alloc);
             self.pane.want_with_intent(desired, intent);

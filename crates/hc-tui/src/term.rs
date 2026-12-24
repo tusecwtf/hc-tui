@@ -8,6 +8,7 @@
 use std::io::{self, Write};
 
 use crossterm::cursor::{SetCursorStyle, Show};
+#[cfg(not(windows))]
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -22,6 +23,7 @@ use crossterm::terminal::{
 /// What the event reader asks for: disambiguated keys (press/repeat/
 /// release) so kitty-reporting terminals and the prefix machine get a
 /// faithful event stream.
+#[cfg(not(windows))]
 const KEY_FLAGS: KeyboardEnhancementFlags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
     .union(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
     .union(KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS);
@@ -51,6 +53,368 @@ pub struct TermGuard {
     /// `>4;2m`), `None` when the env probe said no — restore then
     /// skips `>4;0m` the way the reference does.
     modify_other_keys: Option<&'static str>,
+    #[cfg(windows)]
+    windows_modes: Option<WindowsConsoleModes>,
+}
+
+#[cfg(windows)]
+static WINDOWS_MOUSE_CAPTURE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn windows_mouse_capture_enabled() -> bool {
+    WINDOWS_MOUSE_CAPTURE_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
+}
+
+/// Scoped 1 ms Windows timer resolution held only while handling active user
+/// input or drags, avoiding a permanent system-wide timer interrupt increase
+/// while idle or streaming background output.
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct InteractiveTimerLease {
+    active: bool,
+    expires_at: Option<std::time::Instant>,
+}
+
+#[cfg(windows)]
+impl InteractiveTimerLease {
+    const LEASE: std::time::Duration = std::time::Duration::from_millis(500);
+
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn touch(&mut self, now: std::time::Instant) {
+        if !self.active && unsafe { timeBeginPeriod(1) } == 0 {
+            self.active = true;
+        }
+        if self.active {
+            self.expires_at = Some(now + Self::LEASE);
+        }
+    }
+
+    pub(crate) fn expire(&mut self, now: std::time::Instant) {
+        if self.active && self.expires_at.is_some_and(|at| now >= at) {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+            self.active = false;
+            self.expires_at = None;
+        }
+    }
+
+    pub(crate) fn is_active(&self, now: std::time::Instant) -> bool {
+        self.expires_at.is_some_and(|at| now < at)
+    }
+
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        if self.active { self.expires_at } else { None }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InteractiveTimerLease {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+            self.active = false;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[derive(Default)]
+pub(crate) struct InteractiveTimerLease {
+    expires_at: Option<std::time::Instant>,
+}
+
+#[cfg(not(windows))]
+impl InteractiveTimerLease {
+    const LEASE: std::time::Duration = std::time::Duration::from_millis(500);
+
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn touch(&mut self, now: std::time::Instant) {
+        self.expires_at = Some(now + Self::LEASE);
+    }
+
+    pub(crate) fn expire(&mut self, now: std::time::Instant) {
+        if self.expires_at.is_some_and(|at| now >= at) {
+            self.expires_at = None;
+        }
+    }
+
+    pub(crate) fn is_active(&self, now: std::time::Instant) -> bool {
+        self.expires_at.is_some_and(|at| now < at)
+    }
+
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
+}
+
+#[cfg(windows)]
+struct WindowsConsoleModes {
+    stdin_handle: windows_sys::Win32::Foundation::HANDLE,
+    stdout_handle: windows_sys::Win32::Foundation::HANDLE,
+    stdin_mode: Option<u32>,
+    stdout_mode: Option<u32>,
+}
+
+#[cfg(windows)]
+impl WindowsConsoleModes {
+    fn enter(mouse_capture: bool) -> Option<Self> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            DISABLE_NEWLINE_AUTO_RETURN, ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS,
+            ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_QUICK_EDIT_MODE,
+            ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
+            GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+        };
+        let stdin_handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let stdout_handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        let mut stdin_mode = None;
+        if !stdin_handle.is_null() && stdin_handle != INVALID_HANDLE_VALUE {
+            let mut mode = 0u32;
+            if unsafe { GetConsoleMode(stdin_handle, &mut mode) } != 0 {
+                stdin_mode = Some(mode);
+                let mut desired = (mode | ENABLE_EXTENDED_FLAGS | ENABLE_WINDOW_INPUT)
+                    & !(ENABLE_VIRTUAL_TERMINAL_INPUT
+                        | ENABLE_PROCESSED_INPUT
+                        | ENABLE_LINE_INPUT
+                        | ENABLE_ECHO_INPUT
+                        | ENABLE_QUICK_EDIT_MODE);
+                if mouse_capture {
+                    desired |= ENABLE_MOUSE_INPUT;
+                } else {
+                    desired &= !ENABLE_MOUSE_INPUT;
+                }
+                if unsafe { SetConsoleMode(stdin_handle, desired) } != 0 {
+                    WINDOWS_MOUSE_CAPTURE_ENABLED
+                        .store(mouse_capture, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+        let mut stdout_mode = None;
+        if !stdout_handle.is_null() && stdout_handle != INVALID_HANDLE_VALUE {
+            let mut mode = 0u32;
+            if unsafe { GetConsoleMode(stdout_handle, &mut mode) } != 0 {
+                stdout_mode = Some(mode);
+                let desired = mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
+                let _ = unsafe { SetConsoleMode(stdout_handle, desired) };
+            }
+        }
+        Some(Self {
+            stdin_handle,
+            stdout_handle,
+            stdin_mode,
+            stdout_mode,
+        })
+    }
+
+    fn restore(&mut self) {
+        use windows_sys::Win32::System::Console::{ENABLE_MOUSE_INPUT, SetConsoleMode};
+        if let Some(mode) = self.stdin_mode.take() {
+            let _ = unsafe { SetConsoleMode(self.stdin_handle, mode) };
+            WINDOWS_MOUSE_CAPTURE_ENABLED
+                .store((mode & ENABLE_MOUSE_INPUT) != 0, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(mode) = self.stdout_mode.take() {
+            let _ = unsafe { SetConsoleMode(self.stdout_handle, mode) };
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn set_windows_mouse_capture(enabled: bool) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        ENABLE_EXTENDED_FLAGS, ENABLE_MOUSE_INPUT, ENABLE_QUICK_EDIT_MODE, GetConsoleMode,
+        GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+    };
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let mut mode = 0u32;
+    if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let desired = if enabled {
+        (mode | ENABLE_EXTENDED_FLAGS | ENABLE_MOUSE_INPUT) & !ENABLE_QUICK_EDIT_MODE
+    } else {
+        (mode | ENABLE_EXTENDED_FLAGS | ENABLE_QUICK_EDIT_MODE) & !ENABLE_MOUSE_INPUT
+    };
+    if desired != mode && unsafe { SetConsoleMode(handle, desired) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    WINDOWS_MOUSE_CAPTURE_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+/// Fast direct Windows OpenConsole output writer backed by `WriteConsoleW` in
+/// large chunks (16,384 UTF-16 code units), avoiding `std::io::Stdout` locking
+/// and 4 KiB chunking overhead. Falls back cleanly to `io::Stdout` when stdout
+/// is redirected.
+#[cfg(windows)]
+pub(crate) enum WindowsConsoleWriter {
+    Console {
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        utf16: Vec<u16>,
+        pending: Vec<u8>,
+    },
+    Fallback(io::Stdout),
+}
+
+#[cfg(windows)]
+impl WindowsConsoleWriter {
+    pub(crate) fn new() -> Self {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE};
+        let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            let mut mode = 0u32;
+            if unsafe { GetConsoleMode(handle, &mut mode) } != 0 {
+                return Self::Console {
+                    handle,
+                    utf16: Vec::with_capacity(16 * 1024),
+                    pending: Vec::with_capacity(16),
+                };
+            }
+        }
+        Self::Fallback(io::stdout())
+    }
+
+    fn write_utf16_chunks(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        utf16: &[u16],
+    ) -> io::Result<()> {
+        use windows_sys::Win32::System::Console::WriteConsoleW;
+        const CHUNK: usize = 16 * 1024;
+        let mut offset = 0usize;
+        while offset < utf16.len() {
+            let mut take = (utf16.len() - offset).min(CHUNK);
+            if offset + take < utf16.len() && (0xD800..=0xDBFF).contains(&utf16[offset + take - 1])
+            {
+                take -= 1;
+            }
+            let mut written = 0u32;
+            let ok = unsafe {
+                WriteConsoleW(
+                    handle,
+                    utf16[offset..].as_ptr().cast(),
+                    take as u32,
+                    &mut written,
+                    std::ptr::null(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "WriteConsoleW wrote 0 code units",
+                ));
+            }
+            offset += written as usize;
+        }
+        Ok(())
+    }
+
+    fn flush_bytes(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        utf16: &mut Vec<u16>,
+        pending: &mut Vec<u8>,
+        flush_incomplete: bool,
+    ) -> io::Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut rest = pending.as_slice();
+        utf16.clear();
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    utf16.extend(valid.encode_utf16());
+                    rest = &[];
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = unsafe { std::str::from_utf8_unchecked(&rest[..valid_up_to]) };
+                        utf16.extend(valid.encode_utf16());
+                    }
+                    if let Some(bad_len) = err.error_len() {
+                        utf16.push(0xFFFD);
+                        rest = &rest[valid_up_to + bad_len..];
+                    } else if flush_incomplete {
+                        utf16.push(0xFFFD);
+                        rest = &[];
+                    } else {
+                        rest = &rest[valid_up_to..];
+                        break;
+                    }
+                }
+            }
+        }
+        let leftover = rest.to_vec();
+        *pending = leftover;
+        if !utf16.is_empty() {
+            Self::write_utf16_chunks(handle, utf16)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Write for WindowsConsoleWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Fallback(out) => out.write(buf),
+            Self::Console {
+                handle,
+                utf16,
+                pending,
+            } => {
+                if pending.is_empty()
+                    && let Ok(valid) = std::str::from_utf8(buf)
+                {
+                    utf16.clear();
+                    utf16.extend(valid.encode_utf16());
+                    if !utf16.is_empty() {
+                        Self::write_utf16_chunks(*handle, utf16)?;
+                    }
+                    return Ok(buf.len());
+                }
+                pending.extend_from_slice(buf);
+                Self::flush_bytes(*handle, utf16, pending, false)?;
+                Ok(buf.len())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Fallback(out) => out.flush(),
+            Self::Console {
+                handle,
+                utf16,
+                pending,
+            } => Self::flush_bytes(*handle, utf16, pending, true),
+        }
+    }
 }
 
 impl TermGuard {
@@ -65,16 +429,30 @@ impl TermGuard {
         let mut out = io::stdout();
         let mut keyboard = false;
         let erase = host_erase_byte();
+        #[cfg(windows)]
+        let mut windows_modes: Option<WindowsConsoleModes> = None;
         let result = (|| {
             enable_raw_mode()?;
-            execute!(out, EnterAlternateScreen)?;
-            crate::terminal_modes::clear_host_mouse_reporting(&mut out)?;
-            if mouse_capture {
-                execute!(out, EnableMouseCapture)?;
+            #[cfg(windows)]
+            {
+                windows_modes = WindowsConsoleModes::enter(mouse_capture);
             }
-            execute!(out, EnableBracketedPaste, EnableFocusChange)?;
-            keyboard = execute!(out, PushKeyboardEnhancementFlags(KEY_FLAGS)).is_ok();
-            out.write_all(SCHEME_REPORT_ON.as_bytes())?;
+            execute!(out, EnterAlternateScreen)?;
+            #[cfg(not(windows))]
+            {
+                crate::terminal_modes::clear_host_mouse_reporting(&mut out)?;
+                if mouse_capture {
+                    execute!(out, EnableMouseCapture)?;
+                }
+                execute!(out, EnableBracketedPaste, EnableFocusChange)?;
+                keyboard = execute!(out, PushKeyboardEnhancementFlags(KEY_FLAGS)).is_ok();
+                out.write_all(SCHEME_REPORT_ON.as_bytes())?;
+            }
+            #[cfg(windows)]
+            {
+                let _ = mouse_capture;
+                keyboard = false;
+            }
             let mok = host_modify_other_keys_mode();
             if let Some(seq) = mok {
                 out.write_all(seq.as_bytes())?;
@@ -87,27 +465,36 @@ impl TermGuard {
                 out,
                 keyboard,
                 erase,
-                scheme_reports: true,
+                scheme_reports: cfg!(not(windows)),
                 modify_other_keys: mok,
+                #[cfg(windows)]
+                windows_modes,
             }),
             Err(e) => {
                 // Best-effort restore of whatever succeeded — the same
                 // work Drop performs. The `l`/`0` resets are inert when
                 // the matching enable never ran.
-                let _ = out.write_all(SCHEME_REPORT_OFF.as_bytes());
+                #[cfg(not(windows))]
+                {
+                    let _ = out.write_all(SCHEME_REPORT_OFF.as_bytes());
+                }
                 let _ = out.write_all(MODIFY_OTHER_KEYS_OFF.as_bytes());
+                #[cfg(not(windows))]
                 if keyboard {
                     let _ = execute!(out, PopKeyboardEnhancementFlags);
                 }
-                let _ = execute!(
-                    out,
-                    EnableLineWrap,
-                    DisableBracketedPaste,
-                    DisableFocusChange
-                );
-                let _ = execute!(out, DisableMouseCapture);
-                let _ = crate::terminal_modes::clear_host_mouse_reporting(&mut out);
+                let _ = execute!(out, EnableLineWrap);
+                #[cfg(not(windows))]
+                {
+                    let _ = execute!(out, DisableBracketedPaste, DisableFocusChange);
+                    let _ = execute!(out, DisableMouseCapture);
+                    let _ = crate::terminal_modes::clear_host_mouse_reporting(&mut out);
+                }
                 let _ = execute!(out, LeaveAlternateScreen);
+                #[cfg(windows)]
+                if let Some(mut modes) = windows_modes {
+                    modes.restore();
+                }
                 let _ = disable_raw_mode();
                 Err(e)
             }
@@ -168,21 +555,25 @@ impl Drop for TermGuard {
         if self.modify_other_keys.is_some() {
             let _ = self.out.write_all(MODIFY_OTHER_KEYS_OFF.as_bytes());
         }
+        #[cfg(not(windows))]
         if self.keyboard {
             let _ = execute!(self.out, PopKeyboardEnhancementFlags);
         }
-        let _ = execute!(
-            self.out,
-            EnableLineWrap,
-            DisableBracketedPaste,
-            DisableFocusChange
-        );
-        let _ = execute!(self.out, DisableMouseCapture);
-        let _ = crate::terminal_modes::clear_host_mouse_reporting(&mut self.out);
+        let _ = execute!(self.out, EnableLineWrap);
+        #[cfg(not(windows))]
+        {
+            let _ = execute!(self.out, DisableBracketedPaste, DisableFocusChange);
+            let _ = execute!(self.out, DisableMouseCapture);
+            let _ = crate::terminal_modes::clear_host_mouse_reporting(&mut self.out);
+        }
         if self.scheme_reports {
             let _ = self.out.write_all(SCHEME_REPORT_OFF.as_bytes());
         }
         let _ = execute!(self.out, LeaveAlternateScreen);
+        #[cfg(windows)]
+        if let Some(mut modes) = self.windows_modes.take() {
+            modes.restore();
+        }
         let _ = disable_raw_mode();
         let _ = self.out.flush();
     }

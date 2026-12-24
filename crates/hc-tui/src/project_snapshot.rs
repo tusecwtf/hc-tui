@@ -332,7 +332,7 @@ fn running_job(members: &[&Terminal]) -> Option<String> {
         .foreground
         .as_ref()?;
     let started_as = foreground.argv.first().map(|arg0| {
-        arg0.rsplit('/')
+        arg0.rsplit(['/', '\\'])
             .next()
             .unwrap_or(arg0)
             .trim_start_matches('-')
@@ -401,13 +401,18 @@ fn live_space_folder<'a>(
             if cwd.is_empty() {
                 return None;
             }
-            let name = cwd.trim_end_matches('/').rsplit('/').next()?;
-            Some(if name.is_empty() { "/" } else { name })
+            let trimmed = cwd.trim_end_matches(['/', '\\']);
+            let name = trimmed.rsplit(['/', '\\']).next()?;
+            Some(if name.is_empty() {
+                if cwd.starts_with('\\') { "\\" } else { "/" }
+            } else {
+                name
+            })
         })
 }
 
 #[cfg(test)]
-pub(super) fn endpoint_snapshot(
+pub(crate) fn endpoint_snapshot(
     terms: &[&Terminal],
     selected: Option<&str>,
     generation: u64,

@@ -348,10 +348,14 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
         } else {
             graphics_frame
         };
-    let link_cells_before: Vec<(u16, u16, ratatui::buffer::Cell)> = frame_links
-        .coords()
-        .filter_map(|(x, y)| buf.cell((x, y)).map(|c| (x, y, c.clone())))
-        .collect();
+    let link_cells_before: Vec<(u16, u16, ratatui::buffer::Cell)> = if frame_links.is_empty() {
+        Vec::new()
+    } else {
+        frame_links
+            .coords()
+            .filter_map(|(x, y)| buf.cell((x, y)).map(|c| (x, y, c.clone())))
+            .collect()
+    };
     super::notices::active_machine_placeholder(app, buf, layout.pane_surface);
     let (mode_bar, overlay_painted) = draw_overlays::render_overlays_and_cursor(
         app,

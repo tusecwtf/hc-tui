@@ -29,7 +29,14 @@ pub fn env_snapshot() -> Env {
 }
 
 fn get<'e>(env: &'e Env, name: &str) -> Option<&'e OsStr> {
-    env.get(OsStr::new(name)).map(OsString::as_os_str)
+    let value = env.get(OsStr::new(name));
+    #[cfg(windows)]
+    let value = value.or_else(|| {
+        env.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(OsStr::new(name)))
+            .map(|(_, value)| value)
+    });
+    value.map(OsString::as_os_str)
 }
 
 /// What of the outside world resolution is allowed to look at. Implementations
@@ -64,14 +71,16 @@ impl Platform for Sys {
     }
 }
 
-/// The longest Unix socket path: `sockaddr_un.sun_path` minus the NUL —
-/// 107 on Linux, 103 on macOS. Other systems have no Unix socket bound.
+/// The endpoint length bound used by core: `sockaddr_un.sun_path` minus the
+/// NUL (107 on Linux, 103 on macOS), or the Windows named pipe limit.
 #[cfg(unix)]
 pub const MAX_SOCKET_PATH: usize = {
     let addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_path.len() - 1
 };
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub const MAX_SOCKET_PATH: usize = 256;
+#[cfg(not(any(unix, windows)))]
 pub const MAX_SOCKET_PATH: usize = usize::MAX;
 
 /// Hex digits in a holder's socket name; the longest path the holder needs.
@@ -230,18 +239,9 @@ pub fn resolve(
 /// nonempty `HC_SOCKET`, else `socket` in `config.toml`, else the runtime
 /// dir, else the session state dir.
 pub fn local(env: &Env, session: &str, platform: &dyn Platform) -> Result<Local, RpcError> {
-    let xdg = |var: &str, fallback: PathBuf| {
-        get(env, var)
-            .filter(|v| !v.is_empty())
-            .map_or(fallback, PathBuf::from)
-    };
-    let home = get(env, "HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
-    let state = xdg("XDG_STATE_HOME", home.join(".local/state"))
-        .join("herdr-core")
-        .join(session);
-    let config = xdg("XDG_CONFIG_HOME", home.join(".config"))
-        .join("herdr-core")
-        .join("config.toml");
+    let (state_root, config_root) = data_dirs(env);
+    let state = state_root.join("herdr-core").join(session);
+    let config = config_root.join("herdr-core").join("config.toml");
 
     let chosen = get(env, "HC_SOCKET")
         .filter(|v| !v.is_empty())
@@ -249,17 +249,7 @@ pub fn local(env: &Env, session: &str, platform: &dyn Platform) -> Result<Local,
         .or_else(|| config_socket(&config, platform));
     let (socket, holder_socket) = match chosen {
         Some(socket) => (socket.clone(), socket.with_extension("holder.sock")),
-        None => {
-            let run = get(env, "XDG_RUNTIME_DIR")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| platform.run_user_dir())
-                .map_or_else(|| state.clone(), |run| run.join("herdr-core"));
-            (
-                run.join(format!("{session}.sock")),
-                run.join(format!("{session}.holder.sock")),
-            )
-        }
+        None => default_sockets(env, session, platform, &state),
     };
     // Holders listen on `<holder minus .sock>.<id>.sock`: the longest name.
     let longest = holder_socket.as_os_str().len() + 1 + HOLDER_ID;
@@ -280,6 +270,63 @@ pub fn local(env: &Env, session: &str, platform: &dyn Platform) -> Result<Local,
         state,
         config,
     })
+}
+
+#[cfg(windows)]
+fn data_dirs(env: &Env) -> (PathBuf, PathBuf) {
+    let profile = get(env, "USERPROFILE").map_or_else(|| PathBuf::from(r"C:\"), PathBuf::from);
+    let local =
+        get(env, "LOCALAPPDATA").map_or_else(|| profile.join(r"AppData\Local"), PathBuf::from);
+    let roaming = get(env, "APPDATA")
+        .map_or_else(|| profile.join(r"AppData\Roaming"), PathBuf::from);
+    (local, roaming)
+}
+
+#[cfg(not(windows))]
+fn data_dirs(env: &Env) -> (PathBuf, PathBuf) {
+    let xdg = |var: &str, fallback: PathBuf| {
+        get(env, var)
+            .filter(|v| !v.is_empty())
+            .map_or(fallback, PathBuf::from)
+    };
+    let home = get(env, "HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    (
+        xdg("XDG_STATE_HOME", home.join(".local/state")),
+        xdg("XDG_CONFIG_HOME", home.join(".config")),
+    )
+}
+
+#[cfg(windows)]
+fn default_sockets(env: &Env, session: &str, _: &dyn Platform, _: &Path) -> (PathBuf, PathBuf) {
+    let user: String = get(env, "USERNAME")
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    const PIPE_ROOT: &str = r"\\.\pipe\herdr-core-";
+    (
+        PathBuf::from(format!("{PIPE_ROOT}{user}-{session}.sock")),
+        PathBuf::from(format!("{PIPE_ROOT}{user}-{session}.holder.sock")),
+    )
+}
+
+#[cfg(not(windows))]
+fn default_sockets(
+    env: &Env,
+    session: &str,
+    platform: &dyn Platform,
+    state: &Path,
+) -> (PathBuf, PathBuf) {
+    let run = get(env, "XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| platform.run_user_dir())
+        .map_or_else(|| state.to_path_buf(), |run| run.join("herdr-core"));
+    (
+        run.join(format!("{session}.sock")),
+        run.join(format!("{session}.holder.sock")),
+    )
 }
 
 /// The `socket` key from `config.toml`, or `None` on any problem at all —

@@ -88,6 +88,34 @@ impl Tree {
         }
     }
 
+    /// Optimistically updates the split ratio at `path` (`false` = `first`,
+    /// `true` = `second`), clamped to `[0.1, 0.9]`. Returns `false` if the
+    /// ratio is non-finite or the path does not land on a split node.
+    pub fn set_ratio_at(&mut self, path: &[bool], new_ratio: f32) -> bool {
+        if !new_ratio.is_finite() {
+            return false;
+        }
+        let clamped = new_ratio.clamp(0.1, 0.9);
+        match self {
+            Self::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if path.is_empty() {
+                    *ratio = clamped;
+                    true
+                } else if path[0] {
+                    second.set_ratio_at(&path[1..], clamped)
+                } else {
+                    first.set_ratio_at(&path[1..], clamped)
+                }
+            }
+            Self::Pane { .. } => false,
+        }
+    }
+
     pub fn balanced(terminals: &[String], vertical: bool) -> Option<Self> {
         match terminals {
             [] => None,

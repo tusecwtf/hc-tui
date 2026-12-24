@@ -27,19 +27,32 @@ impl App {
     pub(super) fn sync_pixel_mouse(&mut self) {
         let child_capture = self.pane.vt().is_some_and(|vt| vt.mouse_tracking());
         let enabled = self.shell.mouse_capture || child_capture;
-        let desired = self.host_sgr_pixel_mouse == Some(true)
-            && self.host_facts.cell_px.is_some()
-            && enabled
-            && self
-                .pane
-                .vt()
-                .is_some_and(|vt| vt.mode(1016).unwrap_or(false));
-        if (desired != self.host_pixel_mouse_active || enabled != self.host_mouse_capture_active)
-            && let Ok(sequence) = crate::terminal_modes::mouse_capture_sequence(enabled, desired)
-            && (self.host_control)(&sequence).is_ok()
+        #[cfg(windows)]
         {
-            self.host_pixel_mouse_active = desired;
-            self.host_mouse_capture_active = enabled;
+            if enabled != self.host_mouse_capture_active
+                && crate::term::set_windows_mouse_capture(enabled).is_ok()
+            {
+                self.host_mouse_capture_active = enabled;
+                self.host_pixel_mouse_active = false;
+            }
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            let desired = self.host_sgr_pixel_mouse == Some(true)
+                && self.host_facts.cell_px.is_some()
+                && enabled
+                && self
+                    .pane
+                    .vt()
+                    .is_some_and(|vt| vt.mode(1016).unwrap_or(false));
+            if (desired != self.host_pixel_mouse_active || enabled != self.host_mouse_capture_active)
+                && let Ok(sequence) = crate::terminal_modes::mouse_capture_sequence(enabled, desired)
+                && (self.host_control)(&sequence).is_ok()
+            {
+                self.host_pixel_mouse_active = desired;
+                self.host_mouse_capture_active = enabled;
+            }
         }
     }
 

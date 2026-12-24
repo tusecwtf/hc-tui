@@ -14,6 +14,9 @@ impl App {
         if !self.sched.due_now(now) {
             return Ok(());
         }
+        if let Some(size) = self.pending_backend_size.take() {
+            term.backend_mut().set_terminal_size(Some(size));
+        }
         let size = term.size()?;
         self.sync_tiled_geometry(size.width, size.height);
         // The same lifecycle ratatui's `try_draw` runs, except the
@@ -202,6 +205,7 @@ impl App {
             let mut dirty = false;
             let mut serviced_pane = false;
             let mut yield_after = false;
+            let mut lightweight_mouse = false;
             let mut kind = WakeKind::None;
             tokio::select! {
                 biased;
@@ -218,6 +222,7 @@ impl App {
                         dirty |= batch.dirty;
                         serviced_pane = batch.serviced_pane;
                         yield_after = batch.yield_after;
+                        lightweight_mouse = batch.lightweight_mouse;
                         kind = WakeKind::Input;
                     }
                     None => break, // input source ended: clean exit
@@ -345,9 +350,9 @@ impl App {
             if !matches!(kind, WakeKind::Input) {
                 consecutive_mouse_turns = 0;
             }
-            self.housekeeping(kind, wake, dirty, serviced_pane);
+            self.housekeeping(kind, wake, dirty, serviced_pane, lightweight_mouse);
             self.maybe_draw(term, Instant::now())?;
-            self.post_draw_sync(kind, &mut need_pane_sync);
+            self.post_draw_sync(kind, &mut need_pane_sync, lightweight_mouse);
             self.probe.dirty_marks[kind as usize].fetch_add(
                 self.sched.marks() - marks,
                 std::sync::atomic::Ordering::Relaxed,

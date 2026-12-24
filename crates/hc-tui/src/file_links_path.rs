@@ -39,6 +39,14 @@ fn has_extension_in(path: &str, exts: &[&str]) -> bool {
 
 /// Resolves a parsed path against an optional `cwd` and target `home`, then
 /// lexically normalizes `.` and `..` segments without touching the filesystem.
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
 pub(crate) fn resolve_path(raw_path: &str, cwd: Option<&str>, home: Option<&str>) -> String {
     let expanded = if raw_path == "~" || raw_path == "$HOME" {
         home.map(str::to_owned)
@@ -59,14 +67,18 @@ pub(crate) fn resolve_path(raw_path: &str, cwd: Option<&str>, home: Option<&str>
             Some(cwd) => join_unix(cwd, rest),
             None => rest.to_owned(),
         }
-    } else if raw_path.starts_with('/') {
+    } else if raw_path.starts_with('/') || is_windows_drive_path(raw_path) {
         raw_path.to_owned()
     } else if let Some(cwd) = cwd.filter(|c| !c.is_empty()) {
         join_unix(cwd, raw_path)
     } else {
         raw_path.to_owned()
     };
-    normalize_lexical(&expanded)
+    if is_windows_drive_path(&expanded) {
+        expanded
+    } else {
+        normalize_lexical(&expanded)
+    }
 }
 
 /// Shortens a resolved absolute path by replacing a leading `home` prefix with
@@ -198,6 +210,9 @@ pub(super) fn looks_like_file_path(path: &str, has_loc: bool) -> bool {
         .or_else(|| path.strip_prefix("$PWD/"))
         .is_some_and(|rest| !rest.is_empty())
     {
+        return true;
+    }
+    if is_windows_drive_path(path) {
         return true;
     }
     if let Some(rest) = path.strip_prefix('/') {

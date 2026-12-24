@@ -88,7 +88,14 @@ impl App {
         ) {
             self.persist_chrome_preferences();
         }
+        let was_geometry_drag = matches!(
+            self.chrome_drag,
+            Some(ChromeDrag::SidebarWidth) | Some(ChromeDrag::PaneSplit { .. })
+        );
         self.chrome_drag = None;
+        if was_geometry_drag {
+            self.sizing.authorize_local_geometry();
+        }
         if let Some(press) = self.workspace_press.take() {
             let moved = point.0.abs_diff(press.start_column) > DRAG_THRESHOLD
                 || point.1.abs_diff(press.start_row) > DRAG_THRESHOLD;
@@ -137,7 +144,9 @@ impl App {
         .unwrap_or((18, 36));
         self.sidebar_width = column.saturating_add(1).clamp(min, max);
         self.sidebar_width_manual = true;
-        self.sizing.authorize_local_geometry();
+        if !matches!(self.chrome_drag, Some(ChromeDrag::SidebarWidth)) {
+            self.sizing.authorize_local_geometry();
+        }
     }
 
     /// `set_sidebar_section_from_row`: split ratio over the divider

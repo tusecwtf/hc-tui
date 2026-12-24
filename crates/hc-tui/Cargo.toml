@@ -21,7 +21,6 @@ unicode-width = "0.2.2"
 regex = "1.11"
 futures-lite = "2"
 serde_ignored = "0.1.14"
-signal-hook = "0.3"
 # Same formatter as the pinned reference tab-bar config.
 time = { version = "=0.3.47", features = ["formatting"] }
 # Already locked via `png`; used for Kitty graphics `o=z` zlib uploads.
@@ -33,6 +32,25 @@ symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+signal-hook = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "test-util"] }

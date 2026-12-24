@@ -145,7 +145,11 @@ impl App {
             return;
         };
         if let Some(pgid) = install.pgid {
-            (self.seams.signal)(pgid, libc::SIGTERM);
+            #[cfg(unix)]
+            let sigterm = libc::SIGTERM;
+            #[cfg(not(unix))]
+            let sigterm = 15;
+            (self.seams.signal)(pgid, sigterm);
             let (alive, signal) = (
                 Arc::clone(&self.seams.alive),
                 Arc::clone(&self.seams.signal),

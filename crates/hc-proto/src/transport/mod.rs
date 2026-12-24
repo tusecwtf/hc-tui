@@ -11,6 +11,8 @@
 
 mod child;
 mod control;
+#[cfg(windows)]
+mod windows;
 
 pub use child::{Closed, Guard};
 
@@ -138,7 +140,7 @@ pub async fn connect(
     program_override: Option<&OsStr>,
 ) -> Result<Connection, Error> {
     match endpoint {
-        Endpoint::Local(local) => unix(&local.socket).await,
+        Endpoint::Local(local) => local_connect(&local.socket).await,
         Endpoint::Remote(remote) => {
             ssh(remote, program_override.unwrap_or(OsStr::new("ssh"))).await
         }
@@ -148,9 +150,9 @@ pub async fn connect(
     }
 }
 
-/// Connects a Unix socket at `path` (local endpoint only).
+/// Connects a local Unix socket or Windows named pipe at `path`.
 #[cfg(unix)]
-async fn unix(path: &Path) -> Result<Connection, Error> {
+async fn local_connect(path: &Path) -> Result<Connection, Error> {
     let stream = tokio::net::UnixStream::connect(path).await.map_err(|e| {
         Error::Io(io::Error::new(
             e.kind(),
@@ -163,6 +165,11 @@ async fn unix(path: &Path) -> Result<Connection, Error> {
         write: Box::pin(write),
         backend: Backend::Local,
     })
+}
+
+#[cfg(windows)]
+async fn local_connect(path: &Path) -> Result<Connection, Error> {
+    windows::connect_local(path).await
 }
 
 /// Runs `ssh <target> 'hc connect …'` as an owned child: stdin/stdout are the

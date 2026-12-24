@@ -59,6 +59,8 @@ pub trait FrameCursor {
     /// Kitty graphics commands for the upcoming frame. `AnsiBackend`
     /// writes them inside the synchronized block; other backends drop them.
     fn set_frame_graphics(&mut self, _commands: Vec<u8>) {}
+    /// Updates the cached outer-terminal size when a resize event arrives.
+    fn set_terminal_size(&mut self, _size: Option<(u16, u16)>) {}
 }
 
 impl FrameCursor for ratatui::backend::TestBackend {}
@@ -113,13 +115,15 @@ pub struct AnsiBackend<W: Write> {
     link_repaints: Vec<(u16, u16, Cell)>,
     /// Kitty graphics commands the current frame carries.
     graphics: Vec<u8>,
+    /// Cached host terminal size, updated on resize events to avoid per-frame syscalls.
+    cached_size: std::cell::Cell<Option<Size>>,
 }
 
 impl<W: Write> AnsiBackend<W> {
     pub fn new(writer: W) -> Self {
         Self {
             out: writer,
-            frame: Vec::new(),
+            frame: Vec::with_capacity(64 * 1024),
             cells: 0,
             styled: false,
             pending_clear: true,
@@ -130,6 +134,7 @@ impl<W: Write> AnsiBackend<W> {
             pending_links: crate::hyperlinks::ScreenHyperlinks::default(),
             link_repaints: Vec::new(),
             graphics: Vec::new(),
+            cached_size: std::cell::Cell::new(None),
         }
     }
 
@@ -159,6 +164,10 @@ impl<W: Write> FrameCursor for AnsiBackend<W> {
     }
     fn set_frame_graphics(&mut self, commands: Vec<u8>) {
         self.graphics = commands;
+    }
+    fn set_terminal_size(&mut self, size: Option<(u16, u16)>) {
+        self.cached_size
+            .set(size.map(|(width, height)| Size { width, height }));
     }
 }
 
@@ -282,8 +291,13 @@ impl<W: Write> Backend for AnsiBackend<W> {
         Ok(())
     }
     fn size(&self) -> io::Result<Size> {
+        if let Some(size) = self.cached_size.get() {
+            return Ok(size);
+        }
         let (width, height) = crossterm::terminal::size()?;
-        Ok(Size { width, height })
+        let size = Size { width, height };
+        self.cached_size.set(Some(size));
+        Ok(size)
     }
     fn window_size(&mut self) -> io::Result<WindowSize> {
         let crossterm::terminal::WindowSize {
@@ -321,9 +335,11 @@ impl<W: Write> Backend for AnsiBackend<W> {
         // Final cursor state inside the sync block — the reference's
         // `write_host_cursor_state` (shape only on change), then sync
         // end and the IME anchor repeat.
-        let _ = write!(self.frame, "\x1b[{};{}H", cursor.y + 1, cursor.x + 1);
+        style::push_cup(&mut self.frame, cursor.x, cursor.y);
         if self.emitted_cursor.map(|c| c.shape).unwrap_or(0) != cursor.shape {
-            let _ = write!(self.frame, "\x1b[{} q", cursor.shape);
+            self.frame.extend_from_slice(b"\x1b[");
+            style::push_u16(&mut self.frame, u16::from(cursor.shape));
+            self.frame.extend_from_slice(b" q");
         }
         let vis: &[u8] = if cursor.visible {
             b"\x1b[?25h"
@@ -339,7 +355,7 @@ impl<W: Write> Backend for AnsiBackend<W> {
             self.frame.extend_from_slice(b"\x1b8");
         }
         self.frame.extend_from_slice(b"\x1b[?2026l");
-        let _ = write!(self.frame, "\x1b[{};{}H", cursor.y + 1, cursor.x + 1);
+        style::push_cup(&mut self.frame, cursor.x, cursor.y);
         self.frame.extend_from_slice(vis);
         self.out.write_all(&self.frame)?;
         self.out.flush()?;
@@ -369,11 +385,13 @@ fn write_cell<'a>(
     cell: &Cell,
 ) {
     if *next != Some((x, y)) {
-        let _ = write!(frame, "\x1b[{};{}H", y + 1, x + 1);
+        style::push_cup(frame, x, y);
     }
     if *active_link != link {
         if let Some(uri) = link {
-            let _ = write!(frame, "\x1b]8;;{uri}\x1b\\");
+            frame.extend_from_slice(b"\x1b]8;;");
+            frame.extend_from_slice(uri.as_bytes());
+            frame.extend_from_slice(b"\x1b\\");
         } else {
             frame.extend_from_slice(b"\x1b]8;;\x1b\\");
         }
@@ -385,11 +403,11 @@ fn write_cell<'a>(
         cell.modifier.bits(),
     );
     if *last_style != Some(style) {
-        let _ = frame.write_all(style::build_sgr(style.0, style.1, style.2).as_bytes());
+        style::write_sgr(frame, style.0, style.1, style.2);
         *styled = true;
         *last_style = Some(style);
     }
-    let _ = frame.write_all(cell.symbol().as_bytes());
+    frame.extend_from_slice(cell.symbol().as_bytes());
     *cells += 1;
     *next = Some((x.saturating_add(cell.symbol().width() as u16), y));
 }

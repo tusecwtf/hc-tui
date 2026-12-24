@@ -215,6 +215,16 @@ impl App {
             }
             return MouseOutcome::Changed;
         }
+        let mut claimed = false;
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && self.shell.auto_claim_size
+        {
+            if self.pane.target() == Some(hit.pane_id.as_str()) && self.pane.has_size_mismatch() {
+                self.pane.take_control();
+            }
+            self.sizing.authorize_local_layout_geometry();
+            claimed = true;
+        }
         match mouse.kind {
             // `Down(Right)` never reaches here — handled above.
             // Shift+left is always the local-selection escape hatch. Plain
@@ -235,7 +245,7 @@ impl App {
                     pixels: self.host_mouse_pixels,
                     deferred_local_selection: false,
                 });
-                if focus_changed || changed {
+                if focus_changed || changed || claimed {
                     MouseOutcome::Changed
                 } else {
                     MouseOutcome::Forwarded
@@ -255,7 +265,7 @@ impl App {
                     pixels: self.host_mouse_pixels,
                     deferred_local_selection: true,
                 });
-                if focus_changed {
+                if focus_changed || claimed {
                     MouseOutcome::Changed
                 } else {
                     MouseOutcome::Forwarded
