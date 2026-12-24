@@ -67,6 +67,22 @@ pub struct KittyPlacement {
     pub y_offset: u32,
 }
 
+/// A virtual (Kitty Unicode placeholder, `U=1`) placement stored in the VT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KittyVirtualPlacement {
+    pub image_id: u32,
+    pub placement_id: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub source_x: u32,
+    pub source_y: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub x_offset: u32,
+    pub y_offset: u32,
+    pub z: i32,
+}
+
 fn check(rc: i32) -> Result<(), Error> {
     (rc == ffi::SUCCESS).then_some(()).ok_or(Error::Ghostty(rc))
 }
@@ -172,6 +188,56 @@ impl Vt {
             if let Some(placement) = self.read_placement(graphics, iter.0)? {
                 out.push(placement);
             }
+        }
+        Ok(out)
+    }
+
+    /// Virtual (`U=1`) placements stored in the active screen whose image
+    /// payload is still resident.
+    pub fn kitty_virtual_placements(&self) -> Result<Vec<KittyVirtualPlacement>, Error> {
+        fn get<T: Default>(iter: ffi::PlacementIterator, key: i32) -> Result<T, Error> {
+            let mut value = T::default();
+            check(unsafe {
+                ffi::ghostty_kitty_graphics_placement_get(iter, key, (&raw mut value).cast())
+            })?;
+            Ok(value)
+        }
+        let graphics = self.kitty_graphics_handle()?;
+        let mut raw = ptr::null_mut();
+        check(unsafe {
+            ffi::ghostty_kitty_graphics_placement_iterator_new(ptr::null(), &mut raw)
+        })?;
+        let iter = PlacementGuard(raw);
+        check(unsafe {
+            ffi::ghostty_kitty_graphics_get(
+                graphics,
+                ffi::KG_PLACEMENT_ITERATOR,
+                (&raw mut raw).cast(),
+            )
+        })?;
+        let mut out = Vec::new();
+        while unsafe { ffi::ghostty_kitty_graphics_placement_next(iter.0) } {
+            if !get::<bool>(iter.0, ffi::PL_IS_VIRTUAL)? {
+                continue;
+            }
+            let image_id: u32 = get(iter.0, ffi::PL_IMAGE_ID)?;
+            let image = unsafe { ffi::ghostty_kitty_graphics_image(graphics, image_id) };
+            if image.is_null() {
+                continue;
+            }
+            out.push(KittyVirtualPlacement {
+                image_id,
+                placement_id: get(iter.0, ffi::PL_PLACEMENT_ID)?,
+                cols: get(iter.0, ffi::PL_COLUMNS)?,
+                rows: get(iter.0, ffi::PL_ROWS)?,
+                source_x: get(iter.0, ffi::PL_SOURCE_X)?,
+                source_y: get(iter.0, ffi::PL_SOURCE_Y)?,
+                source_width: get(iter.0, ffi::PL_SOURCE_WIDTH)?,
+                source_height: get(iter.0, ffi::PL_SOURCE_HEIGHT)?,
+                x_offset: get(iter.0, ffi::PL_X_OFFSET)?,
+                y_offset: get(iter.0, ffi::PL_Y_OFFSET)?,
+                z: get(iter.0, ffi::PL_Z)?,
+            });
         }
         Ok(out)
     }

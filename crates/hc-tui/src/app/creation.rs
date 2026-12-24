@@ -56,7 +56,10 @@ pub(super) fn raw_id(id: &str, kind: &str) -> Option<String> {
 /// their OSC 52 to the host clipboard — Codex only emits it then. Terminal
 /// programs the TUI starts get the same marker.
 pub(super) fn program_env() -> BTreeMap<String, String> {
-    BTreeMap::from([("HERDR_ENV".into(), "1".into())])
+    BTreeMap::from([
+        ("HERDR_ENV".into(), "1".into()),
+        ("PI_NO_KITTY_PLACEHOLDERS".into(), "1".into()),
+    ])
 }
 
 /// The environment variables a custom command gets about the terminal that

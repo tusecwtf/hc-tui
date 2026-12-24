@@ -23,6 +23,12 @@ pub const PL_PLACEMENT_ID: i32 = 2;
 pub const PL_IS_VIRTUAL: i32 = 3;
 pub const PL_X_OFFSET: i32 = 4;
 pub const PL_Y_OFFSET: i32 = 5;
+pub const PL_SOURCE_X: i32 = 6;
+pub const PL_SOURCE_Y: i32 = 7;
+pub const PL_SOURCE_WIDTH: i32 = 8;
+pub const PL_SOURCE_HEIGHT: i32 = 9;
+pub const PL_COLUMNS: i32 = 10;
+pub const PL_ROWS: i32 = 11;
 pub const PL_Z: i32 = 12;
 
 // GhosttyKittyGraphicsImageData.

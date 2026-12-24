@@ -20,12 +20,16 @@ mod occlusion_host_tests;
 mod sha256;
 #[cfg(test)]
 mod tests;
+mod virtual_placeholders;
 
 use hc_vt::{KittyImageInfo, KittyPlacement};
 use ratatui::layout::Rect;
 
 pub(crate) use host::HostGraphics;
 pub(crate) use occlusion::Occlusion;
+pub(crate) use virtual_placeholders::{
+    KITTY_PLACEHOLDER_CHAR, VirtualPlaceholderCell, parse_placeholder_cell,
+};
 
 /// One placement a pane wants shown this frame.
 #[derive(Debug, Clone)]
@@ -70,13 +74,22 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// The placements a pane's VT shows now, ready for [`HostGraphics::encode_into`].
+/// The placements a pane's VT shows now (direct plus `U=1` virtual
+/// placeholder blocks), ready for [`HostGraphics::encode_into`].
 /// A VT that cannot report them contributes none, so its images leave the
 /// screen rather than linger stale.
-pub(crate) fn collect(out: &mut Vec<Wanted>, pane: &str, area: Rect, vt: &hc_vt::Vt) {
-    let Ok(placements) = vt.kitty_placements() else {
+pub(crate) fn collect(
+    out: &mut Vec<Wanted>,
+    pane: &str,
+    area: Rect,
+    vt: &hc_vt::Vt,
+    virtual_rows: &[Vec<VirtualPlaceholderCell>],
+) {
+    let mut placements = vt.kitty_placements().unwrap_or_default();
+    virtual_placeholders::collect_virtual_placements(&mut placements, vt, area, virtual_rows);
+    if placements.is_empty() {
         return;
-    };
+    }
     let duplicates = duplicate_numbers(&placements);
     for (placement, duplicate) in placements.into_iter().zip(duplicates) {
         let Some(image) = vt.kitty_image_info(placement.image_id) else {

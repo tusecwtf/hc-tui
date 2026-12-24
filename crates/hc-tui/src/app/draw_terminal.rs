@@ -86,11 +86,22 @@ pub(super) fn draw_terminal_counted(
         } else {
             surface.buf.reset();
         }
+        surface.virtual_placeholder_rows.clear();
+        surface
+            .virtual_placeholder_rows
+            .resize_with(usize::from(inner.height), Vec::new);
         for row in &frame.rows {
             if row.y < 0 || row.y >= i32::from(inner.height) {
                 continue;
             }
-            paint_row(&mut surface.buf, row, &frame, &paint, inner.width);
+            paint_row(
+                &mut surface.buf,
+                &mut surface.virtual_placeholder_rows[row.y as usize],
+                row,
+                &frame,
+                &paint,
+                inner.width,
+            );
             mark_row_wide_tail_slots(&mut surface.buf, row.y as u16);
         }
         surface.vt_id = vt.id();
@@ -101,6 +112,11 @@ pub(super) fn draw_terminal_counted(
             .unwrap_or_default();
     } else if !frame.rows.is_empty() {
         let surface = cache.as_mut().expect("cache hit without a cache");
+        if surface.virtual_placeholder_rows.len() != usize::from(inner.height) {
+            surface
+                .virtual_placeholder_rows
+                .resize_with(usize::from(inner.height), Vec::new);
+        }
         for row in &frame.rows {
             if row.y < 0 || row.y >= i32::from(inner.height) {
                 continue;
@@ -111,7 +127,14 @@ pub(super) fn draw_terminal_counted(
             for x in 0..inner.width {
                 surface.buf[(x, ry)].reset();
             }
-            paint_row(&mut surface.buf, row, &frame, &paint, inner.width);
+            paint_row(
+                &mut surface.buf,
+                &mut surface.virtual_placeholder_rows[ry as usize],
+                row,
+                &frame,
+                &paint,
+                inner.width,
+            );
             mark_row_wide_tail_slots(&mut surface.buf, ry);
         }
         surface.vt_id = vt.id();
@@ -177,19 +200,25 @@ fn surface_for(vt_id: u64, frame: &hc_vt::Frame, paint: &Paint, inner: Rect) -> 
         colors: frame.colors.clone(),
         buf: Buffer::empty(Rect::new(0, 0, inner.width, inner.height)),
         hyperlinks: Vec::new(),
+        virtual_placeholder_rows: vec![Vec::new(); usize::from(inner.height)],
     }
 }
 
 /// Paint one VT row into a pane-local cache buffer: physical columns,
-/// spacer tails unwritten, wide heads blanked at the clip edge.
+/// spacer tails unwritten, wide heads blanked at the clip edge, and Kitty
+/// `U+10EEEE` virtual placeholder cells extracted & blanked so they never
+/// draw literal yellow fallback boxes.
 fn paint_row(
     surface: &mut Buffer,
+    row_placeholders: &mut Vec<crate::kitty_graphics::VirtualPlaceholderCell>,
     row: &hc_vt::Row,
     frame: &hc_vt::Frame,
     paint: &Paint,
     max_cols: u16,
 ) {
+    row_placeholders.clear();
     let y = row.y as u16;
+    let mut prev_placeholder = None;
     for (col, cell) in row.cells.iter().enumerate() {
         if col >= usize::from(max_cols) {
             break;
@@ -202,10 +231,30 @@ fn paint_row(
             // blank it rather than bleed over the border.
             Wide::Wide if col + 1 >= usize::from(max_cols) => {
                 surface.set_string(col as u16, y, " ", cell_style(frame, cell, paint));
+                prev_placeholder = None;
                 continue;
             }
             _ => {}
         }
+        if cell
+            .text
+            .starts_with(crate::kitty_graphics::KITTY_PLACEHOLDER_CHAR)
+        {
+            if let Some(parsed) =
+                crate::kitty_graphics::parse_placeholder_cell(col as u16, cell, prev_placeholder)
+            {
+                row_placeholders.push(parsed);
+                prev_placeholder = Some(parsed);
+            } else {
+                prev_placeholder = None;
+            }
+            let blank_style = cell_style(frame, cell, paint)
+                .fg(Color::Reset)
+                .remove_modifier(Modifier::UNDERLINED | Modifier::CROSSED_OUT);
+            surface.set_string(col as u16, y, " ", blank_style);
+            continue;
+        }
+        prev_placeholder = None;
         surface.set_string(
             col as u16,
             y,
@@ -269,5 +318,109 @@ pub(in crate::app) fn mark_wide_tail_slots_skipping(
             }
             x += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hc_vt::{Cell, CellColor, Colors, Cursor, CursorShape, Dirty, Frame, Rgb, Row, Underline, Wide};
+
+    #[test]
+    fn paint_row_blanks_and_extracts_kitty_placeholders() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
+        let mut ph = Vec::new();
+        let row = Row {
+            y: 0,
+            dirty: true,
+            cells: vec![
+                Cell {
+                    text: "\u{10EEEE}\u{0305}\u{0305}".into(),
+                    wide: Wide::Narrow,
+                    fg: CellColor::Rgb(Rgb { r: 0, g: 0, b: 7 }),
+                    bg: CellColor::Default,
+                    underline_color: CellColor::Rgb(Rgb { r: 0, g: 0, b: 3 }),
+                    underline: Underline::Single,
+                    bold: false,
+                    faint: false,
+                    italic: false,
+                    inverse: false,
+                    invisible: false,
+                    strikethrough: true,
+                    overline: false,
+                    blink: false,
+                },
+                Cell {
+                    text: "\u{10EEEE}".into(),
+                    wide: Wide::Narrow,
+                    fg: CellColor::Rgb(Rgb { r: 0, g: 0, b: 7 }),
+                    bg: CellColor::Default,
+                    underline_color: CellColor::Rgb(Rgb { r: 0, g: 0, b: 3 }),
+                    underline: Underline::None,
+                    bold: false,
+                    faint: false,
+                    italic: false,
+                    inverse: false,
+                    invisible: false,
+                    strikethrough: false,
+                    overline: false,
+                    blink: false,
+                },
+                Cell {
+                    text: "A".into(),
+                    wide: Wide::Narrow,
+                    fg: CellColor::Default,
+                    bg: CellColor::Default,
+                    underline_color: CellColor::Default,
+                    underline: Underline::None,
+                    bold: false,
+                    faint: false,
+                    italic: false,
+                    inverse: false,
+                    invisible: false,
+                    strikethrough: false,
+                    overline: false,
+                    blink: false,
+                },
+            ],
+        };
+        let frame = Frame {
+            cols: 4,
+            rows: vec![],
+            cursor: Cursor {
+                position: None,
+                visible: false,
+                blinking: false,
+                password_input: false,
+                shape: CursorShape::Block,
+                wide_tail: false,
+                shape_overridden: false,
+            },
+            colors: Colors {
+                background: Rgb { r: 0, g: 0, b: 0 },
+                foreground: Rgb { r: 255, g: 255, b: 255 },
+                cursor: None,
+                palette: [Rgb { r: 0, g: 0, b: 0 }; 256],
+            },
+            dirty: Dirty::Full,
+        };
+        let paint = Paint {
+            initial_fg: None,
+            initial_bg: None,
+            initial_palette: None,
+            host_fg: None,
+            host_bg: None,
+        };
+        paint_row(&mut buf, &mut ph, &row, &frame, &paint, 4);
+
+        assert_eq!(ph.len(), 2);
+        assert_eq!((ph[0].image_id, ph[0].placement_id, ph[0].img_row, ph[0].img_col), (7, 3, 0, 0));
+        assert_eq!((ph[1].image_id, ph[1].placement_id, ph[1].img_row, ph[1].img_col), (7, 3, 0, 1));
+        assert_eq!(buf[(0, 0)].symbol(), " ");
+        assert_eq!(buf[(1, 0)].symbol(), " ");
+        assert_eq!(buf[(0, 0)].fg, Color::Reset);
+        assert!(!buf[(0, 0)].modifier.contains(Modifier::UNDERLINED));
+        assert!(!buf[(0, 0)].modifier.contains(Modifier::CROSSED_OUT));
+        assert_eq!(buf[(2, 0)].symbol(), "A");
     }
 }

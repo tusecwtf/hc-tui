@@ -255,7 +255,13 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
             draw_terminal_counted(pane, content, buf, now, suppressed);
         probe.cells_painted.fetch_add(cells_read, Ordering::Relaxed);
         if show_images && let Some(vt) = pane.vt_ref() {
-            crate::kitty_graphics::collect(&mut graphics_frame, &info.id, content, vt);
+            crate::kitty_graphics::collect(
+                &mut graphics_frame,
+                &info.id,
+                content,
+                vt,
+                pane.cached_virtual_placeholders(),
+            );
         }
         if used_cache {
             for span in pane.cached_hyperlinks() {

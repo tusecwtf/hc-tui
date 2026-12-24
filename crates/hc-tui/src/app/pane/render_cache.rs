@@ -28,6 +28,8 @@ pub(crate) struct PaneRenderCache {
     pub buf: ratatui::buffer::Buffer,
     /// Visible OSC 8 hyperlinks captured for the cached viewport.
     pub hyperlinks: Vec<hc_vt::ViewportHyperlink>,
+    /// Decoded `U+10EEEE` Kitty virtual placeholder cells per viewport row.
+    pub virtual_placeholder_rows: Vec<Vec<crate::kitty_graphics::VirtualPlaceholderCell>>,
 }
 
 impl Pane {
@@ -36,5 +38,14 @@ impl Pane {
         self.render_cache
             .as_ref()
             .map_or(&[], |cache| cache.hyperlinks.as_slice())
+    }
+
+    /// Cached Kitty `U+10EEEE` virtual placeholder cells from the most recent draw.
+    pub(crate) fn cached_virtual_placeholders(
+        &self,
+    ) -> &[Vec<crate::kitty_graphics::VirtualPlaceholderCell>] {
+        self.render_cache
+            .as_ref()
+            .map_or(&[], |cache| cache.virtual_placeholder_rows.as_slice())
     }
 }
