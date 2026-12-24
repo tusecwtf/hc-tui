@@ -23,7 +23,13 @@ pub(super) const PAINT_FALLBACK_DELAY: Duration = Duration::from_millis(200);
 /// bounds total wait.
 pub(super) const COLD_HISTORY_IDLE_DELAY: Duration = Duration::from_millis(1500);
 /// Hard total wait ceiling for an actively streaming core history replay.
-pub(super) const COLD_HISTORY_MAX_DELAY: Duration = Duration::from_secs(5);
+pub(super) const COLD_HISTORY_MAX_DELAY: Duration = Duration::from_secs(12);
+/// Hard total wait ceiling for an actively streaming warm (`history == 0`) core
+/// replacement paint (`\x18\x1b[!p`).
+pub(super) const WARM_CORE_PAINT_MAX_DELAY: Duration = Duration::from_secs(5);
+/// Byte cap for a warm (`history == 0`) core replacement paint before releasing
+/// without `?9001`.
+pub(super) const WARM_CORE_PAINT_MAX_BYTES: usize = 1024 * 1024;
 /// Default DATA cap before releasing without `?9001` (screen-only paints
 /// and streams without a core `Terminal::paint` header).
 pub(super) const PAINT_FALLBACK_MAX_BYTES: usize = 256 * 1024;
@@ -51,14 +57,14 @@ pub(super) enum GateEnd {
 /// Leading-prefix state for distinguishing a genuine `herdr-core`
 /// `Terminal::paint` stream (`\x18\x1b[!p`) from raw/legacy streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PrefixState {
+pub(super) enum PrefixState {
     Matching(usize),
     CorePaint,
     Other,
 }
 
 impl PrefixState {
-    fn observe(&mut self, bytes: &[u8]) {
+    pub(super) fn observe(&mut self, bytes: &[u8]) {
         let PrefixState::Matching(mut matched) = *self else {
             return;
         };
@@ -100,7 +106,7 @@ pub(super) struct PaintGate {
     prefix: PrefixState,
 }
 
-fn find_marker(bytes: &[u8]) -> Option<usize> {
+pub(super) fn find_marker(bytes: &[u8]) -> Option<usize> {
     bytes
         .windows(8)
         .position(|part| part == b"\x1b[?9001h" || part == b"\x1b[?9001l")
@@ -137,13 +143,15 @@ impl PaintGate {
         }
     }
 
-    fn is_core_history(&self) -> bool {
-        self.history_requested && self.prefix == PrefixState::CorePaint
+    fn is_core_paint(&self) -> bool {
+        self.prefix == PrefixState::CorePaint
     }
 
     fn max_bytes(&self) -> usize {
-        if self.is_core_history() {
+        if self.history_requested && self.is_core_paint() {
             self.cold_max_bytes
+        } else if self.is_core_paint() {
+            WARM_CORE_PAINT_MAX_BYTES
         } else {
             PAINT_FALLBACK_MAX_BYTES
         }
@@ -184,9 +192,13 @@ impl PaintGate {
             return Some(GateEnd::Fallback);
         }
         let started = *self.started_at.get_or_insert(now);
-        if self.is_core_history() {
-            let cap = started + COLD_HISTORY_MAX_DELAY;
-            self.deadline = Some((now + COLD_HISTORY_IDLE_DELAY).min(cap));
+        if self.is_core_paint() {
+            let cap = if self.history_requested {
+                COLD_HISTORY_MAX_DELAY
+            } else {
+                WARM_CORE_PAINT_MAX_DELAY
+            };
+            self.deadline = Some((now + COLD_HISTORY_IDLE_DELAY).min(started + cap));
         } else {
             self.deadline.get_or_insert(now + PAINT_FALLBACK_DELAY);
         }

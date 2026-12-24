@@ -5,16 +5,25 @@
 use hc_vt::{Appearance, Vt};
 use std::time::Instant;
 
-use super::paint_gate::{PAINT_FALLBACK_DELAY, PAINT_FALLBACK_MAX_BYTES};
+use super::paint_gate::{
+    COLD_HISTORY_IDLE_DELAY, COLD_HISTORY_MIN_BYTES, PAINT_FALLBACK_DELAY,
+    PAINT_FALLBACK_MAX_BYTES, PrefixState, WARM_CORE_PAINT_MAX_DELAY, find_marker,
+};
 use super::warm_images::ReplayRewriter;
 
 pub(super) struct Repaint {
     saved: Appearance,
-    tail: Vec<u8>,
-    /// DATA bytes scanned while waiting — the byte-cap half.
-    bytes: usize,
-    /// Armed at creation so a resize whose repaint never arrives (or
-    /// arrives without `?9001`) still releases on time.
+    /// Offscreen buffer holding the in-flight replacement paint until `?9001h/l`
+    /// or bounded fallback lands, keeping the live VT frozen on the previous frame.
+    staged: Vec<u8>,
+    /// Earliest byte offset in `staged` where an unexamined 8-byte marker may start.
+    scanned: usize,
+    /// Distinguishes genuine `herdr-core` replacement paints (`\x18\x1b[!p`) from
+    /// legacy/non-core streams.
+    prefix: PrefixState,
+    /// First data arrival instant, bounding total streaming wait for core paints.
+    started_at: Option<Instant>,
+    /// Armed at creation and refreshed for actively streaming core paints.
     deadline: Instant,
     /// Keeps the VT's images through the repaint; `None` without images.
     images: Option<ReplayRewriter>,
@@ -25,25 +34,20 @@ pub(super) struct Repaint {
 pub(super) enum Release {
     /// `?9001h/l` arrived — appearance restored before live bytes.
     Marker,
-    /// Still holding up to 7 tail bytes for a split marker.
+    /// Still staging offscreen while waiting for `?9001h/l`.
     Waiting,
-    /// The bounded fallback released without a marker; tail flushed.
+    /// The bounded fallback released without a marker; staged bytes flushed.
     Fallback,
-}
-
-fn barrier(bytes: &[u8]) -> Option<usize> {
-    bytes
-        .windows(8)
-        .position(|p| p == b"\x1b[?9001h" || p == b"\x1b[?9001l")
-        .map(|at| at + 8)
 }
 
 impl Repaint {
     pub fn new(vt: &mut Vt, now: Instant) -> Result<Self, hc_vt::Error> {
         Ok(Self {
             saved: vt.capture_appearance()?,
-            tail: Vec::new(),
-            bytes: 0,
+            staged: Vec::new(),
+            scanned: 0,
+            prefix: PrefixState::Matching(0),
+            started_at: None,
             deadline: now + PAINT_FALLBACK_DELAY,
             images: ReplayRewriter::for_vt(vt),
         })
@@ -54,30 +58,31 @@ impl Repaint {
         self.deadline
     }
 
-    /// A second RESIZE while this repaint still waits: what is held goes
-    /// into the VT and the bounded wait starts over. The interrupted replay
-    /// may have left the VT on the primary screen, so the image rewriter
-    /// keeps the screen it started from for the next replay, and the
-    /// screen-mode flags wait for that replay's end.
+    /// A second RESIZE while this repaint still waits: commit what was staged
+    /// into the VT and start a fresh offscreen repaint wait. The interrupted
+    /// replay may have left the VT on the primary screen, so the image rewriter
+    /// keeps the screen it started from for the next replay.
     pub fn interrupt(&mut self, vt: &mut Vt, now: Instant) {
-        if let Some(images) = &mut self.images {
-            vt.feed(&images.flush());
+        let staged = std::mem::take(&mut self.staged);
+        self.scanned = 0;
+        if !staged.is_empty() {
+            self.replay(vt, &staged);
         }
-        vt.feed(&std::mem::take(&mut self.tail));
-        self.bytes = 0;
+        self.prefix = PrefixState::Matching(0);
+        self.started_at = None;
         self.deadline = now + PAINT_FALLBACK_DELAY;
     }
 
-    /// Releases without `?9001`: the held tail is live bytes, fed now.
+    /// Releases without `?9001`: commit all staged bytes now.
     /// No appearance restore runs — the repaint frame's own bytes
     /// stand as the last word on cursor and palette.
     pub fn finish_without_marker(&mut self, vt: &mut Vt) {
-        self.flush_tail(vt);
-    }
-
-    fn flush_tail(&mut self, vt: &mut Vt) {
+        let staged = std::mem::take(&mut self.staged);
+        self.scanned = 0;
+        if !staged.is_empty() {
+            self.replay(vt, &staged);
+        }
         self.end_replay(vt);
-        vt.feed(&std::mem::take(&mut self.tail));
     }
 
     /// Replay bytes before the marker, rewritten to spare the VT's images.
@@ -93,17 +98,6 @@ impl Repaint {
     fn end_replay(&mut self, vt: &mut Vt) {
         if let Some(images) = &mut self.images {
             images.finish(vt);
-        }
-    }
-
-    /// Held-tail state after a chunk without the marker: still waiting,
-    /// or released by the bounded fallback with the tail fed live.
-    fn waiting(&mut self, vt: &mut Vt, now: Instant) -> Release {
-        if self.bytes >= PAINT_FALLBACK_MAX_BYTES || now >= self.deadline {
-            self.flush_tail(vt);
-            Release::Fallback
-        } else {
-            Release::Waiting
         }
     }
 
@@ -123,37 +117,40 @@ impl Repaint {
         now: Instant,
         restore: impl FnOnce(&mut Vt, &Appearance) -> Result<(), hc_vt::Error>,
     ) -> Result<Release, hc_vt::Error> {
-        self.bytes = self.bytes.saturating_add(bytes.len());
-        let old = self.tail.len();
-        let prefix = bytes.len().min(7);
-        let mut bridge = std::mem::take(&mut self.tail);
-        bridge.extend_from_slice(&bytes[..prefix]);
-        if let Some(end) = barrier(&bridge) {
-            self.replay(vt, &bridge[..end]);
+        if !bytes.is_empty() {
+            self.prefix.observe(bytes);
+            self.staged.extend_from_slice(bytes);
+        }
+        if let Some(rel) = find_marker(&self.staged[self.scanned..]) {
+            let end = self.scanned + rel;
+            let buf = std::mem::take(&mut self.staged);
+            self.scanned = 0;
+            self.replay(vt, &buf[..end]);
             self.end_replay(vt);
             let restored = restore(vt, &self.saved);
-            vt.feed(&bridge[end..]);
-            vt.feed(&bytes[prefix..]);
+            vt.feed(&buf[end..]);
             return restored.map(|()| Release::Marker);
         }
-        if bytes.len() <= 7 {
-            let keep = bridge.len().saturating_sub(7);
-            self.replay(vt, &bridge[..keep]);
-            self.tail.extend_from_slice(&bridge[keep..]);
-            return Ok(self.waiting(vt, now));
-        }
-        self.replay(vt, &bridge[..old]);
-        if let Some(end) = barrier(bytes) {
-            self.replay(vt, &bytes[..end]);
+        self.scanned = self.staged.len().saturating_sub(7);
+        let core = self.prefix == PrefixState::CorePaint;
+        let max_bytes = if core {
+            COLD_HISTORY_MIN_BYTES
+        } else {
+            PAINT_FALLBACK_MAX_BYTES
+        };
+        if self.staged.len() >= max_bytes || (self.started_at.is_some() && now >= self.deadline) {
+            let buf = std::mem::take(&mut self.staged);
+            self.scanned = 0;
+            self.replay(vt, &buf);
             self.end_replay(vt);
-            let restored = restore(vt, &self.saved);
-            vt.feed(&bytes[end..]);
-            return restored.map(|()| Release::Marker);
+            return Ok(Release::Fallback);
         }
-        let keep = bytes.len() - 7;
-        self.replay(vt, &bytes[..keep]);
-        self.tail.extend_from_slice(&bytes[keep..]);
-        Ok(self.waiting(vt, now))
+        let started = *self.started_at.get_or_insert(now);
+        if core {
+            self.deadline =
+                (now + COLD_HISTORY_IDLE_DELAY).min(started + WARM_CORE_PAINT_MAX_DELAY);
+        }
+        Ok(Release::Waiting)
     }
 }
 
@@ -213,17 +210,28 @@ mod large_tests {
     fn paint_spanning_a_frame_boundary_restores_before_live_tail() {
         let now = Instant::now();
         let mut vt = Vt::new(80, 24, 0);
-        vt.feed(b"\x1b[5 q\x1b]4;1;#123456\x07");
+        vt.feed(b"\x1b[5 q\x1b]4;1;#123456\x07before_repaint");
         let mut paint = Repaint::new(&mut vt, now).unwrap();
         vt.resize(40, 20).unwrap();
-        let mut bytes = b"\x18\x1b[!p".to_vec();
+        let mut bytes = b"\x18\x1b[!p\x1b[H\x1b[2J".to_vec();
         bytes.resize(16380, b' ');
-        bytes.extend_from_slice(b"\x1b[?9001l\x1b[0 q\x1b]104\x07");
+        bytes.extend_from_slice(b"\x1b[?9001l\x1b[0 q\x1b]104\x07after_repaint");
         assert_eq!(
             paint.feed(&mut vt, &bytes[..16384], now).unwrap(),
             Release::Waiting
         );
-        assert!(paint.tail.len() <= 7);
+        assert!(paint.staged.len() == 16384);
+        let mid_text = vt
+            .frame(0)
+            .unwrap()
+            .rows
+            .iter()
+            .flat_map(|row| row.cells.iter().map(|cell| cell.text.as_str()))
+            .collect::<String>();
+        assert!(
+            mid_text.contains("before_repaint"),
+            "live VT must stay untouched while staging repaint offscreen"
+        );
         assert_eq!(
             paint.feed(&mut vt, &bytes[16384..], now).unwrap(),
             Release::Marker
@@ -238,6 +246,56 @@ mod large_tests {
                 b: 0x56
             }
         );
+        let end_text = frame
+            .rows
+            .iter()
+            .flat_map(|row| row.cells.iter().map(|cell| cell.text.as_str()))
+            .collect::<String>();
+        assert!(end_text.contains("after_repaint"));
+    }
+
+    #[test]
+    fn multi_chunk_core_repaint_stages_offscreen_past_200ms_without_fallback() {
+        let t0 = Instant::now();
+        let mut vt = Vt::new(80, 24, 0);
+        vt.feed(b"stable-frame");
+        let mut paint = Repaint::new(&mut vt, t0).unwrap();
+        assert_eq!(
+            paint
+                .feed(&mut vt, b"\x18\x1b[!p\x1b[H\x1b[2Jpart-1 ", t0)
+                .unwrap(),
+            Release::Waiting
+        );
+        // 300 ms later (past the legacy 200 ms fixed deadline): still staged.
+        let t1 = t0 + std::time::Duration::from_millis(300);
+        assert_eq!(
+            paint.feed(&mut vt, b"part-2 ", t1).unwrap(),
+            Release::Waiting
+        );
+        let mid_text = vt
+            .frame(0)
+            .unwrap()
+            .rows
+            .iter()
+            .flat_map(|row| row.cells.iter().map(|cell| cell.text.as_str()))
+            .collect::<String>();
+        assert!(mid_text.contains("stable-frame"));
+        assert!(!mid_text.contains("part-1"));
+
+        // 600 ms total: ?9001l commits atomically in one shot.
+        let t2 = t0 + std::time::Duration::from_millis(600);
+        assert_eq!(
+            paint.feed(&mut vt, b"final-frame\x1b[?9001l", t2).unwrap(),
+            Release::Marker
+        );
+        let end_text = vt
+            .frame(0)
+            .unwrap()
+            .rows
+            .iter()
+            .flat_map(|row| row.cells.iter().map(|cell| cell.text.as_str()))
+            .collect::<String>();
+        assert!(end_text.contains("part-1 part-2 final-frame"));
     }
 }
 

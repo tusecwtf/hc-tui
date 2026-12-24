@@ -94,6 +94,8 @@ impl App {
             if settling && !self.size_leases.contains_key(&info.id) {
                 continue;
             }
+            let active_owns_focused =
+                info.is_focused && self.pane.target() == Some(info.id.as_str());
             if !self.size_leases.contains_key(&info.id) {
                 let mut lease = self.new_pane();
                 lease.allocate(cols, rows, SizeIntent::Passive);
@@ -106,7 +108,10 @@ impl App {
                 );
                 self.size_leases.insert(info.id.clone(), lease);
             }
-            if !settling && let Some(lease) = self.size_leases.get_mut(&info.id) {
+            if !settling
+                && let Some(lease) = self.size_leases.get_mut(&info.id)
+                && (!active_owns_focused || lease.allocated_size() != (cols, rows))
+            {
                 lease.allocate(cols, rows, alloc_intent);
             }
         }

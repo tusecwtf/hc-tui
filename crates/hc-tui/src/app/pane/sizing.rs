@@ -78,7 +78,13 @@ impl Pane {
                     return;
                 }
                 live.size_owned = true;
-                if changed || live.registered_grid != (cols, rows) || live.core_grid != (cols, rows)
+                let already_in_flight = !changed
+                    && live.registered_grid == (cols, rows)
+                    && live.resize_echoes.waiting();
+                if !already_in_flight
+                    && (changed
+                        || live.registered_grid != (cols, rows)
+                        || live.core_grid != (cols, rows))
                 {
                     if live.registered_grid == (cols, rows) && live.core_grid != (cols, rows) {
                         live.force_size_claim = true;

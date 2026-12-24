@@ -427,3 +427,45 @@ async fn late_host_facts_during_cold_staging_apply_to_promoted_vt() {
         b"\x1b[6;22;11t"
     );
 }
+
+#[tokio::test]
+async fn warm_core_paint_extends_deadline_past_200ms_and_commits_atomically() {
+    // Seed a live painted observer so we can hand it over as a warm (`history == 0`) attach.
+    let (mut observer, mut orx, mut oaccept) = rig();
+    observer.want(Some(spec(Role::Observe)));
+    let mut ocore = serve(&mut oaccept, true).await;
+    step_until_live(&mut observer, &mut orx).await;
+    paint(&mut observer, &mut orx, &mut ocore, b"warm-before").await;
+    let retained = observer.take_warm().expect("live warm screen");
+
+    let (mut pane, mut rx, mut accept) = rig();
+    pane.want_retained(Some(spec(Role::Active)), Some(retained));
+    let (mut core, params) = timeout(T, accept.recv()).await.unwrap().unwrap();
+    assert_eq!(params.history, 0, "warm attach must request history == 0");
+    core.read_hello().await;
+    core.answer_hello(true, testcore::METHODS, &[]).await;
+    let req = core.read_request().await;
+    core.reply(
+        &req["id"],
+        testcore::attach_result(CH, testcore::minimal_terminal(), true),
+    )
+    .await;
+    step_until_live(&mut pane, &mut rx).await;
+
+    let t0 = Instant::now();
+    raw_paint_at(&mut pane, &mut rx, &mut core, b"\x18\x1b[!p\x1b[H\x1b[2Jmid", t0).await;
+    assert!(!pane.is_painted());
+    assert!(vt_text(&mut pane).contains("warm-before"));
+
+    let t1 = t0 + Duration::from_millis(300);
+    raw_paint_at(&mut pane, &mut rx, &mut core, b"-chunk", t1).await;
+    assert!(!pane.is_painted(), "warm core paint must not trip 200ms fallback");
+    assert!(pane.paint_fallback().is_none());
+    assert!(vt_text(&mut pane).contains("warm-before"));
+
+    let t2 = t0 + Duration::from_millis(600);
+    raw_paint_at(&mut pane, &mut rx, &mut core, b"-done\x1b[?9001l", t2).await;
+    assert!(pane.is_painted());
+    assert!(pane.paint_fallback().is_none());
+    assert!(vt_text(&mut pane).contains("mid-chunk-done"));
+}

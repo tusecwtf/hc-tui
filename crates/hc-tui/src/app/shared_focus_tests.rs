@@ -1153,3 +1153,58 @@ async fn auto_claim_size_click_in_reporting_pane_draws_and_clears_layout_geometr
     drain_events(&mut app).await;
     assert_no_claiming_or_focus_frames(&mut active, 40).await;
 }
+
+#[tokio::test]
+async fn auto_claim_size_suppresses_duplicate_in_flight_resize_on_repeated_draws() {
+    let (mut app, mut requests) = test_app(vec![make_term("t1", "tab1", 1, 150, 45)]);
+    app.shell.auto_claim_size = true;
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+    app.focused = Some("t1".into());
+    app.refresh_projection();
+    app.sync_target();
+    let (mut active, active_params) = serve_until(&mut requests, &app, "t1", false).await;
+    assert!(!active_params.resumed, "active attach claims size");
+    let alloc = (active_params.cols, active_params.rows);
+
+    // Drawing creates the accompanying SizeLease for the focused pane; it keeps
+    // `lease_open_intent` so ownership survives focus leaving the tab.
+    draw_now(&mut app, &mut term);
+    let (mut lease, lease_params) = serve_until(&mut requests, &app, "t1", false).await;
+    assert_eq!((lease_params.cols, lease_params.rows), alloc);
+
+    active
+        .send_stream(CH, Kind::Data, b"\x1b[?9001lready")
+        .await;
+    while !app.pane.has_fresh_paint() {
+        drive_one(&mut app).await;
+    }
+    draw_now(&mut app, &mut term);
+    drain_events(&mut app).await;
+    // Active sends one claiming Resize; drain any initial startup Focus/Facts frames
+    // on both active and lease before asserting repeated draws emit nothing extra.
+    let resize = read_kind(&mut active, Kind::Resize).await;
+    assert_eq!(
+        (
+            u16::from_le_bytes([resize.payload[0], resize.payload[1]]),
+            u16::from_le_bytes([resize.payload[2], resize.payload[3]])
+        ),
+        alloc
+    );
+    while matches!(
+        timeout(std::time::Duration::from_millis(20), active.try_read_frame()).await,
+        Ok(Some(_))
+    ) {}
+    while matches!(
+        timeout(std::time::Duration::from_millis(20), lease.try_read_frame()).await,
+        Ok(Some(_))
+    ) {}
+
+    // Repeated draw and claim allocate while the echo is still in flight must not
+    // emit a duplicate Resize on either active or the focused SizeLease.
+    draw_now(&mut app, &mut term);
+    app.pane.allocate(alloc.0, alloc.1, pane::SizeIntent::Claim);
+    drain_events(&mut app).await;
+    assert_no_claiming_or_focus_frames(&mut active, 40).await;
+    assert_no_claiming_or_focus_frames(&mut lease, 40).await;
+}
