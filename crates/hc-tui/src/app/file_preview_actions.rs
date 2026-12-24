@@ -13,9 +13,7 @@ use super::file_preview::{FilePreviewStatus, LinkHover};
 use super::input::{MouseEventKind, MouseInput};
 use super::popup::{POPUP_LABEL, PopupPending};
 use crate::config::FileLinkAction;
-use crate::file_links::{
-    ResolvedLink, expand_opener_argv, opener_supports_remote, resolve_pane_link,
-};
+use crate::file_links::{ResolvedLink, expand_opener_argv, opener_supports_remote};
 use crate::operations::Action;
 use crate::popup_size::{PopupSize, resolve_popup_geometry};
 
@@ -64,8 +62,7 @@ impl App {
         };
         let target = format!("{}{}", modal.resolved_path, modal.link.location_suffix());
         modal.copied_badge = true;
-        let sequence = crate::selection::osc52_sequence(target.as_bytes());
-        let _ = (self.host_control)(sequence.as_bytes());
+        self.write_host_clipboard(target.as_bytes());
         self.show_copy_feedback(Instant::now());
     }
 
@@ -166,12 +163,14 @@ impl App {
         };
         let machine = modal.machine.clone();
         let resolved = modal.resolved_path.clone();
+        let cwd = modal.cwd.clone();
         let line = modal.link.line;
         let end_line = modal.link.end_line;
         let column = modal.link.column;
         let _ = self.try_open_file_external(
             machine.as_deref(),
             &resolved,
+            cwd.as_deref(),
             line,
             end_line,
             column,
@@ -179,10 +178,12 @@ impl App {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_open_file_external(
         &mut self,
         machine: Option<&str>,
         resolved_path: &str,
+        cwd: Option<&str>,
         line: Option<u32>,
         end_line: Option<u32>,
         column: Option<u32>,
@@ -216,6 +217,7 @@ impl App {
             end_line,
             column,
             effective_machine,
+            cwd,
         ) else {
             return false;
         };
@@ -228,13 +230,16 @@ impl App {
         }
     }
 
-    /// Updates `Ctrl+Hover` / `Super+Hover` link hint over panes with zero work
-    /// on unmodified mouse moves. Returns `true` only when visible hint changed.
+    /// Updates `Ctrl+Hover` / `Super+Hover` / `Ctrl+Shift+Hover` link hint over
+    /// panes with zero work on unmodified mouse moves. Returns `true` only when
+    /// visible hint changed.
     pub(super) fn update_link_hover(&mut self, mouse: MouseInput) -> bool {
         if mouse.kind != MouseEventKind::Moved {
             return false;
         }
-        let link_mod = mouse.mods == Mods::CTRL || mouse.mods == Mods::SUPER;
+        let copy_mod = mouse.mods == Mods::CTRL.union(Mods::SHIFT)
+            || mouse.mods == Mods::SUPER.union(Mods::SHIFT);
+        let link_mod = mouse.mods == Mods::CTRL || mouse.mods == Mods::SUPER || copy_mod;
         if !link_mod {
             return self.link_hover.take().is_some();
         }
@@ -255,7 +260,8 @@ impl App {
             .find(|hit| hit.inner_rect.contains(Position::new(mouse.col, mouse.row)))
             .and_then(|hit| {
                 let vt = self.displayed_pane(&hit.pane_id)?.vt_ref()?;
-                let resolved = resolve_pane_link(
+                let resolved = self.resolve_pane_link_at(
+                    &hit.pane_id,
                     vt,
                     mouse.col.saturating_sub(hit.inner_rect.x),
                     mouse.row.saturating_sub(hit.inner_rect.y),
@@ -263,34 +269,62 @@ impl App {
                 Some(match resolved {
                     ResolvedLink::Web(url) => LinkHover {
                         label: url,
-                        hint: "ctrl+click open",
+                        hint: if copy_mod {
+                            "ctrl+shift+click copy url"
+                        } else {
+                            "ctrl+click open"
+                        },
                     },
                     ResolvedLink::File(file) => {
                         let machine = crate::project::machine_of(&hit.pane_id);
                         let loc = file.location_suffix();
-                        let label = match machine {
-                            Some(m) => format!("{m}:{}{loc}", file.path),
-                            None => format!("{}{loc}", file.path),
+                        let label = if copy_mod {
+                            let cwd = self
+                                .view
+                                .inventory
+                                .get(&hit.pane_id)
+                                .and_then(crate::workspace_branch::folder);
+                            let home = if !self.image_paste_remote && machine.is_none() {
+                                self.branch.home.as_deref()
+                            } else {
+                                self.remote_homes
+                                    .get(&machine.map(str::to_owned))
+                                    .map(String::as_str)
+                            };
+                            let abs = crate::file_links::resolve_path(&file.path, cwd, home);
+                            match machine {
+                                Some(m) => format!("{m}:{abs}"),
+                                None => abs,
+                            }
+                        } else {
+                            match machine {
+                                Some(m) => format!("{m}:{}{loc}", file.path),
+                                None => format!("{}{loc}", file.path),
+                            }
                         };
-                        let hint = match self.shell.file_link_action {
-                            FileLinkAction::Preview
-                                if crate::file_links::is_audio_path(&file.path) =>
-                            {
-                                "ctrl+click play"
+                        let hint = if copy_mod {
+                            "ctrl+shift+click copy path"
+                        } else {
+                            match self.shell.file_link_action {
+                                FileLinkAction::Preview
+                                    if crate::file_links::is_audio_path(&file.path) =>
+                                {
+                                    "ctrl+click play"
+                                }
+                                FileLinkAction::Editor
+                                    if crate::file_links::is_audio_path(&file.path) =>
+                                {
+                                    "ctrl+click play"
+                                }
+                                FileLinkAction::Editor
+                                    if crate::file_links::is_image_path(&file.path) =>
+                                {
+                                    "ctrl+click preview"
+                                }
+                                FileLinkAction::Preview => "ctrl+click preview",
+                                FileLinkAction::Editor => "ctrl+click edit",
+                                FileLinkAction::External => "ctrl+click open",
                             }
-                            FileLinkAction::Editor
-                                if crate::file_links::is_audio_path(&file.path) =>
-                            {
-                                "ctrl+click play"
-                            }
-                            FileLinkAction::Editor
-                                if crate::file_links::is_image_path(&file.path) =>
-                            {
-                                "ctrl+click preview"
-                            }
-                            FileLinkAction::Preview => "ctrl+click preview",
-                            FileLinkAction::Editor => "ctrl+click edit",
-                            FileLinkAction::External => "ctrl+click open",
                         };
                         LinkHover { label, hint }
                     }

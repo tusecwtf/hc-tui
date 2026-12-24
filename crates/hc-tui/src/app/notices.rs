@@ -23,12 +23,15 @@ impl App {
     /// The reference's `show_copy_feedback`: two seconds of the copy
     /// card when `[ui.toast.clipboard]` is enabled.
     pub(super) fn show_copy_feedback(&mut self, now: Instant) -> bool {
+        self.show_copy_feedback_message("copied to clipboard".to_owned(), now)
+    }
+
+    /// Shows the copy feedback card with a custom message (e.g. a copied path).
+    pub(super) fn show_copy_feedback_message(&mut self, message: String, now: Instant) -> bool {
         if !self.shell.clipboard_toast_enabled {
             return false;
         }
-        self.copy_feedback = Some(CopyFeedback {
-            message: "copied to clipboard".to_owned(),
-        });
+        self.copy_feedback = Some(CopyFeedback { message });
         self.copy_feedback_deadline = Some(now + Duration::from_secs(2));
         true
     }

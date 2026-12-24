@@ -183,6 +183,8 @@ impl App {
         let mut image_read_done_open = true;
         let mut update_open = true;
         let mut file_preview_open = true;
+        let mut path_copy_open = true;
+        let mut external_open_open = true;
         let mut need_pane_sync = true;
         let mut pending_event: Option<UiEvent> = None;
         let mut consecutive_mouse_turns: u8 = 0;
@@ -272,6 +274,28 @@ impl App {
                         kind = WakeKind::View;
                     }
                     None => file_preview_open = false,
+                },
+                resp = self.path_copy_rx.recv(), if path_copy_open => match resp {
+                    Some(first) => {
+                        self.on_path_copy_response(first);
+                        while let Ok(resp) = self.path_copy_rx.try_recv() {
+                            self.on_path_copy_response(resp);
+                        }
+                        dirty = true;
+                        kind = WakeKind::View;
+                    }
+                    None => path_copy_open = false,
+                },
+                err = self.external_open_res_rx.recv(), if external_open_open => match err {
+                    Some((title, body)) => {
+                        self.show_notice(&title, &body);
+                        while let Ok((t, b)) = self.external_open_res_rx.try_recv() {
+                            self.show_notice(&t, &b);
+                        }
+                        dirty = true;
+                        kind = WakeKind::View;
+                    }
+                    None => external_open_open = false,
                 },
                 seen = self.seen_rx.recv(), if seen_open => match seen {
                     Some(first) => {

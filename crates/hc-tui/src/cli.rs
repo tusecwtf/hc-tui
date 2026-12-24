@@ -247,6 +247,13 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
         input_control.written(bytes);
         Ok(())
     }));
+    #[cfg(windows)]
+    app.set_host_clipboard_write(Arc::new(|bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        std::thread::spawn(move || {
+            let _ = crate::clipboard::windows::write_text(&text);
+        });
+    }));
     // The install channel gates in-place upgrades: a package-managed
     // or dev-build binary never gets `↵ update` (issue #44).
     app.set_install_source(crate::install_source::current(|key| {

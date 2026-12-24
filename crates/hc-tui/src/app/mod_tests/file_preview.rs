@@ -1031,3 +1031,220 @@ async fn preview_soft_wraps_long_lines_to_modal_width_and_toggles_with_w() {
         "toggling wrap back on should show wrapped tail again:\n{rewrapped}"
     );
 }
+
+fn ctrl_shift_click(app: &mut App, col: u16, row: u16) -> MouseOutcome {
+    app.on_mouse(MouseInput {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        col,
+        row,
+        mods: Mods::CTRL.union(Mods::SHIFT),
+        sgr_position: None,
+    })
+}
+
+fn attach_native_clipboard(app: &mut App) -> Arc<Mutex<Vec<String>>> {
+    let copied = Arc::new(Mutex::new(Vec::new()));
+    let hook = Arc::clone(&copied);
+    app.set_host_clipboard_write(Arc::new(move |bytes| {
+        hook.lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(bytes).into_owned());
+    }));
+    copied
+}
+
+async fn recv_path_copy_response(app: &mut App) {
+    let resp = tokio::time::timeout(Duration::from_secs(5), app.path_copy_rx.recv())
+        .await
+        .expect("timed out waiting for path copy response")
+        .expect("path copy channel closed");
+    app.on_path_copy_response(resp);
+}
+
+#[tokio::test]
+async fn ctrl_shift_click_copies_pure_absolute_path_on_local_and_remote_panes() {
+    // Local Linux pane: relative path with line/col, ~/ path, OSC 8 #L42, and plain text.
+    let mut vt = hc_vt::Vt::new(100, 10, 1024);
+    vt.feed(
+        b"src/app.rs:12:4 ~/notes.md \x1b]8;;file:///opt/data/a.png#L42\x1b\\img\x1b]8;;\x1b\\ plain\x1b[?1000;1006h",
+    );
+    let PreviewHarness {
+        mut app,
+        host_bytes,
+        ..
+    } = app_for_pane("t1", "/work/demo", vt);
+    let native = attach_native_clipboard(&mut app);
+    app.branch.home = Some("/home/alice".into());
+    draw_to(&mut app, 100, 30);
+    let rect = app.hit_map.panes[0].inner_rect;
+
+    // Relative path with :12:4 -> pure absolute path without suffix.
+    ctrl_shift_click(&mut app, rect.x + 2, rect.y);
+    assert_eq!(native.lock().unwrap().last().map(String::as_str), Some("/work/demo/src/app.rs"));
+    let osc = String::from_utf8_lossy(&host_bytes.lock().unwrap()).into_owned();
+    assert!(
+        osc.contains(&crate::selection::osc52_sequence(b"/work/demo/src/app.rs")),
+        "{osc:?}"
+    );
+
+    // ~/notes.md uses local home.
+    ctrl_shift_click(&mut app, rect.x + 18, rect.y);
+    assert_eq!(native.lock().unwrap().last().map(String::as_str), Some("/home/alice/notes.md"));
+
+    // OSC 8 file:// URI strips #L42.
+    ctrl_shift_click(&mut app, rect.x + 28, rect.y);
+    assert_eq!(native.lock().unwrap().last().map(String::as_str), Some("/opt/data/a.png"));
+
+    // Non-link text still forwards to mouse-reporting pane.
+    let before = app.pane.input_backlog().0;
+    ctrl_shift_click(&mut app, rect.x + 33, rect.y);
+    assert_eq!(app.pane.input_backlog().0, before + 1);
+
+    // Remote Linux pane (`host-a/t1`): ~/ resolves asynchronously via machine.exec.
+    let mut vt_remote = hc_vt::Vt::new(100, 10, 1024);
+    vt_remote.feed(
+        b"file://host-a/srv/foo.rs#L9 ~/cfg.toml https://example.com/a",
+    );
+    let PreviewHarness {
+        app: mut fapp,
+        host_bytes: fbytes,
+        ..
+    } = app_for_pane("host-a/t1", "/srv/proj", vt_remote);
+    let fnative = attach_native_clipboard(&mut fapp);
+    let (rpc_tx, rpc_rx) = mpsc::channel(4);
+    let (req_tx, _req_rx) = mpsc::channel(16);
+    let _server = serve(
+        rpc_rx,
+        req_tx,
+        PREVIEW_METHODS,
+        Arc::new(|req: &Value| match req["method"].as_str() {
+            Some("machine.exec") => ran(0, false, "/home/alice\n", ""),
+            _ => rpc_error(-32601, "unknown_method"),
+        }),
+    );
+    fapp.set_operations(testcore::shared_rpc_opener(rpc_tx));
+    draw_to(&mut fapp, 100, 30);
+    let frect = fapp.hit_map.panes[0].inner_rect;
+
+    // Host-aware file://host-a/... accepted and stripped.
+    ctrl_shift_click(&mut fapp, frect.x + 12, frect.y);
+    assert_eq!(fnative.lock().unwrap().last().map(String::as_str), Some("/srv/foo.rs"));
+
+    // Remote ~/ triggers async home probe and copies resolved path.
+    ctrl_shift_click(&mut fapp, frect.x + 30, frect.y);
+    recv_path_copy_response(&mut fapp).await;
+    assert_eq!(
+        fnative.lock().unwrap().last().map(String::as_str),
+        Some("/home/alice/cfg.toml")
+    );
+    let fosc = String::from_utf8_lossy(&fbytes.lock().unwrap()).into_owned();
+    assert!(fosc.contains(&crate::selection::osc52_sequence(
+        b"/home/alice/cfg.toml"
+    )));
+
+    // Web URL copies URL.
+    ctrl_shift_click(&mut fapp, frect.x + 42, frect.y);
+    assert_eq!(
+        fnative.lock().unwrap().last().map(String::as_str),
+        Some("https://example.com/a")
+    );
+
+    // Ctrl+Shift+Hover shows resolved path and copy hint.
+    let hover = fapp.on_mouse(MouseInput {
+        kind: MouseEventKind::Moved,
+        col: frect.x + 30,
+        row: frect.y,
+        mods: Mods::CTRL.union(Mods::SHIFT),
+        sgr_position: None,
+    });
+    assert_eq!(hover, MouseOutcome::Changed);
+    let bar_screen = buffer_text(&draw_to(&mut fapp, 100, 30));
+    assert!(
+        bar_screen.contains("ctrl+shift+click copy path")
+            && bar_screen.contains("/home/alice/cfg.toml"),
+        "{bar_screen}"
+    );
+
+    // Remote Windows pane (`host-b/t1`): backslash paths and PowerShell $HOME probe.
+    let mut vt_win = hc_vt::Vt::new(100, 10, 1024);
+    vt_win.feed(br"src\main.rs:7 C:\temp\a.png:3 ~/win.txt");
+    let PreviewHarness {
+        app: mut zapp,
+        ..
+    } = app_for_pane("host-b/t1", r"C:\work\demo", vt_win);
+    let znative = attach_native_clipboard(&mut zapp);
+    let (zrpc_tx, zrpc_rx) = mpsc::channel(4);
+    let (zreq_tx, _zreq_rx) = mpsc::channel(16);
+    let _zserver = serve(
+        zrpc_rx,
+        zreq_tx,
+        PREVIEW_METHODS,
+        Arc::new(|req: &Value| match req["method"].as_str() {
+            Some("machine.exec") => {
+                let is_ps = req["params"]["argv"][0].as_str() == Some("powershell.exe");
+                if is_ps {
+                    ran(0, false, r"C:\Users\alice", "")
+                } else {
+                    ran(127, false, "", "sh not found")
+                }
+            }
+            _ => rpc_error(-32601, "unknown_method"),
+        }),
+    );
+    zapp.set_operations(testcore::shared_rpc_opener(zrpc_tx));
+    draw_to(&mut zapp, 100, 30);
+    let zrect = zapp.hit_map.panes[0].inner_rect;
+
+    ctrl_shift_click(&mut zapp, zrect.x + 2, zrect.y);
+    assert_eq!(
+        znative.lock().unwrap().last().map(String::as_str),
+        Some(r"C:\work\demo\src\main.rs")
+    );
+    ctrl_shift_click(&mut zapp, zrect.x + 16, zrect.y);
+    assert_eq!(
+        znative.lock().unwrap().last().map(String::as_str),
+        Some(r"C:\temp\a.png")
+    );
+    ctrl_shift_click(&mut zapp, zrect.x + 32, zrect.y);
+    recv_path_copy_response(&mut zapp).await;
+    assert_eq!(
+        znative.lock().unwrap().last().map(String::as_str),
+        Some(r"C:\Users\alice\win.txt")
+    );
+}
+
+#[tokio::test]
+async fn ctrl_shift_click_inside_popup_copies_path() {
+    let mut vt = hc_vt::Vt::new(80, 10, 1024);
+    vt.feed(b"see src/lib.rs:5 ok");
+    let PreviewHarness { mut app, .. } = app_for_pane("t1", "/work/demo", vt);
+    let native = attach_native_clipboard(&mut app);
+
+    let mut popup_vt = hc_vt::Vt::new(60, 10, 1024);
+    popup_vt.feed(b"popup /tmp/hello.txt:99");
+    let mut popup_pane = crate::app::pane::Pane::new(app.pane_tx.clone(), app.open_attach.clone());
+    popup_pane.install_vt(popup_vt);
+    let mut popup_term = crate::sidebar::fixture::term("p1");
+    popup_term.cwd = "/popup".into();
+    let t1_term = app.view.inventory.get("t1").unwrap().clone();
+    app.view.inventory_mut().replace(2, vec![t1_term, popup_term]);
+    app.popup = Some(crate::app::popup::PopupState {
+        pane: popup_pane,
+        terminal: "p1".into(),
+        width: None,
+        height: None,
+        owner_tab: None,
+        persistent: false,
+        key: None,
+        created_ms: 1,
+        seen: true,
+        worker: None,
+    });
+    draw_to(&mut app, 100, 30);
+    let prect = app.hit_map.popup.as_ref().unwrap().inner_rect;
+    ctrl_shift_click(&mut app, prect.x + 8, prect.y);
+    assert_eq!(
+        native.lock().unwrap().last().map(String::as_str),
+        Some("/tmp/hello.txt")
+    );
+}

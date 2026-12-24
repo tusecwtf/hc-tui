@@ -10,7 +10,9 @@ use super::App;
 use super::file_preview_html::{HtmlPreviewState, HtmlViewMode};
 use super::file_preview_image::LoadedImage;
 use super::file_preview_player::AudioPreviewState;
-use super::file_preview_worker::{self, PreviewContent, ReadRequest, ReadResponse};
+use super::file_preview_worker::{
+    self, PathCopyRequest, PathCopyResponse, PreviewContent, ReadRequest, ReadResponse,
+};
 use crate::chrome::file_preview::{
     FilePreviewView, FilePreviewViewStatus, PreviewAudioView, PreviewHtmlMode, PreviewHtmlView,
     PreviewImageView, SearchMatch, preview_body_size, wrap,
@@ -193,6 +195,29 @@ impl FilePreviewModal {
     }
 }
 
+pub(super) fn format_copied_path(path: &str) -> String {
+    const MAX_CHARS: usize = 48;
+    let count = path.chars().count();
+    if count <= MAX_CHARS {
+        return format!("copied: {path}");
+    }
+    let tail: String = path.chars().rev().take(MAX_CHARS - 1).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("copied: \u{2026}{tail}")
+}
+
+fn local_env_home() -> Option<String> {
+    #[cfg(windows)]
+    {
+        std::env::var("USERPROFILE")
+            .ok()
+            .filter(|h| !h.is_empty())
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("HOME").ok().filter(|h| !h.is_empty())
+    }
+}
+
 impl App {
     pub fn set_remote_core_target(&mut self, target: Option<String>) {
         self.remote_core_target = target;
@@ -207,10 +232,17 @@ impl App {
             self.file_preview_tx = tx;
             rx
         });
-        self.file_preview_task = Some(file_preview_worker::spawn_worker(
+        let copy_requests = self.path_copy_req_rx.take().unwrap_or_else(|| {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            self.path_copy_tx = tx;
+            rx
+        });
+        self.file_preview_task = Some(file_preview_worker::spawn_worker_with_copy(
             Some(open),
             requests,
             self.file_preview_res_tx.clone(),
+            copy_requests,
+            self.path_copy_res_tx.clone(),
         ));
     }
 
@@ -218,13 +250,104 @@ impl App {
         if self.file_preview_task.is_none()
             && tokio::runtime::Handle::try_current().is_ok()
             && let Some(requests) = self.file_preview_req_rx.take()
+            && let Some(copy_requests) = self.path_copy_req_rx.take()
         {
-            self.file_preview_task = Some(file_preview_worker::spawn_worker(
+            self.file_preview_task = Some(file_preview_worker::spawn_worker_with_copy(
                 None,
                 requests,
                 self.file_preview_res_tx.clone(),
+                copy_requests,
+                self.path_copy_res_tx.clone(),
             ));
         }
+    }
+
+    pub(super) fn resolve_pane_link_at(
+        &self,
+        pane_id: &str,
+        vt: &hc_vt::Vt,
+        col: u16,
+        row: u16,
+    ) -> Option<crate::file_links::ResolvedLink> {
+        let mut allowed_hosts: Vec<&str> = Vec::new();
+        let machine = crate::project::machine_of(pane_id);
+        if let Some(m) = machine {
+            allowed_hosts.push(m);
+            if let Some(machines) = self.view.machines.as_deref()
+                && let Some(entry) = machines.iter().find(|entry| entry.name == m)
+            {
+                if let Some(hostname) = entry.hostname.as_deref()
+                    && !hostname.is_empty()
+                {
+                    allowed_hosts.push(hostname);
+                }
+                if !entry.host.is_empty() {
+                    allowed_hosts.push(entry.host.as_str());
+                }
+            }
+        } else {
+            if let Some(core) = self.view.core.as_ref() {
+                if let Some(hostname) = core.hostname.as_deref()
+                    && !hostname.is_empty()
+                {
+                    allowed_hosts.push(hostname);
+                }
+                if !core.name.is_empty() {
+                    allowed_hosts.push(core.name.as_str());
+                }
+            }
+            if let Some(remote) = self.remote_core_target.as_deref()
+                && !remote.is_empty()
+            {
+                allowed_hosts.push(remote);
+            }
+        }
+        crate::file_links::resolve_pane_link_with_hosts(vt, col, row, &allowed_hosts)
+    }
+
+    /// Resolves the pure absolute path in the source pane's filesystem namespace
+    /// (stripping `:line:col` / `#L...`) and copies it to the clicked terminal's clipboard.
+    pub(super) fn copy_file_link_path(&mut self, pane_id: &str, link: FileLink) {
+        self.link_hover = None;
+        let machine = crate::project::machine_of(pane_id).map(str::to_owned);
+        let cwd = self
+            .view
+            .inventory
+            .get(pane_id)
+            .and_then(crate::workspace_branch::folder)
+            .map(str::to_owned);
+        let home = if !self.image_paste_remote && machine.is_none() {
+            self.branch.home.clone().or_else(local_env_home)
+        } else {
+            self.remote_homes.get(&machine).cloned()
+        };
+        if crate::file_links::path_needs_home(&link.path) && home.is_none() {
+            self.ensure_file_preview_worker();
+            let req = PathCopyRequest {
+                machine,
+                raw_path: link.path,
+                cwd,
+            };
+            if self.path_copy_tx.try_send(req).is_err() {
+                self.show_notice("Copy path failed", "Cannot resolve remote home directory");
+            }
+            return;
+        }
+        let resolved = resolve_path(&link.path, cwd.as_deref(), home.as_deref());
+        self.write_host_clipboard(resolved.as_bytes());
+        self.show_copy_feedback_message(format_copied_path(&resolved), Instant::now());
+        self.sched.mark_dirty(Instant::now());
+    }
+
+    pub(super) fn on_path_copy_response(&mut self, resp: PathCopyResponse) {
+        if let Some(home) = resp.home
+            && !home.is_empty()
+        {
+            self.remote_homes.insert(resp.machine, home);
+        }
+        self.write_host_clipboard(resp.resolved_path.as_bytes());
+        self.show_copy_feedback_message(format_copied_path(&resp.resolved_path), Instant::now());
+        self.sched.mark_dirty(Instant::now());
     }
 
     /// Dispatches `Ctrl+Click` / `Super+Click` on a resolved file link from `pane_id`.
@@ -238,22 +361,26 @@ impl App {
             .and_then(crate::workspace_branch::folder)
             .map(str::to_owned);
         let local_home = (!self.image_paste_remote && machine.is_none())
-            .then(|| self.branch.home.clone())
+            .then(|| self.branch.home.clone().or_else(local_env_home))
             .flatten();
+        let known_home = local_home
+            .clone()
+            .or_else(|| self.remote_homes.get(&machine).cloned());
 
         match self.shell.file_link_action {
             FileLinkAction::Editor
                 if !crate::file_links::is_image_path(&link.path)
                     && !crate::file_links::is_audio_path(&link.path) =>
             {
-                let resolved = resolve_path(&link.path, cwd.as_deref(), local_home.as_deref());
+                let resolved = resolve_path(&link.path, cwd.as_deref(), known_home.as_deref());
                 self.open_file_in_editor_popup(machine, resolved, cwd, link.line);
             }
             FileLinkAction::External => {
-                let resolved = resolve_path(&link.path, cwd.as_deref(), local_home.as_deref());
+                let resolved = resolve_path(&link.path, cwd.as_deref(), known_home.as_deref());
                 if !self.try_open_file_external(
                     machine.as_deref(),
                     &resolved,
+                    cwd.as_deref(),
                     link.line,
                     link.end_line,
                     link.column,
@@ -314,6 +441,7 @@ impl App {
     }
 
     pub(super) fn on_file_preview_response(&mut self, resp: ReadResponse) {
+        let mut cached_home: Option<(Option<String>, String)> = None;
         let Some(modal) = self.file_preview.as_mut() else {
             return;
         };
@@ -323,6 +451,11 @@ impl App {
         match resp.result {
             Ok(loaded) => {
                 modal.resolved_path = loaded.resolved_path;
+                if let Some(ref home) = loaded.home
+                    && !home.is_empty()
+                {
+                    cached_home = Some((modal.machine.clone(), home.clone()));
+                }
                 if loaded.home.is_some() {
                     modal.home = loaded.home;
                 }
@@ -385,12 +518,20 @@ impl App {
             }
             Err(err) => {
                 modal.resolved_path = err.resolved_path;
+                if let Some(ref home) = err.home
+                    && !home.is_empty()
+                {
+                    cached_home = Some((modal.machine.clone(), home.clone()));
+                }
                 if err.home.is_some() {
                     modal.home = err.home;
                 }
                 modal.status = FilePreviewStatus::Error(err.message);
                 modal.pending_center_target = false;
             }
+        }
+        if let Some((machine, home)) = cached_home {
+            self.remote_homes.insert(machine, home);
         }
         self.sched.mark_dirty(Instant::now());
     }

@@ -21,7 +21,9 @@ use super::file_preview_fallback::{build_loaded_preview, read_local_file, try_rp
 use super::file_preview_html::LoadedHtml;
 use super::file_preview_html_load::load_html;
 use super::file_preview_image::{LoadedImage, load_image};
-use crate::file_links::{is_audio_path, is_html_path, is_image_path, resolve_path};
+use crate::file_links::{
+    is_audio_path, is_html_path, is_image_path, path_needs_home, resolve_path,
+};
 use crate::selection::base64_decode;
 
 /// Maximum number of lines requested per preview window.
@@ -75,30 +77,91 @@ pub(super) struct ReadResponse {
     pub result: Result<LoadedPreview, ReadError>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct PathCopyRequest {
+    pub machine: Option<String>,
+    pub raw_path: String,
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PathCopyResponse {
+    pub machine: Option<String>,
+    pub home: Option<String>,
+    pub resolved_path: String,
+}
+
 pub(super) enum RpcOutcome {
     Done(Result<LoadedPreview, ReadError>),
     Fallback,
 }
 
-pub(super) fn spawn_worker(
+pub(super) fn spawn_worker_with_copy(
     open: Option<OpenRpc>,
     mut requests: mpsc::Receiver<ReadRequest>,
     results: mpsc::Sender<ReadResponse>,
+    mut copy_requests: mpsc::Receiver<PathCopyRequest>,
+    copy_results: mpsc::Sender<PathCopyResponse>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut client: Option<Client> = None;
         let mut homes: BTreeMap<Option<String>, Option<String>> = BTreeMap::new();
-        while let Some(mut req) = requests.recv().await {
-            while let Ok(newer) = requests.try_recv() {
-                req = newer;
-            }
-            let seq = req.seq;
-            let result = execute_read(&open, &mut client, &mut homes, &req).await;
-            if results.send(ReadResponse { seq, result }).await.is_err() {
-                return;
+        let mut preview_open = true;
+        let mut copy_open = true;
+        while preview_open || copy_open {
+            tokio::select! {
+                req = requests.recv(), if preview_open => match req {
+                    Some(mut req) => {
+                        while let Ok(newer) = requests.try_recv() {
+                            req = newer;
+                        }
+                        let seq = req.seq;
+                        let result = execute_read(&open, &mut client, &mut homes, &req).await;
+                        if results.send(ReadResponse { seq, result }).await.is_err() {
+                            preview_open = false;
+                        }
+                    }
+                    None => preview_open = false,
+                },
+                creq = copy_requests.recv(), if copy_open => match creq {
+                    Some(creq) => {
+                        let resp = execute_copy_path(&open, &mut client, &mut homes, creq).await;
+                        if copy_results.send(resp).await.is_err() {
+                            copy_open = false;
+                        }
+                    }
+                    None => copy_open = false,
+                },
             }
         }
     })
+}
+
+async fn execute_copy_path(
+    open: &Option<OpenRpc>,
+    client: &mut Option<Client>,
+    homes: &mut BTreeMap<Option<String>, Option<String>>,
+    req: PathCopyRequest,
+) -> PathCopyResponse {
+    let mut home = homes.get(&req.machine).cloned().flatten();
+    if home.is_none()
+        && path_needs_home(&req.raw_path)
+        && let Some(opener) = open
+    {
+        if client.as_ref().is_none_or(Client::is_closed) {
+            homes.clear();
+            *client = opener().await.ok();
+        }
+        if let Some(conn) = client.as_ref() {
+            home = resolve_machine_home(conn, &req.machine, None, homes).await;
+        }
+    }
+    let resolved_path = resolve_path(&req.raw_path, req.cwd.as_deref(), home.as_deref());
+    PathCopyResponse {
+        machine: req.machine,
+        home,
+        resolved_path,
+    }
 }
 
 async fn execute_read(
@@ -177,10 +240,6 @@ async fn execute_read(
         });
     }
     read_local_file(&resolved, home, req.target_line).await
-}
-
-fn path_needs_home(raw: &str) -> bool {
-    raw == "~" || raw.starts_with("~/") || raw == "$HOME" || raw.starts_with("$HOME/")
 }
 
 async fn resolve_machine_home(

@@ -258,7 +258,8 @@ fn expand_opener_argv_substitutes_all_placeholders() {
             Some(42),
             Some(50),
             Some(7),
-            Some("node1")
+            Some("node1"),
+            Some("/srv"),
         ),
         Some(vec![
             "code".into(),
@@ -268,7 +269,84 @@ fn expand_opener_argv_substitutes_all_placeholders() {
             "/srv/app.py:42:7".into(),
         ])
     );
+    let with_cwd = vec![
+        "opener".into(),
+        "--cwd".into(),
+        "{cwd}".into(),
+        "{machine}".into(),
+        "{path}".into(),
+    ];
+    assert_eq!(
+        expand_opener_argv(
+            &with_cwd,
+            "src/main.rs",
+            None,
+            None,
+            None,
+            Some("host-a"),
+            Some("/home/alice/repo"),
+        ),
+        Some(vec![
+            "opener".into(),
+            "--cwd".into(),
+            "/home/alice/repo".into(),
+            "host-a".into(),
+            "src/main.rs".into(),
+        ])
+    );
     assert!(!opener_supports_remote(&["code".into(), "{path}".into()]));
+}
+
+#[test]
+fn windows_paths_and_host_aware_file_uris_resolve_cleanly() {
+    assert_eq!(
+        resolve_path(r"C:\a\b\..\c.png", None, None),
+        r"C:\a\c.png"
+    );
+    assert_eq!(
+        resolve_path(r"C:\..\foo.txt", None, None),
+        r"C:\foo.txt"
+    );
+    assert_eq!(
+        resolve_path(r"src\main.rs", Some(r"C:\Users\u\proj"), None),
+        r"C:\Users\u\proj\src\main.rs"
+    );
+    assert_eq!(
+        resolve_path(r"..\other\lib.rs", Some(r"C:\Users\u\proj"), None),
+        r"C:\Users\u\other\lib.rs"
+    );
+    assert_eq!(
+        resolve_path(r"~\docs\a.md", None, Some(r"C:\Users\u")),
+        r"C:\Users\u\docs\a.md"
+    );
+    assert_eq!(
+        resolve_path("~/notes.md", None, Some(r"C:\Users\u")),
+        r"C:\Users\u\notes.md"
+    );
+    assert_eq!(
+        resolve_path("C:/Users/u/a.png", None, None),
+        r"C:\Users\u\a.png"
+    );
+    assert!(is_image_path(r"C:\Users\u\shot.PNG"));
+    assert!(parse_plain_file_token(r"src\main.rs").is_some());
+    assert!(parse_plain_file_token(r".\foo.txt").is_some());
+    assert!(parse_plain_file_token(r"..\bar.rs").is_some());
+    assert!(parse_plain_file_token(r"~\notes.md").is_some());
+    assert!(parse_plain_file_token(r"\\server\share\a.txt").is_none());
+
+    let uri = parse_file_uri("file:///C:/Users/u/a.png").expect("windows file uri");
+    assert_eq!(resolve_path(&uri.path, None, None), r"C:\Users\u\a.png");
+
+    // Host-aware file:// URI accepts matching host (case-insensitive) and rejects others.
+    assert_eq!(
+        parse_file_uri_with_hosts("file://HOST-A/home/alice/x.rs#L12", &["host-a"])
+            .map(|f| (f.path, f.line)),
+        Some(("/home/alice/x.rs".into(), Some(12)))
+    );
+    assert_eq!(
+        parse_file_uri_with_hosts("file://other-host/home/alice/x.rs", &["host-a"]),
+        None
+    );
 }
 
 #[test]

@@ -8,7 +8,8 @@ mod path_ops;
 use path_ops::looks_like_file_path;
 pub(crate) use path_ops::{
     ExternalOpener, display_path_with_home, expand_opener_argv, is_audio_path, is_html_path,
-    is_image_path, opener_supports_remote, resolve_path, spawn_external_opener,
+    is_image_path, opener_supports_remote, path_needs_home, resolve_path,
+    spawn_external_opener_with_feedback,
 };
 
 use crate::hyperlinks::{safe_web_url, url_at_byte};
@@ -66,12 +67,24 @@ impl FileLink {
 /// 2. Otherwise, a plain-text `http(s)://` URL covering `(col, row)` on the
 ///    soft-wrapped logical line.
 /// 3. Otherwise, a plain-text file path covering `(col, row)` on that line.
+#[cfg(test)]
 pub(crate) fn resolve_pane_link(vt: &hc_vt::Vt, col: u16, row: u16) -> Option<ResolvedLink> {
+    resolve_pane_link_with_hosts(vt, col, row, &[])
+}
+
+/// Like [`resolve_pane_link`], additionally accepting OSC 8 or plain `file://`
+/// authorities matching any hostname in `allowed_hosts` (case-insensitive).
+pub(crate) fn resolve_pane_link_with_hosts(
+    vt: &hc_vt::Vt,
+    col: u16,
+    row: u16,
+    allowed_hosts: &[&str],
+) -> Option<ResolvedLink> {
     if let Some(uri) = vt.hyperlink_at_viewport(col, row) {
         if let Some(web) = safe_web_url(&uri) {
             return Some(ResolvedLink::Web(web));
         }
-        let mut file = parse_file_uri(&uri)?;
+        let mut file = parse_file_uri_with_hosts(&uri, allowed_hosts)?;
         if file.line.is_none()
             && let Ok(Some((line, byte_idx))) = vt.viewport_logical_line_at(col, row)
             && let Some((l, end_l, col_n)) = visible_location_at_byte(&line, byte_idx)
@@ -86,7 +99,7 @@ pub(crate) fn resolve_pane_link(vt: &hc_vt::Vt, col: u16, row: u16) -> Option<Re
     if let Some(web) = url_at_byte(&line, byte_idx) {
         return Some(ResolvedLink::Web(web));
     }
-    file_link_at_byte(&line, byte_idx).map(ResolvedLink::File)
+    file_link_at_byte_with_hosts(&line, byte_idx, allowed_hosts).map(ResolvedLink::File)
 }
 
 fn visible_location_at_byte(line: &str, byte_idx: usize) -> Option<ParsedLoc> {
@@ -109,7 +122,15 @@ fn visible_location_at_byte(line: &str, byte_idx: usize) -> Option<ParsedLoc> {
 /// authorities (`file://otherhost/...`), control bytes, NULs, and invalid
 /// percent-encoding. Extracts `#Lstart[-Lend]` fragments and trailing
 /// `:line[:col]` / `:start-end` suffixes.
+#[cfg(test)]
 pub(crate) fn parse_file_uri(raw: &str) -> Option<FileLink> {
+    parse_file_uri_with_hosts(raw, &[])
+}
+
+/// Parses an RFC 8089 `file://` URI accepting empty authority, `localhost`,
+/// `127.0.0.1`, or any hostname listed in `allowed_hosts` (case-insensitive),
+/// plus single-slash `file:/abs/path` and `sandbox:/abs/path` URIs.
+pub(crate) fn parse_file_uri_with_hosts(raw: &str, allowed_hosts: &[&str]) -> Option<FileLink> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_PATH_BYTES {
         return None;
@@ -129,7 +150,12 @@ pub(crate) fn parse_file_uri(raw: &str) -> Option<FileLink> {
         if let Some(rest) = after_scheme.strip_prefix('/') {
             format!("/{rest}")
         } else if let Some((authority, rest)) = after_scheme.split_once('/') {
-            if !authority.eq_ignore_ascii_case("localhost") {
+            let allowed = authority.eq_ignore_ascii_case("localhost")
+                || authority == "127.0.0.1"
+                || allowed_hosts
+                    .iter()
+                    .any(|host| !host.is_empty() && authority.eq_ignore_ascii_case(host));
+            if !allowed {
                 return None;
             }
             format!("/{rest}")
@@ -182,8 +208,17 @@ pub(crate) fn parse_file_uri(raw: &str) -> Option<FileLink> {
     })
 }
 
+#[cfg(test)]
 /// Finds a plain-text file path covering `byte_idx` on a logical line.
 pub(crate) fn file_link_at_byte(line: &str, byte_idx: usize) -> Option<FileLink> {
+    file_link_at_byte_with_hosts(line, byte_idx, &[])
+}
+
+fn file_link_at_byte_with_hosts(
+    line: &str,
+    byte_idx: usize,
+    allowed_hosts: &[&str],
+) -> Option<FileLink> {
     if byte_idx >= line.len() {
         return None;
     }
@@ -192,11 +227,15 @@ pub(crate) fn file_link_at_byte(line: &str, byte_idx: usize) -> Option<FileLink>
     if byte_idx < trimmed_start || byte_idx >= trimmed_end {
         return None;
     }
-    parse_plain_file_token(&line[trimmed_start..trimmed_end])
+    parse_plain_file_token_with_hosts(&line[trimmed_start..trimmed_end], allowed_hosts)
 }
 
 /// Parses a single trimmed plain-text token into a [`FileLink`].
 pub(crate) fn parse_plain_file_token(token: &str) -> Option<FileLink> {
+    parse_plain_file_token_with_hosts(token, &[])
+}
+
+fn parse_plain_file_token_with_hosts(token: &str, allowed_hosts: &[&str]) -> Option<FileLink> {
     if token.is_empty() || token.len() > MAX_PATH_BYTES {
         return None;
     }
@@ -210,7 +249,7 @@ pub(crate) fn parse_plain_file_token(token: &str) -> Option<FileLink> {
         || strip_ascii_prefix(token, "file:/").is_some()
         || strip_ascii_prefix(token, "sandbox:/").is_some()
     {
-        return parse_file_uri(token);
+        return parse_file_uri_with_hosts(token, allowed_hosts);
     }
     let (without_frag, frag_loc) = match token.rsplit_once('#') {
         Some((before, frag)) => match parse_fragment_location(frag) {

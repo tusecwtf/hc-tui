@@ -35,6 +35,9 @@ impl App {
         let (update_tx, update_rx) = mpsc::channel(16);
         let (file_preview_tx, file_preview_req_rx) = mpsc::channel(8);
         let (file_preview_res_tx, file_preview_rx) = mpsc::channel(8);
+        let (path_copy_tx, path_copy_req_rx) = mpsc::channel(8);
+        let (path_copy_res_tx, path_copy_rx) = mpsc::channel(8);
+        let (external_open_res_tx, external_open_res_rx) = mpsc::channel(8);
         let view = View::default();
         let projection = crate::project::project_with_options(
             &view,
@@ -134,10 +137,21 @@ impl App {
             file_preview_req_rx: Some(file_preview_req_rx),
             file_preview_res_tx,
             file_preview_rx,
+            path_copy_tx,
+            path_copy_req_rx: Some(path_copy_req_rx),
+            path_copy_res_tx,
+            path_copy_rx,
+            remote_homes: std::collections::BTreeMap::new(),
+            external_open_res_rx,
             file_preview_task: None,
             file_preview_seq: 0,
             remote_core_target: None,
-            open_external: Arc::new(crate::file_links::spawn_external_opener),
+            open_external: Arc::new(move |argv: &[String]| {
+                crate::file_links::spawn_external_opener_with_feedback(
+                    argv,
+                    Some(external_open_res_tx.clone()),
+                )
+            }),
             audio_player_spawner: file_preview_player::default_audio_player_spawner(),
             preview_temp_files: Vec::new(),
             link_hover: None,
@@ -286,6 +300,7 @@ impl App {
             host_appearance: None,
             host_appearance_explicit: false,
             host_control: Box::new(|_| Ok(())),
+            host_clipboard_write: Arc::new(|_| {}),
             pane_leases: KeyLeases::default(),
             next_dispatch_id: 1,
             view,

@@ -149,6 +149,9 @@ pub(crate) enum Mode {
 /// otherwise. A boxed `FnMut` keeps the app free of global-IO calls.
 pub type HostControlSink = Box<dyn FnMut(&[u8]) -> std::io::Result<()>>;
 
+/// Optional native OS clipboard text write sink (used on Windows alongside OSC 52).
+pub type HostClipboardWriteSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
 /// A forwarded press and the wire it went out on. `route` binds the
 /// attach generation so a release can never land on a replacement
 /// wire. Repeats route only while the lease's wire is still active —
@@ -191,6 +194,12 @@ pub struct App {
     file_preview_req_rx: Option<mpsc::Receiver<file_preview_worker::ReadRequest>>,
     file_preview_res_tx: mpsc::Sender<file_preview_worker::ReadResponse>,
     file_preview_rx: mpsc::Receiver<file_preview_worker::ReadResponse>,
+    path_copy_tx: mpsc::Sender<file_preview_worker::PathCopyRequest>,
+    path_copy_req_rx: Option<mpsc::Receiver<file_preview_worker::PathCopyRequest>>,
+    path_copy_res_tx: mpsc::Sender<file_preview_worker::PathCopyResponse>,
+    path_copy_rx: mpsc::Receiver<file_preview_worker::PathCopyResponse>,
+    remote_homes: std::collections::BTreeMap<Option<String>, String>,
+    external_open_res_rx: mpsc::Receiver<(String, String)>,
     file_preview_task: Option<tokio::task::JoinHandle<()>>,
     /// Request generation id for dropping stale async preview replies.
     file_preview_seq: u64,
@@ -468,6 +477,8 @@ pub struct App {
     /// Host-mode control writes (keyboard pop/push), injected by cli —
     /// headless tests get the no-op default.
     host_control: HostControlSink,
+    /// Optional native OS clipboard text write sink (used on Windows alongside OSC 52).
+    host_clipboard_write: HostClipboardWriteSink,
     /// Pane-bound forwarded presses — the reference's `InputLeaseTable`
     /// scoped to one local source and one attach. A routed press keeps
     /// a lease: repeats keep routing, releases close it, and a detach

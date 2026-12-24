@@ -3,8 +3,8 @@
 use super::App;
 use super::input::{MouseButton, MouseEventKind, MouseInput};
 use super::pane_mouse::{
-    MouseOutcome, is_link_activation_press, is_local_selection_press, is_shift_scroll,
-    is_shift_selection_press,
+    MouseOutcome, is_link_activation_press, is_link_copy_press, is_local_selection_press,
+    is_shift_scroll, is_shift_selection_press,
 };
 use crate::chrome::render::PaneHit;
 use hc_vt::Mods;
@@ -200,7 +200,8 @@ impl App {
                 .displayed_pane(&hit.pane_id)
                 .and_then(|p| p.vt_ref())
                 .and_then(|vt| {
-                    crate::file_links::resolve_pane_link(
+                    self.resolve_pane_link_at(
+                        &hit.pane_id,
                         vt,
                         mouse.col.saturating_sub(hit.inner_rect.x),
                         mouse.row.saturating_sub(hit.inner_rect.y),
@@ -211,6 +212,33 @@ impl App {
                 crate::file_links::ResolvedLink::Web(url) => self.open_resolved_url(&url),
                 crate::file_links::ResolvedLink::File(file) => {
                     self.activate_file_link(&hit.pane_id, file)
+                }
+            }
+            return MouseOutcome::Changed;
+        }
+        if is_link_copy_press(mouse)
+            && let Some(link) = self
+                .displayed_pane(&hit.pane_id)
+                .and_then(|p| p.vt_ref())
+                .and_then(|vt| {
+                    self.resolve_pane_link_at(
+                        &hit.pane_id,
+                        vt,
+                        mouse.col.saturating_sub(hit.inner_rect.x),
+                        mouse.row.saturating_sub(hit.inner_rect.y),
+                    )
+                })
+        {
+            match link {
+                crate::file_links::ResolvedLink::Web(url) => {
+                    self.write_host_clipboard(url.as_bytes());
+                    self.show_copy_feedback_message(
+                        super::file_preview::format_copied_path(&url),
+                        std::time::Instant::now(),
+                    );
+                }
+                crate::file_links::ResolvedLink::File(file) => {
+                    self.copy_file_link_path(&hit.pane_id, file)
                 }
             }
             return MouseOutcome::Changed;

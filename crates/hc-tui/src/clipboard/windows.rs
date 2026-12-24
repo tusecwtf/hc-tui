@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder, ImageFormat, Limits};
 use windows_sys::Win32::Foundation::{
-    HANDLE, HGLOBAL, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING,
+    GlobalFree, HANDLE, HGLOBAL, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
@@ -23,12 +23,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EnumClipboardFormats, GetClipboardData, IsClipboardFormatAvailable,
-    OpenClipboard, RegisterClipboardFormatW,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP};
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -109,6 +111,61 @@ pub fn maybe_run_worker() -> Option<ExitCode> {
         ClipboardRead::Image(_) => TOO_LARGE,
     };
     Some(ExitCode::from(code))
+}
+
+pub(crate) fn write_text(text: &str) -> Result<(), String> {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let byte_len = wide
+        .len()
+        .checked_mul(std::mem::size_of::<u16>())
+        .ok_or_else(|| "clipboard text too large".to_owned())?;
+    let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
+    if hglobal.is_null() {
+        return Err("GlobalAlloc failed".to_owned());
+    }
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        unsafe {
+            let _ = GlobalFree(hglobal);
+        }
+        return Err("GlobalLock failed".to_owned());
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), ptr.cast::<u8>(), byte_len);
+        let _ = GlobalUnlock(hglobal);
+    }
+
+    let mut opened = false;
+    for attempt in 0..10 {
+        if unsafe { OpenClipboard(null_mut()) } != 0 {
+            opened = true;
+            break;
+        }
+        if attempt + 1 < 10 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    if !opened {
+        unsafe {
+            let _ = GlobalFree(hglobal);
+        }
+        return Err("OpenClipboard failed".to_owned());
+    }
+
+    let result = unsafe {
+        let _ = EmptyClipboard();
+        if SetClipboardData(u32::from(CF_UNICODETEXT), hglobal).is_null() {
+            let _ = GlobalFree(hglobal);
+            Err("SetClipboardData failed".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    result
 }
 
 pub(super) fn read(timeout: Duration) -> ClipboardRead {

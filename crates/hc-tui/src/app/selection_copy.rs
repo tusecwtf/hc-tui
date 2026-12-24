@@ -8,6 +8,17 @@ use std::time::Instant;
 use super::App;
 
 impl App {
+    /// Writes clipboard bytes via OSC 52 and any native host clipboard sink.
+    pub(super) fn write_host_clipboard(&mut self, bytes: &[u8]) {
+        let sequence = crate::selection::osc52_sequence(bytes);
+        let _ = (self.host_control)(sequence.as_bytes());
+        (self.host_clipboard_write)(bytes);
+    }
+
+    pub fn set_host_clipboard_write(&mut self, sink: super::HostClipboardWriteSink) {
+        self.host_clipboard_write = sink;
+    }
+
     /// Write what programs in panes copied to the host terminal. The focused
     /// pane's input wire carries the same bytes as its observer, and a peek
     /// only looks at a worker, so observers and popups are the ones that
@@ -44,8 +55,7 @@ impl App {
         kept.reverse();
         let mut shown = false;
         for content in kept {
-            let sequence = crate::selection::osc52_sequence(&content);
-            let _ = (self.host_control)(sequence.as_bytes());
+            self.write_host_clipboard(&content);
             shown |= self.show_copy_feedback(Instant::now());
         }
         shown
@@ -71,8 +81,7 @@ impl App {
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return;
         };
-        let sequence = crate::selection::osc52_sequence(text.as_bytes());
-        let _ = (self.host_control)(sequence.as_bytes());
+        self.write_host_clipboard(text.as_bytes());
         if self.show_copy_feedback(Instant::now()) {
             self.sched.mark_dirty(Instant::now());
         }

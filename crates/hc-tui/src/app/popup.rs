@@ -591,9 +591,6 @@ impl App {
             return handled;
         }
         if let Some(hit) = self.hit_map.popup.clone() {
-            if self.handle_popup_mouse_selection(&hit, mouse) {
-                return true;
-            }
             if super::mouse::contains(hit.inner_rect, (mouse.col, mouse.row)) {
                 if super::pane_mouse::is_link_activation_press(*mouse)
                     && let Some(link) = self
@@ -601,7 +598,8 @@ impl App {
                         .as_ref()
                         .and_then(|popup| popup.pane.vt_ref())
                         .and_then(|vt| {
-                            crate::file_links::resolve_pane_link(
+                            self.resolve_pane_link_at(
+                                &hit.pane_id,
                                 vt,
                                 mouse.col.saturating_sub(hit.inner_rect.x),
                                 mouse.row.saturating_sub(hit.inner_rect.y),
@@ -616,6 +614,39 @@ impl App {
                     }
                     return true;
                 }
+                if super::pane_mouse::is_link_copy_press(*mouse)
+                    && let Some(link) = self
+                        .popup
+                        .as_ref()
+                        .and_then(|popup| popup.pane.vt_ref())
+                        .and_then(|vt| {
+                            self.resolve_pane_link_at(
+                                &hit.pane_id,
+                                vt,
+                                mouse.col.saturating_sub(hit.inner_rect.x),
+                                mouse.row.saturating_sub(hit.inner_rect.y),
+                            )
+                        })
+                {
+                    match link {
+                        crate::file_links::ResolvedLink::Web(url) => {
+                            self.write_host_clipboard(url.as_bytes());
+                            self.show_copy_feedback_message(
+                                super::file_preview::format_copied_path(&url),
+                                std::time::Instant::now(),
+                            );
+                        }
+                        crate::file_links::ResolvedLink::File(file) => {
+                            self.copy_file_link_path(&hit.pane_id, file)
+                        }
+                    }
+                    return true;
+                }
+            }
+            if self.handle_popup_mouse_selection(&hit, mouse) {
+                return true;
+            }
+            if super::mouse::contains(hit.inner_rect, (mouse.col, mouse.row)) {
                 match mouse.kind {
                     MouseEventKind::Down(button) => {
                         self.send_popup_mouse(&hit, *mouse);

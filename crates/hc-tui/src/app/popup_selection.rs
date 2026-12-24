@@ -365,8 +365,7 @@ impl App {
         };
         let width = frame_width.min(hit.inner_rect.width);
         let text = selection_text(&cells, frame_width, width, &clipped);
-        let sequence = crate::selection::osc52_sequence(text.as_bytes());
-        let _ = (self.host_control)(sequence.as_bytes());
+        self.write_host_clipboard(text.as_bytes());
         if self.show_copy_feedback(std::time::Instant::now()) {
             self.sched.mark_dirty(std::time::Instant::now());
         }

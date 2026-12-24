@@ -153,6 +153,12 @@ pub(super) fn is_link_activation_press(mouse: MouseInput) -> bool {
         && (mouse.mods == Mods::CTRL || mouse.mods == Mods::SUPER)
 }
 
+pub(super) fn is_link_copy_press(mouse: MouseInput) -> bool {
+    mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        && (mouse.mods == Mods::CTRL.union(Mods::SHIFT)
+            || mouse.mods == Mods::SUPER.union(Mods::SHIFT))
+}
+
 pub(super) fn is_local_selection_press(mouse: MouseInput) -> bool {
     mouse.kind == MouseEventKind::Down(MouseButton::Left) && mouse.mods.is_empty()
 }
