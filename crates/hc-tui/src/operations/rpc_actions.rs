@@ -1,6 +1,6 @@
 //! Secondary actions `rpc::run` dispatches after its capability gate:
 //! everything that is not a shared-layout read or the close group.
-use super::rpc::{gone, rm_after_kill, update};
+use super::rpc::{apply_remote_preserving_focus, gone, rm_after_kill, update_on};
 use super::*;
 use hc_proto::{client::Client, terminal::TerminalParams};
 use serde_json::json;
@@ -31,17 +31,34 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
                 .map_err(|e| e.to_string())?;
             Ok(Outcome::Done)
         }
-        Action::RenameSpace { key, proposal } => update(client, |document| {
-            let chosen = document
-                .adoptions
-                .entry(key.clone())
-                .or_insert_with(|| proposal.clone());
-            chosen.name = proposal.name.clone();
-            chosen.custom_label = proposal.custom_label;
-            Ok(())
-        })
-        .await
-        .map(|w| Outcome::Written(Box::new(w))),
+        Action::RenameSpace { key, proposal } => {
+            let on = crate::structure::scope::layout_key_machine(&key).map(str::to_owned);
+            let owner_key = on
+                .as_deref()
+                .map_or_else(|| key.clone(), |m| crate::structure::scope::to_owner_key(&key, m));
+            let owner_proposal = on.as_deref().map_or_else(
+                || proposal.clone(),
+                |m| crate::structure::scope::strip_adoption(&proposal, m),
+            );
+            update_on(client, on.as_deref(), |document| {
+                let apply = |document: &mut Document| {
+                    let chosen = document
+                        .adoptions
+                        .entry(owner_key.clone())
+                        .or_insert_with(|| owner_proposal.clone());
+                    chosen.name = owner_proposal.name.clone();
+                    chosen.custom_label = owner_proposal.custom_label;
+                    Ok(())
+                };
+                if on.is_some() {
+                    apply_remote_preserving_focus(document, apply)
+                } else {
+                    apply(document)
+                }
+            })
+            .await
+            .map(|w| Outcome::Written(Box::new(w)))
+        }
         Action::Machine(op) => {
             let connected = matches!(op, MachineOp::Connect { .. });
             let (method, params) = match op {

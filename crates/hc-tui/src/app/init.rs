@@ -183,7 +183,7 @@ impl App {
             operations: None,
             pending_actions: 0,
             default_workspace: Default::default(),
-            layout_confirmed: None,
+            layout_confirmed: Default::default(),
             prefix: input::Prefix::default(),
             mode: Mode::Normal,
             keyboard_locked: false,

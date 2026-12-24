@@ -11,6 +11,7 @@
 //! `finished` words map to `Done` as documented in docs/parity.md.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use hc_proto::terminal::{Status, Terminal};
 use hc_proto::watch::{Link, View};
@@ -222,15 +223,20 @@ pub(crate) fn project(view: &View, selected: Option<&str>) -> Projection {
     project_with_options(view, selected, ReadOptions::default())
 }
 
-/// The projection loop with the per-endpoint builder injected: `build`
-/// gets a machine key (`None` = local), that endpoint's filtered
-/// terminals and its effective selection, and returns its raw snapshot +
-/// tab layouts. `ProjectCache` reuses untouched endpoints through here.
+/// The projection loop with the per-endpoint document resolver and builder
+/// injected: `doc_for` returns the effective `hc-tui` layout document for a
+/// machine (`None` = local), and `build` gets that machine key, its filtered
+/// terminals, its effective selection, and its resolved document.
 pub(crate) fn project_with(
     view: &View,
     selected: Option<&str>,
-    own: &crate::structure::Document,
-    mut build: impl FnMut(Option<&str>, &[&Terminal], Option<&str>) -> EndpointSnapshot,
+    mut doc_for: impl FnMut(Option<&str>) -> Arc<crate::structure::Document>,
+    mut build: impl FnMut(
+        Option<&str>,
+        &[&Terminal],
+        Option<&str>,
+        &Arc<crate::structure::Document>,
+    ) -> EndpointSnapshot,
 ) -> Projection {
     // Source client/shell/endpoints.rs local_endpoint has a fixed label.
     let local_name = "Local".to_string();
@@ -243,7 +249,8 @@ pub(crate) fn project_with(
 
     let mut by_machine: BTreeMap<String, Vec<&Terminal>> = BTreeMap::new();
     for term in view.inventory.terminals().values() {
-        if !projected(term, &own.closed) {
+        let doc = doc_for(machine_of(&term.address));
+        if !projected(term, &doc.closed) {
             continue;
         }
         let key = machine_of(&term.address).unwrap_or("").to_string();
@@ -270,7 +277,8 @@ pub(crate) fn project_with(
     let local_terms = by_machine.remove("").unwrap_or_default();
     // A remote selection can never match a local bare `tN`, so focus ids
     // land only where the selected terminal actually lives.
-    let (local_snapshot, mut layouts) = build(None, &local_terms, selected);
+    let local_own = doc_for(None);
+    let (local_snapshot, mut layouts) = build(None, &local_terms, selected, &local_own);
     let mut active_snapshot = local_snapshot.clone();
     let local_recency = recency_of(&local_snapshot);
     endpoints.push(ClientShellEndpoint {
@@ -313,7 +321,8 @@ pub(crate) fn project_with(
             )
         };
         let selected_here = selected.filter(|address| terms.iter().any(|t| t.address == *address));
-        let (snapshot, remote_layouts) = build(Some(&name), &terms, selected_here);
+        let remote_own = doc_for(Some(&name));
+        let (snapshot, remote_layouts) = build(Some(&name), &terms, selected_here, &remote_own);
         if selected_machine.as_deref() == Some(&name) {
             layouts = remote_layouts;
         }
@@ -385,6 +394,46 @@ pub(crate) fn layout_document(view: &View) -> Result<crate::structure::Document,
             .get(&key)
             .map(|d| &d.value)
             .unwrap_or(&NULL_DOC),
+    )
+}
+
+/// Whether a remote machine's watched `hc-tui` document has been fetched
+/// cleanly (or already holds a non-null value) without error.
+pub(crate) fn remote_hc_tui_ready(doc: &hc_proto::watch::Document) -> bool {
+    doc.error.is_none() && (doc.read || !doc.value.is_null())
+}
+
+/// Decode a remote machine's own `hc-tui` document when it is ready.
+pub(crate) fn remote_layout_document(
+    view: &View,
+    machine: &str,
+) -> Option<crate::structure::Document> {
+    let key = hc_proto::watch::DocKey {
+        machine: Some(machine.to_owned()),
+        name: "hc-tui".into(),
+    };
+    let doc = view.documents.get(&key)?;
+    if !remote_hc_tui_ready(doc) {
+        return None;
+    }
+    crate::structure::Document::decode_ref(&doc.value).ok()
+}
+
+/// Resolve the effective `hc-tui` layout document for `machine`: local uses
+/// `local_own`; a remote merges its owner `hc-tui` document with local
+/// client-private focus/active state, falling back to `local_own` when the
+/// remote document is absent or not yet ready.
+pub(crate) fn endpoint_layout_document(
+    view: &View,
+    local_own: &crate::structure::Document,
+    machine: Option<&str>,
+) -> crate::structure::Document {
+    let Some(machine) = machine else {
+        return local_own.clone();
+    };
+    remote_layout_document(view, machine).map_or_else(
+        || local_own.clone(),
+        |owner| crate::structure::scope::merge_remote_owner(local_own, &owner, machine),
     )
 }
 

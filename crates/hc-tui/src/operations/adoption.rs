@@ -16,6 +16,7 @@ pub(super) async fn prepare(client: &Client, creation: &mut Creation) -> Result<
     };
     agree(
         client,
+        creation.params.on.as_deref(),
         promotion,
         &mut creation.edit,
         &mut creation.params.labels,
@@ -52,47 +53,60 @@ fn merge_tabs(chosen: &mut crate::structure::Adoption, promotion: &Promotion) {
 /// before the new terminal is labelled, so an error leaves it unplaced.
 pub(super) async fn agree(
     client: &Client,
+    on: Option<&str>,
     promotion: &Promotion,
     edit: &mut Edit,
     labels: &mut BTreeMap<String, String>,
     order: &mut Vec<String>,
 ) -> Result<(), String> {
-    let written = super::rpc::update(client, |document| {
-        let chosen = document
-            .adoptions
-            .entry(promotion.key.clone())
-            .or_insert_with(|| promotion.proposal.clone());
-        merge_tabs(chosen, promotion);
-        if chosen.machine != promotion.proposal.machine {
-            return Err("Adoption machine changed".into());
+    let owner_promotion = on.map_or_else(|| promotion.clone(), |m| promotion.strip_machine(m));
+    let written = super::rpc::update_on(client, on, |document| {
+        let apply = |document: &mut Document| {
+            let chosen = document
+                .adoptions
+                .entry(owner_promotion.key.clone())
+                .or_insert_with(|| owner_promotion.proposal.clone());
+            merge_tabs(chosen, &owner_promotion);
+            if chosen.machine != owner_promotion.proposal.machine {
+                return Err("Adoption machine changed".into());
+            }
+            let chosen = chosen.clone();
+            let workspace = space_id(&chosen.space);
+            let mut aliases = vec![(
+                owner_promotion.key.clone(),
+                tab_key(chosen.machine.as_deref(), &workspace),
+            )];
+            aliases.extend(chosen.tabs.iter().map(|(old, raw)| {
+                (
+                    old.clone(),
+                    tab_key(chosen.machine.as_deref(), &tab_id(&workspace, raw)),
+                )
+            }));
+            super::edit::migrate(document, &aliases);
+            Ok(())
+        };
+        if on.is_some() {
+            super::rpc::apply_remote_preserving_focus(document, apply)
+        } else {
+            apply(document)
         }
-        let chosen = chosen.clone();
-        let workspace = space_id(&chosen.space);
-        let mut aliases = vec![(
-            promotion.key.clone(),
-            tab_key(chosen.machine.as_deref(), &workspace),
-        )];
-        aliases.extend(chosen.tabs.iter().map(|(old, raw)| {
-            (
-                old.clone(),
-                tab_key(chosen.machine.as_deref(), &tab_id(&workspace, raw)),
-            )
-        }));
-        super::edit::migrate(document, &aliases);
-        Ok(())
     })
     .await?;
     let chosen = written
         .document
         .adoptions
-        .get(&promotion.key)
+        .get(&owner_promotion.key)
         .ok_or("Missing agreed adoption labels")?;
     let workspace = space_id(&chosen.space);
-    let machine = chosen.machine.as_deref();
+    let machine = on;
+    let owner_edit_tab = on.map_or_else(
+        || edit.tab.clone(),
+        |m| crate::structure::scope::to_owner_key(&edit.tab, m),
+    );
     let tab = match &edit.change {
         Change::Split { .. } => chosen
             .tabs
-            .get(&edit.tab)
+            .get(&owner_edit_tab)
             .cloned()
             .ok_or("Split tab no longer exists")?,
         Change::NewTab { .. } => labels
@@ -108,7 +122,7 @@ pub(super) async fn agree(
     *order = order
         .iter()
         .map(|old| {
-            let key = tab_key(machine, old);
+            let key = tab_key(None, old);
             chosen
                 .tabs
                 .get(&key)
@@ -116,7 +130,7 @@ pub(super) async fn agree(
                 .unwrap_or_else(|| old.clone())
         })
         .collect();
-    for member in &promotion.members {
+    for member in &owner_promotion.members {
         let raw_tab = chosen
             .tabs
             .get(&member.tab)

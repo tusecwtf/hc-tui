@@ -2,6 +2,7 @@
 // Derived from herdr-app src/mirror.rs and src/layout.rs (Apache-2.0).
 
 mod reader;
+pub(crate) mod scope;
 mod tree;
 pub(crate) mod workers;
 

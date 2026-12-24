@@ -253,7 +253,8 @@ pub struct App {
     operations: Option<crate::operations::Store>,
     pending_actions: usize,
     default_workspace: default_workspace::DefaultWorkspace,
-    layout_confirmed: Option<(String, Arc<hc_proto::watch::Document>)>,
+    layout_confirmed:
+        std::collections::BTreeMap<hc_proto::watch::DocKey, (String, Arc<hc_proto::watch::Document>)>,
     prefix: input::Prefix,
     mode: Mode,
     keyboard_locked: bool,

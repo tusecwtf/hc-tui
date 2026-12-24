@@ -549,3 +549,153 @@ fn a_closed_app_space_hides_its_finished_terminals_whatever_their_order() {
     assert!(panes.contains(&"t2"), "{panes:?}");
     assert!(!panes.contains(&"t3"), "{panes:?}");
 }
+
+#[test]
+fn remote_owner_hc_tui_doc_overrides_stale_local_tree_and_keeps_local_focus() {
+    use crate::structure::Tree;
+
+    let make = |addr: &str, space: &str, tab: &str| {
+        let mut t = term(addr);
+        t.labels.insert("herdr.space".into(), space.into());
+        t.labels.insert("herdr.tab".into(), tab.into());
+        t.created_ms = 10;
+        t
+    };
+    let mut closed_term = make("host-a/t99", "s1", "tab1");
+    closed_term.created_ms = 5;
+    let terms = vec![
+        make("host-a/t15", "s1", "tab1"),
+        make("host-a/t16", "s1", "tab1"),
+        make("host-a/t1g", "s1", "tab1"),
+        make("host-a/t20", "s1", "tab2"),
+        closed_term,
+    ];
+    let mut v = view(terms, vec![]);
+    let space_local = "space:2:s1";
+    let tab1_local = "space:2:s1/tab:4:tab1";
+    let tab2_local = "space:2:s1/tab:4:tab2";
+    let space_viewer = layout_key(Some("host-a"), space_local);
+    let tab1_viewer = layout_key(Some("host-a"), tab1_local);
+
+    // Viewer has a stale H(H(t15, t16), t1g) split tree and its own local focus/active.
+    let stale_root = Tree::split(
+        Tree::split(Tree::pane("host-a/t15"), Tree::pane("host-a/t16"), false, 0.5),
+        Tree::pane("host-a/t1g"),
+        false,
+        0.5,
+    );
+    let mut local_own = crate::structure::Document {
+        focus: Some("host-a/t15".into()),
+        ..Default::default()
+    };
+    local_own.active.insert(space_viewer.clone(), tab1_viewer.clone());
+    local_own.tabs.insert(
+        tab1_viewer.clone(),
+        crate::structure::TabLayout {
+            root: Some(stale_root.clone()),
+            focused: Some("host-a/t15".into()),
+            previous: Some("host-a/t16".into()),
+            name: Some("stale-name".into()),
+            ..Default::default()
+        },
+    );
+    doc(&mut v, "hc-tui", None, serde_json::to_value(&local_own).unwrap());
+
+    // Without remote owner doc, fallback uses local_own (with not-yet-closed t99 appended).
+    let fallback = project(&v, Some("host-a/t15"));
+    assert_eq!(
+        fallback.layouts[tab1_local].root.as_ref(),
+        Some(&Tree::split(
+            stale_root.clone(),
+            Tree::pane("host-a/t99"),
+            false,
+            0.5
+        ))
+    );
+
+    // Owner doc has authoritative H(t15, V(t16, t1g)), rename, order, adoption, closed,
+    // plus a third-machine entry (`3:host-b/...`) that must be ignored.
+    let owner_root = Tree::split(
+        Tree::pane("t15"),
+        Tree::split(Tree::pane("t16"), Tree::pane("t1g"), true, 0.5),
+        false,
+        0.5,
+    );
+    let mut owner_doc = crate::structure::Document {
+        focus: Some("t20".into()),
+        ..Default::default()
+    };
+    owner_doc
+        .active
+        .insert(layout_key(None, space_local), layout_key(None, tab2_local));
+    owner_doc.order.insert(
+        layout_key(None, space_local),
+        vec![tab2_local.into(), tab1_local.into()],
+    );
+    owner_doc.adoptions.insert(
+        layout_key(None, space_local),
+        crate::structure::Adoption {
+            machine: None,
+            space: "s1".into(),
+            tabs: BTreeMap::from([(layout_key(None, tab1_local), "tab1".into())]),
+            name: "OwnerName".into(),
+            custom_label: true,
+            ..Default::default()
+        },
+    );
+    owner_doc.closed.insert("t99".into(), 5);
+    owner_doc.tabs.insert(
+        layout_key(None, tab1_local),
+        crate::structure::TabLayout {
+            root: Some(owner_root),
+            focused: Some("t1g".into()),
+            previous: Some("t15".into()),
+            name: Some("owner-tab".into()),
+            zoomed: Some("t16".into()),
+            ..Default::default()
+        },
+    );
+    owner_doc.tabs.insert(
+        layout_key(Some("host-b"), tab1_local),
+        crate::structure::TabLayout {
+            name: Some("third-machine".into()),
+            ..Default::default()
+        },
+    );
+    doc(&mut v, "hc-tui", Some("host-a"), serde_json::to_value(owner_doc).unwrap());
+
+    let projected = project(&v, None);
+    let host_a = projected
+        .endpoints
+        .iter()
+        .find(|e| e.endpoint_id == ClientEndpointId::Remote("host-a".into()))
+        .and_then(|e| e.snapshot.as_deref())
+        .expect("host-a snapshot");
+    // Owner closed hides host-a/t99.
+    assert!(host_a.panes.iter().all(|p| p.pane_id != "host-a/t99"));
+    // Owner adoption label and tab order apply.
+    assert_eq!(host_a.workspaces[0].label, "OwnerName");
+    assert_eq!(host_a.tabs[0].tab_id, tab2_local);
+    assert_eq!(host_a.tabs[1].tab_id, tab1_local);
+    assert_eq!(host_a.tabs[1].label, "owner-tab");
+    // Local active tab (`tab1`) stays intact instead of owner's `tab2`.
+    assert_eq!(host_a.workspaces[0].active_tab_id, tab1_local);
+
+    let focused_proj = project(&v, Some("host-a/t15"));
+    let expected_root = Tree::split(
+        Tree::pane("host-a/t15"),
+        Tree::split(Tree::pane("host-a/t16"), Tree::pane("host-a/t1g"), true, 0.5),
+        false,
+        0.5,
+    );
+    assert_eq!(
+        focused_proj.layouts[tab1_local].root.as_ref(),
+        Some(&expected_root)
+    );
+    assert_eq!(focused_proj.layouts[tab1_local].name.as_deref(), Some("owner-tab"));
+    assert_eq!(
+        focused_proj.layouts[tab1_local].focused.as_deref(),
+        Some("host-a/t15")
+    );
+    assert!(focused_proj.layouts[tab1_local].zoomed.is_some());
+}

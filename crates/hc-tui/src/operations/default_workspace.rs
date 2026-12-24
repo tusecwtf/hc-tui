@@ -25,13 +25,14 @@ struct Claim {
 /// filled the core meanwhile.
 pub(super) async fn claim(
     client: &Client,
+    on: Option<&str>,
     space: &str,
     known: &BTreeMap<String, u64>,
 ) -> Result<bool, String> {
     let at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
-    let claimed = super::rpc::update(client, |document| {
+    let claimed = super::rpc::update_on(client, on, |document| {
         let held = document
             .extra
             .get(KEY)
@@ -58,7 +59,7 @@ pub(super) async fn claim(
     let listed = match client.terminal_list(ListParams::default()).await {
         Ok(listed) => listed,
         Err(error) => {
-            abandon(client, space).await;
+            abandon(client, on, space).await;
             return Err(error.to_string());
         }
     };
@@ -66,7 +67,7 @@ pub(super) async fn claim(
         known.get(&t.address) != Some(&t.created_ms) && !t.labels.contains_key(POPUP_LABEL)
     });
     if filled {
-        super::rpc::update(client, |document| {
+        super::rpc::update_on(client, on, |document| {
             release(document, space);
             Ok(())
         })
@@ -79,8 +80,8 @@ pub(super) async fn claim(
 /// for it to expire. Best effort: the creation's own error is the one to show.
 /// After a timeout or a lost connection the terminal may still appear; neither
 /// gets here with a working client, so the claim stays.
-pub(super) async fn abandon(client: &Client, space: &str) {
-    let _ = super::rpc::update(client, |document| {
+pub(super) async fn abandon(client: &Client, on: Option<&str>, space: &str) {
+    let _ = super::rpc::update_on(client, on, |document| {
         release(document, space);
         Ok(())
     })

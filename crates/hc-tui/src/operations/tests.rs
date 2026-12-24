@@ -517,3 +517,295 @@ fn primitive_edits_preserve_concurrent_splits_and_opaque_metadata() {
     );
     assert_eq!(document.extra["future"], json!([1, 2, 3]));
 }
+
+#[tokio::test]
+async fn remote_focus_writes_only_local_doc_and_clears_stale_local_root() {
+    let (mut store, mut core) = store();
+    let space = crate::project::layout_key(Some("host-a"), "space:4:work");
+    let tab = crate::project::layout_key(Some("host-a"), "space:4:work/tab:3:tab");
+    let stale_root = Tree::split(
+        Tree::pane("host-a/t1"),
+        Tree::pane("host-a/t2"),
+        false,
+        0.5,
+    );
+    let tab_clone = tab.clone();
+    let space_clone = space.clone();
+    let server = tokio::spawn(async move {
+        hello(&mut core, &["doc.get", "doc.set"]).await;
+        let read = next(&mut core, "doc.get").await;
+        assert!(read["params"]["on"].is_null());
+        core.reply(
+            &read["id"],
+            json!({
+                "version": 3,
+                "value": {
+                    "schema": 1,
+                    "tabs": { tab_clone.clone(): { "root": stale_root, "focused": "host-a/t1" } }
+                }
+            }),
+        )
+        .await;
+        let write = next(&mut core, "doc.set").await;
+        assert!(write["params"]["on"].is_null());
+        let saved = Document::decode(write["params"]["value"].clone()).unwrap();
+        assert_eq!(saved.focus.as_deref(), Some("host-a/t2"));
+        assert_eq!(saved.active.get(&space_clone), Some(&tab_clone));
+        assert!(saved.tabs[&tab_clone].root.is_none());
+        assert_eq!(saved.tabs[&tab_clone].focused.as_deref(), Some("host-a/t2"));
+        assert_eq!(
+            saved.tabs[&tab_clone].previous.as_deref(),
+            Some("host-a/t1")
+        );
+        core.reply(&write["id"], json!({"version": 4})).await;
+    });
+    store
+        .submit(request(Action::Edit(Edit {
+            tab,
+            space,
+            fallback: Tree::pane("host-a/t1"),
+            incarnations: BTreeMap::new(),
+            change: Change::Focus("host-a/t2".into()),
+        })))
+        .unwrap();
+    let written = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap_written();
+    assert!(written.machine.is_none());
+    assert_eq!(written.version, 4);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_structural_actions_route_to_owner_core_preserving_owner_focus() {
+    let (mut store, mut core) = store();
+    let viewer_space = crate::project::layout_key(Some("host-a"), "space:4:work");
+    let viewer_tab = crate::project::layout_key(Some("host-a"), "space:4:work/tab:3:tab");
+    let owner_space = "0:/space:4:work".to_owned();
+    let owner_tab = "0:/space:4:work/tab:3:tab".to_owned();
+    let expected_ratio_tree =
+        Tree::split(Tree::pane("host-a/t1"), Tree::pane("host-a/t2"), false, 0.5);
+    let owner_ratio_tree = Tree::split(
+        Tree::split(Tree::pane("t1"), Tree::pane("t9"), true, 0.5),
+        Tree::pane("t2"),
+        false,
+        0.5,
+    );
+    let viewer_tab_server = viewer_tab.clone();
+    let server = tokio::spawn(async move {
+        hello(
+            &mut core,
+            &["doc.get", "doc.set", "terminal.get", "terminal.kill"],
+        )
+        .await;
+
+        // 1. Change::Ratio routes to host-a, qualifies extra leaf `t9` as `host-a/t9`.
+        let r1 = core.read_request().await;
+        assert_eq!(r1["method"], "doc.get");
+        assert_eq!(r1["params"]["on"], "host-a");
+        core.reply(
+            &r1["id"],
+            json!({
+                "version": 10,
+                "value": {
+                    "schema": 1,
+                    "focus": "t1",
+                    "active": { owner_space.clone(): owner_tab.clone() },
+                    "tabs": { owner_tab.clone(): { "root": owner_ratio_tree, "focused": "t1" } }
+                }
+            }),
+        )
+        .await;
+        let tget = core.read_request().await;
+        assert_eq!(tget["method"], "terminal.get");
+        assert_eq!(tget["params"]["terminal"], "host-a/t9");
+        let mut gone = testcore::minimal_terminal();
+        gone["address"] = json!("host-a/t9");
+        gone["state"] = json!("finished");
+        core.reply(&tget["id"], gone).await;
+        let w1 = core.read_request().await;
+        assert_eq!(w1["method"], "doc.set");
+        assert_eq!(w1["params"]["on"], "host-a");
+        let d1 = Document::decode(w1["params"]["value"].clone()).unwrap();
+        assert_eq!(d1.focus.as_deref(), Some("t1"));
+        assert_eq!(d1.active.get(&owner_space), Some(&owner_tab));
+        assert_eq!(
+            d1.tabs[&owner_tab].root.as_ref().unwrap().terminals(),
+            ["t1", "t2"]
+        );
+        core.reply(&w1["id"], json!({"version": 11})).await;
+
+        // 2. Action::RenameSpace routes to host-a with stripped adoption.
+        let r2 = core.read_request().await;
+        assert_eq!(r2["method"], "doc.get");
+        assert_eq!(r2["params"]["on"], "host-a");
+        core.reply(
+            &r2["id"],
+            json!({"version": 11, "value": {"schema": 1, "focus": "t1"}}),
+        )
+        .await;
+        let w2 = core.read_request().await;
+        assert_eq!(w2["method"], "doc.set");
+        assert_eq!(w2["params"]["on"], "host-a");
+        let d2 = Document::decode(w2["params"]["value"].clone()).unwrap();
+        assert_eq!(d2.adoptions[&owner_space].machine, None);
+        assert_eq!(d2.adoptions[&owner_space].name, "Renamed");
+        assert_eq!(d2.focus.as_deref(), Some("t1"));
+        core.reply(&w2["id"], json!({"version": 12})).await;
+
+        // 3. Action::Forget routes to host-a with bare terminal ID.
+        let r3 = core.read_request().await;
+        assert_eq!(r3["method"], "doc.get");
+        assert_eq!(r3["params"]["on"], "host-a");
+        core.reply(
+            &r3["id"],
+            json!({
+                "version": 12,
+                "value": {
+                    "schema": 1,
+                    "focus": "t2",
+                    "tabs": { owner_tab.clone(): { "root": { "type": "pane", "terminal": "t2" } } }
+                }
+            }),
+        )
+        .await;
+        let w3 = core.read_request().await;
+        assert_eq!(w3["method"], "doc.set");
+        assert_eq!(w3["params"]["on"], "host-a");
+        let d3 = Document::decode(w3["params"]["value"].clone()).unwrap();
+        assert_eq!(d3.closed.get("t2"), Some(&77));
+        assert_eq!(d3.focus.as_deref(), Some("t2"));
+        core.reply(&w3["id"], json!({"version": 13})).await;
+
+        // 4. Action::Close routes doc.get/doc.set to host-a and strips fallback.
+        let r4 = core.read_request().await;
+        assert_eq!(r4["method"], "doc.get");
+        assert_eq!(r4["params"]["on"], "host-a");
+        core.reply(&r4["id"], json!({"version": 13, "value": {"schema": 1}}))
+            .await;
+        let cget = core.read_request().await;
+        assert_eq!(cget["method"], "terminal.get");
+        assert_eq!(cget["params"]["terminal"], "host-a/t1");
+        let mut live = testcore::minimal_terminal();
+        live["address"] = json!("host-a/t1");
+        live["created_ms"] = json!(5);
+        live["labels"] = json!({"herdr.space": "work", "herdr.tab": "tab"});
+        core.reply(&cget["id"], live.clone()).await;
+        let app_get = core.read_request().await;
+        assert_eq!(app_get["method"], "doc.get");
+        assert_eq!(app_get["params"]["name"], "herdr-app");
+        assert_eq!(app_get["params"]["on"], "host-a");
+        core.reply(&app_get["id"], json!({"version": 0, "value": null}))
+            .await;
+        let kill = core.read_request().await;
+        assert_eq!(kill["method"], "terminal.kill");
+        assert_eq!(kill["params"]["terminal"], "host-a/t1");
+        live["state"] = json!("finished");
+        core.reply(&kill["id"], live).await;
+        let r4b = core.read_request().await;
+        assert_eq!(r4b["method"], "doc.get");
+        assert_eq!(r4b["params"]["on"], "host-a");
+        core.reply(&r4b["id"], json!({"version": 13, "value": {"schema": 1}}))
+            .await;
+        let w4 = core.read_request().await;
+        assert_eq!(w4["method"], "doc.set");
+        assert_eq!(w4["params"]["on"], "host-a");
+        let d4 = Document::decode(w4["params"]["value"].clone()).unwrap();
+        assert_eq!(d4.closed.get("t1"), Some(&5));
+        assert_eq!(d4.focus.as_deref(), Some("t2"));
+        assert!(d4.tabs.contains_key(&owner_tab));
+        assert!(!d4.tabs.contains_key(&viewer_tab_server));
+        core.reply(&w4["id"], json!({"version": 14})).await;
+    });
+
+    // 1. Ratio
+    store
+        .submit(request(Action::Edit(Edit {
+            tab: viewer_tab.clone(),
+            space: viewer_space.clone(),
+            fallback: expected_ratio_tree.clone(),
+            incarnations: BTreeMap::new(),
+            change: Change::Ratio {
+                expected: expected_ratio_tree,
+                path: vec![],
+                ratio: 0.4,
+            },
+        })))
+        .unwrap();
+    let res1 = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap_written();
+    assert_eq!(res1.machine.as_deref(), Some("host-a"));
+
+    // 2. RenameSpace
+    store
+        .submit(request(Action::RenameSpace {
+            key: viewer_space,
+            proposal: crate::structure::Adoption {
+                machine: Some("host-a".into()),
+                space: "work".into(),
+                tabs: BTreeMap::from([(viewer_tab.clone(), "tab".into())]),
+                name: "Renamed".into(),
+                custom_label: true,
+                ..Default::default()
+            },
+        }))
+        .unwrap();
+    let res2 = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap_written();
+    assert_eq!(res2.machine.as_deref(), Some("host-a"));
+
+    // 3. Forget
+    store
+        .submit(request(Action::Forget {
+            terminal: "host-a/t2".into(),
+            created_ms: 77,
+        }))
+        .unwrap();
+    let res3 = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap_written();
+    assert_eq!(res3.machine.as_deref(), Some("host-a"));
+    assert_eq!(res3.local_effect.closed, vec!["host-a/t2"]);
+
+    // 4. Close
+    store
+        .submit(request(Action::Close {
+            terminals: vec![("host-a/t1".into(), 5)],
+            memberships: BTreeMap::from([(
+                "host-a/t1".into(),
+                ("space:4:work".into(), "space:4:work/tab:3:tab".into()),
+            )]),
+            fallback: BTreeMap::from([(
+                viewer_tab,
+                crate::structure::TabLayout {
+                    root: Some(Tree::pane("host-a/t1")),
+                    ..Default::default()
+                },
+            )]),
+            next: Some("host-a/t2".into()),
+        }))
+        .unwrap();
+    let res4 = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap_written();
+    assert_eq!(res4.machine.as_deref(), Some("host-a"));
+
+    server.await.unwrap();
+}

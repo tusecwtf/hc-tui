@@ -65,6 +65,7 @@ async fn confirmed_write_survives_older_watcher_and_pending_focus_does_not_roll_
     app.on_operation(Some(Ok(crate::operations::Outcome::Written(Box::new(
         Written {
             core: "id-host-a".into(),
+            machine: None,
             document: crate::structure::Document::decode(json!({"schema":1,"focus":"t2"})).unwrap(),
             version: 5,
             created: None,
@@ -91,7 +92,7 @@ async fn confirmed_write_survives_older_watcher_and_pending_focus_does_not_roll_
     assert_eq!(app.focused.as_deref(), Some("t2"));
     app.view.core.as_mut().unwrap().id = "replacement".into();
     app.retain_confirmed_layout();
-    assert!(app.layout_confirmed.is_none());
+    assert!(app.layout_confirmed.is_empty());
 }
 
 #[tokio::test]

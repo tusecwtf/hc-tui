@@ -1,6 +1,6 @@
 //! Peek keep-as-tab: adopt a terminal into a fresh tab of a space.
 use super::adoption;
-use super::rpc::update;
+use super::rpc::{apply_remote_preserving_focus, update_on};
 use super::*;
 use hc_proto::client::Client;
 use serde_json::json;
@@ -20,8 +20,17 @@ pub(super) async fn run(
     mut order: Vec<String>,
     promotion: Option<Box<Promotion>>,
 ) -> Result<Outcome, String> {
+    let on = crate::project::machine_of(&terminal).map(str::to_owned);
     if let Some(promotion) = &promotion {
-        adoption::agree(client, promotion, &mut edit, &mut labels, &mut order).await?;
+        adoption::agree(
+            client,
+            on.as_deref(),
+            promotion,
+            &mut edit,
+            &mut labels,
+            &mut order,
+        )
+        .await?;
     }
     client
         .call(
@@ -33,19 +42,29 @@ pub(super) async fn run(
     if let Change::NewTab { terminal: id, .. } = &mut edit.change {
         *id = terminal.clone();
     }
-    let tab_local = edit::local_key(&edit.tab)
+    let owner_edit = on
+        .as_deref()
+        .map_or_else(|| edit.clone(), |m| edit.strip_machine(m));
+    let tab_local = edit::local_key(&owner_edit.tab)
         .ok_or("Invalid keep tab identity")?
         .to_owned();
-    let mut written = update(client, |document| {
-        edit.apply(document)?;
-        let order = document
-            .order
-            .entry(edit.space.clone())
-            .or_insert(order.clone());
-        if !order.contains(&tab_local) {
-            order.push(tab_local.clone());
+    let mut written = update_on(client, on.as_deref(), |document| {
+        let apply = |document: &mut Document| {
+            owner_edit.apply(document)?;
+            let order = document
+                .order
+                .entry(owner_edit.space.clone())
+                .or_insert(order.clone());
+            if !order.contains(&tab_local) {
+                order.push(tab_local.clone());
+            }
+            Ok(())
+        };
+        if on.is_some() {
+            apply_remote_preserving_focus(document, apply)
+        } else {
+            apply(document)
         }
-        Ok(())
     })
     .await?;
     client

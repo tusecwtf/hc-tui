@@ -198,10 +198,12 @@ async fn keep_of_a_remote_worker_writes_only_that_machines_keys() {
     let labelled = calls.iter().filter(|(m, _)| m == "terminal.label").map(|(_, p)| p["terminal"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(labelled, ["host-a/t3", "host-a/t5"], "no local terminal");
-    for section in ["adoptions", "tabs", "order", "active"] {
+    for section in ["adoptions", "tabs", "order"] {
         let keys = doc[section].as_object().expect(section);
-        assert!(!keys.is_empty() && keys.keys().all(|key| key.starts_with("6:host-a/")), "{section}: {keys:?}");
+        assert!(!keys.is_empty() && keys.keys().all(|key| key.starts_with("0:/")), "{section}: {keys:?}");
     }
+    assert!(doc["active"].as_object().is_some_and(serde_json::Map::is_empty));
+    assert!(doc["focus"].is_null());
 }
 
 #[rustfmt::skip]

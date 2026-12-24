@@ -173,7 +173,9 @@ impl App {
             .filter(|t| t.address.split_once('/').map(|(m, _)| m) == machine)
             .collect::<Vec<_>>();
         let opts = self.read_options();
-        let own_document = crate::project::layout_document(&self.view).unwrap_or_default();
+        let local_own = crate::project::layout_document(&self.view).unwrap_or_default();
+        let own_document =
+            crate::project::endpoint_layout_document(&self.view, &local_own, machine);
         if opts.nest_workers {
             // A worker's place depends on which parents exist, so the re-read
             // must list exactly the terminals the projection listed.

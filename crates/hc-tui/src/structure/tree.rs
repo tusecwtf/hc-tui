@@ -116,6 +116,26 @@ impl Tree {
         }
     }
 
+    /// Map every terminal leaf address while preserving split topology and ratios.
+    pub(crate) fn map_terminals(&self, f: &impl Fn(&str) -> String) -> Self {
+        match self {
+            Self::Pane { terminal } => Self::Pane {
+                terminal: f(terminal),
+            },
+            Self::Split {
+                vertical,
+                ratio,
+                first,
+                second,
+            } => Self::Split {
+                vertical: *vertical,
+                ratio: *ratio,
+                first: Box::new(first.map_terminals(f)),
+                second: Box::new(second.map_terminals(f)),
+            },
+        }
+    }
+
     pub fn balanced(terminals: &[String], vertical: bool) -> Option<Self> {
         match terminals {
             [] => None,

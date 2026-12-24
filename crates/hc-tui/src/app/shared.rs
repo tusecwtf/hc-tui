@@ -4,8 +4,12 @@ use crate::operations::{Action, Change, Edit, Outcome, Request, Store};
 use hc_proto::watch::{DocKey, Document, Link, OpenRpc};
 
 pub(super) fn key() -> DocKey {
+    key_for(None)
+}
+
+pub(super) fn key_for(machine: Option<&str>) -> DocKey {
     DocKey {
-        machine: None,
+        machine: machine.map(str::to_owned),
         name: "hc-tui".into(),
     }
 }
@@ -143,20 +147,23 @@ impl App {
                     .as_ref()
                     .is_some_and(|c| c.id == written.core) =>
             {
+                let doc_key = key_for(written.machine.as_deref());
                 let current = self
                     .view
                     .documents
-                    .get(&key())
+                    .get(&doc_key)
                     .map(|d| d.version)
                     .unwrap_or(0);
                 if written.version >= current {
                     let stored = Arc::new(Document {
                         value: serde_json::to_value(written.document).expect("finite layout"),
                         version: written.version,
+                        read: true,
                         ..Default::default()
                     });
-                    self.layout_confirmed = Some((written.core.clone(), Arc::clone(&stored)));
-                    self.view.documents_mut().insert(key(), stored);
+                    self.layout_confirmed
+                        .insert(doc_key.clone(), (written.core.clone(), Arc::clone(&stored)));
+                    self.view.documents_mut().insert(doc_key, stored);
                 }
                 self.sizing
                     .record_written(seq, written.core, written.local_effect);
@@ -222,20 +229,41 @@ impl App {
     }
 
     pub(super) fn retain_confirmed_layout(&mut self) {
-        if let Some((core, stored)) = &self.layout_confirmed {
-            if self.view.core.as_ref().is_none_or(|c| &c.id != core) {
-                self.layout_confirmed = None;
-                self.pending_actions = 0;
-            } else if self
+        if self.layout_confirmed.is_empty() {
+            return;
+        }
+        let core_id = self.view.core.as_ref().map(|c| c.id.as_str());
+        if self
+            .layout_confirmed
+            .values()
+            .any(|(core, _)| core_id != Some(core.as_str()))
+        {
+            self.layout_confirmed.clear();
+            self.pending_actions = 0;
+            return;
+        }
+        let mut stale = Vec::new();
+        let mut drop_keys = Vec::new();
+        for (doc_key, (_, stored)) in &self.layout_confirmed {
+            if self
                 .view
                 .documents
-                .get(&key())
+                .get(doc_key)
                 .is_none_or(|d| d.version < stored.version)
             {
-                self.view.documents_mut().insert(key(), Arc::clone(stored));
+                stale.push((doc_key.clone(), Arc::clone(stored)));
             } else {
-                self.layout_confirmed = None;
+                drop_keys.push(doc_key.clone());
             }
+        }
+        if !stale.is_empty() {
+            let docs = self.view.documents_mut();
+            for (doc_key, stored) in stale {
+                docs.insert(doc_key, stored);
+            }
+        }
+        for doc_key in drop_keys {
+            self.layout_confirmed.remove(&doc_key);
         }
     }
 

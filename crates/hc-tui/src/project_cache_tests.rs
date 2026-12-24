@@ -384,3 +384,55 @@ fn a_closed_app_tab_terminal_finishing_invalidates_cached_spaces() {
         &crate::project::project(&finished_view, Some("t1")),
     );
 }
+
+#[test]
+fn a_changed_remote_hc_tui_doc_invalidates_and_rebuilds_only_that_endpoint() {
+    let mut cache = ProjectCache::default();
+    let mut view = multi();
+    let local_tab = crate::project::layout_key(None, "space:4:work/tab:3:one");
+    set_doc(
+        &mut view,
+        Some("host-a"),
+        "hc-tui",
+        serde_json::json!({
+            "schema": 1,
+            "tabs": { local_tab.clone(): { "name": "a-initial", "root": { "type": "pane", "terminal": "t1" } } }
+        }),
+    );
+    set_doc(
+        &mut view,
+        Some("host-b"),
+        "hc-tui",
+        serde_json::json!({
+            "schema": 1,
+            "tabs": { local_tab.clone(): { "name": "b-initial", "root": { "type": "pane", "terminal": "t1" } } }
+        }),
+    );
+    cache.project(&view, Some("t1"));
+    let local_builds = entry(&cache, None).snapshot_builds;
+    let a_builds = entry(&cache, Some("host-a")).snapshot_builds;
+    let b_builds = entry(&cache, Some("host-b")).snapshot_builds;
+
+    let mut updated = view.clone();
+    set_doc(
+        &mut updated,
+        Some("host-b"),
+        "hc-tui",
+        serde_json::json!({
+            "schema": 1,
+            "tabs": { local_tab: { "name": "b-renamed", "root": { "type": "pane", "terminal": "t1" } } }
+        }),
+    );
+    assert!(!cache.is_unchanged(&updated, Some("t1")));
+    let projected = cache.project(&updated, Some("t1"));
+    assert_eq!(entry(&cache, None).snapshot_builds, local_builds);
+    assert_eq!(entry(&cache, Some("host-a")).snapshot_builds, a_builds);
+    assert!(entry(&cache, Some("host-b")).snapshot_builds > b_builds);
+    let b_snap = projected
+        .endpoints
+        .iter()
+        .find(|e| e.endpoint_id == crate::chrome::snapshot::ClientEndpointId::Remote("host-b".into()))
+        .and_then(|e| e.snapshot.as_deref())
+        .expect("host-b snapshot");
+    assert_eq!(b_snap.tabs[0].label, "b-renamed");
+}

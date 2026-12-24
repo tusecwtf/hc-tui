@@ -60,7 +60,9 @@ impl App {
         let Some(record) = self.view.inventory.get(terminal) else {
             return false;
         };
-        let own = self.project_cache.own_document(&self.view);
+        let own = self
+            .project_cache
+            .endpoint_document(&self.view, crate::project::machine_of(terminal));
         own.closed.get(terminal) != Some(&record.created_ms)
     }
 

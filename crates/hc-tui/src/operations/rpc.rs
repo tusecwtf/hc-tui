@@ -7,17 +7,36 @@ use hc_proto::{
 
 /// A fresh read on every attempt preserves opaque fields and unrelated
 /// concurrent edits. A connection failure is never treated as a conflict.
-pub(super) async fn update(
+pub(super) async fn update_on(
     client: &Client,
+    on: Option<&str>,
     apply: impl Fn(&mut Document) -> Result<(), String>,
 ) -> Result<Written, String> {
-    update_with(client, |mut document| {
+    update_with_on(client, on, |mut document| {
         std::future::ready(apply(&mut document).map(|()| document))
     })
     .await
 }
 
-async fn update_with<F>(client: &Client, apply: impl Fn(Document) -> F) -> Result<Written, String>
+/// Apply a structural mutation to a remote owner's document while keeping the
+/// owner machine's own `focus` and `active` navigation state untouched.
+pub(super) fn apply_remote_preserving_focus(
+    document: &mut Document,
+    f: impl FnOnce(&mut Document) -> Result<(), String>,
+) -> Result<(), String> {
+    let prev_focus = document.focus.clone();
+    let prev_active = document.active.clone();
+    f(document)?;
+    document.focus = prev_focus;
+    document.active = prev_active;
+    Ok(())
+}
+
+async fn update_with_on<F>(
+    client: &Client,
+    on: Option<&str>,
+    apply: impl Fn(Document) -> F,
+) -> Result<Written, String>
 where
     F: Future<Output = Result<Document, String>>,
 {
@@ -25,7 +44,7 @@ where
         let current = client
             .doc_get(DocGetParams {
                 name: "hc-tui".into(),
-                on: None,
+                on: on.map(str::to_owned),
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -37,7 +56,7 @@ where
         match client
             .doc_set(DocSetParams {
                 name: "hc-tui".into(),
-                on: None,
+                on: on.map(str::to_owned),
                 value,
                 version: current.version,
             })
@@ -46,6 +65,7 @@ where
             Ok(result) => {
                 return Ok(Written {
                     core: client.core().id.clone(),
+                    machine: on.map(str::to_owned),
                     document,
                     version: result.version,
                     created: None,
@@ -68,7 +88,12 @@ where
     Err("Layout kept changing; retry the action".into())
 }
 
-async fn apply_edit(client: &Client, edit: &Edit, document: &mut Document) -> Result<(), String> {
+async fn apply_edit(
+    client: &Client,
+    edit: &Edit,
+    on: Option<&str>,
+    document: &mut Document,
+) -> Result<(), String> {
     let Change::Ratio { expected, .. } = &edit.change else {
         return edit.apply(document);
     };
@@ -89,9 +114,12 @@ async fn apply_edit(client: &Client, edit: &Edit, document: &mut Document) -> Re
         .into_iter()
         .filter(|id| !expected.contains(id))
     {
+        let query_terminal = on
+            .map(|m| crate::structure::scope::qualify_terminal(&terminal, m))
+            .unwrap_or_else(|| terminal.clone());
         let confirmed = match client
             .terminal_get(TerminalParams {
-                terminal: terminal.clone(),
+                terminal: query_terminal,
                 caller: None,
             })
             .await
@@ -124,16 +152,23 @@ pub(super) async fn run(
         if !client.capabilities().has_method("doc.set") {
             return Err("Core does not offer doc.set".into());
         }
+        let target_machine = match &request.action {
+            Action::Create(creation) => creation.params.on.as_deref(),
+            Action::Close { terminals, .. } => terminals
+                .first()
+                .and_then(|(terminal, _)| crate::project::machine_of(terminal)),
+            _ => None,
+        };
         let current = client
             .doc_get(DocGetParams {
                 name: "hc-tui".into(),
-                on: None,
+                on: target_machine.map(str::to_owned),
             })
             .await
             .map_err(|e| e.to_string())?;
         let document = Document::decode(current.value)?;
         if let Action::Create(creation) = &request.action {
-            validate_creation(creation, &document)?;
+            validate_creation(creation, target_machine, &document)?;
         }
     }
     let machine_method = match &request.action {
@@ -190,20 +225,49 @@ pub(super) async fn run(
     match request.action {
         Action::Edit(edit) => {
             let local_effect = edit.local_effect();
-            update_with(client, |mut document| {
-                let edit = &edit;
-                async move {
-                    apply_edit(client, edit, &mut document).await?;
-                    Ok(document)
-                }
-            })
-            .await
-            .map(|mut written| {
-                written.local_effect = local_effect;
-                Outcome::Written(Box::new(written))
-            })
+            if matches!(edit.change, Change::Focus(_)) {
+                update_with_on(client, None, |mut document| {
+                    let edit = &edit;
+                    async move {
+                        apply_edit(client, edit, None, &mut document).await?;
+                        Ok(document)
+                    }
+                })
+                .await
+                .map(|mut written| {
+                    written.local_effect = local_effect;
+                    Outcome::Written(Box::new(written))
+                })
+            } else {
+                let on = edit.target_machine().map(str::to_owned);
+                let owner_edit = on
+                    .as_deref()
+                    .map_or_else(|| edit.clone(), |m| edit.strip_machine(m));
+                update_with_on(client, on.as_deref(), |mut document| {
+                    let owner_edit = &owner_edit;
+                    let on = on.as_deref();
+                    async move {
+                        if on.is_some() {
+                            let prev_focus = document.focus.clone();
+                            let prev_active = document.active.clone();
+                            apply_edit(client, owner_edit, on, &mut document).await?;
+                            document.focus = prev_focus;
+                            document.active = prev_active;
+                        } else {
+                            apply_edit(client, owner_edit, None, &mut document).await?;
+                        }
+                        Ok(document)
+                    }
+                })
+                .await
+                .map(|mut written| {
+                    written.local_effect = local_effect;
+                    Outcome::Written(Box::new(written))
+                })
+            }
         }
         Action::Create(mut creation) => {
+            let on = creation.params.on.clone();
             let Some(terminal) = start_terminal(client, &mut creation).await? else {
                 return Ok(Outcome::Done);
             };
@@ -229,38 +293,54 @@ pub(super) async fn run(
                 }
                 _ => return Err("Invalid creation placement".into()),
             }
+            let owner_edit = on
+                .as_deref()
+                .map_or_else(|| edit.clone(), |m| edit.strip_machine(m));
+            let owner_adoption = creation.space_adoption.as_ref().map(|proposal| {
+                on.as_deref().map_or_else(
+                    || proposal.clone(),
+                    |m| crate::structure::scope::strip_adoption(proposal, m),
+                )
+            });
             let tab_name = match &edit.change {
                 Change::NewTab { name, .. } => Some(name.clone()),
                 _ => None,
             };
             let is_new_tab = tab_name.is_some();
-            let mut written = update(client, |document| {
-                edit.apply(document)?;
-                super::default_workspace::release(document, &edit.space);
-                if let Some(proposal) = &creation.space_adoption {
-                    document
-                        .adoptions
-                        .entry(edit.space.clone())
-                        .or_insert_with(|| proposal.clone());
-                }
-                if is_new_tab {
-                    let order = document
-                        .order
-                        .entry(edit.space.clone())
-                        .or_insert_with(|| creation.order.clone());
-                    for id in &creation.order {
-                        if !order.contains(id) {
-                            order.push(id.clone());
+            let mut written = update_on(client, on.as_deref(), |document| {
+                let apply = |document: &mut Document| {
+                    owner_edit.apply(document)?;
+                    super::default_workspace::release(document, &owner_edit.space);
+                    if let Some(proposal) = &owner_adoption {
+                        document
+                            .adoptions
+                            .entry(owner_edit.space.clone())
+                            .or_insert_with(|| proposal.clone());
+                    }
+                    if is_new_tab {
+                        let order = document
+                            .order
+                            .entry(owner_edit.space.clone())
+                            .or_insert_with(|| creation.order.clone());
+                        for id in &creation.order {
+                            if !order.contains(id) {
+                                order.push(id.clone());
+                            }
+                        }
+                        let id = edit::local_key(&owner_edit.tab)
+                            .ok_or("Invalid tab identity")?
+                            .to_owned();
+                        if !order.contains(&id) {
+                            order.push(id);
                         }
                     }
-                    let id = edit::local_key(&edit.tab)
-                        .ok_or("Invalid tab identity")?
-                        .to_owned();
-                    if !order.contains(&id) {
-                        order.push(id);
-                    }
+                    Ok(())
+                };
+                if on.is_some() {
+                    apply_remote_preserving_focus(document, apply)
+                } else {
+                    apply(document)
                 }
-                Ok(())
             })
             .await?;
             written.local_effect = LocalLayoutEffect {
@@ -303,10 +383,23 @@ pub(super) async fn run(
             // A `pane` command's overlay terminal exited: drop it from the
             // layout — the split collapses and the saved focus returns,
             // like the reference's `restore_overlay_after_exit`.
+            let on = crate::project::machine_of(&terminal).map(str::to_owned);
+            let local_term = on
+                .as_deref()
+                .and_then(|m| crate::structure::scope::strip_machine_prefix(&terminal, m))
+                .unwrap_or(&terminal)
+                .to_owned();
             let closed = terminal.clone();
-            update(client, |document| {
-                edit::hide(document, &terminal, created_ms);
-                Ok(())
+            update_on(client, on.as_deref(), |document| {
+                if on.is_some() {
+                    apply_remote_preserving_focus(document, |document| {
+                        edit::hide(document, &local_term, created_ms);
+                        Ok(())
+                    })
+                } else {
+                    edit::hide(document, &local_term, created_ms);
+                    Ok(())
+                }
             })
             .await
             .map(|mut written| {
@@ -372,17 +465,37 @@ pub(super) async fn run(
                 }
                 rm_after_kill(client, &terminal).await?;
                 closed.push(terminal.clone());
+                let on = crate::project::machine_of(&terminal);
+                let local_term = on
+                    .and_then(|m| crate::structure::scope::strip_machine_prefix(&terminal, m))
+                    .unwrap_or(&terminal);
+                let next_for_owner = next.as_deref().filter(|n| crate::project::machine_of(n) == on).map(|n| {
+                    on.and_then(|m| crate::structure::scope::strip_machine_prefix(n, m))
+                        .unwrap_or(n)
+                        .to_owned()
+                });
                 last = Some(
-                    update(client, |document| {
+                    update_on(client, on, |document| {
+                        let prev_active = on.is_some().then(|| document.active.clone());
                         for (key, tab) in &fallback {
-                            document
-                                .tabs
-                                .entry(key.clone())
-                                .or_insert_with(|| tab.clone());
+                            if crate::structure::scope::layout_key_machine(key) != on {
+                                continue;
+                            }
+                            let (owner_key, owner_tab) = match on {
+                                Some(m) => (
+                                    crate::structure::scope::to_owner_key(key, m),
+                                    crate::structure::scope::strip_tab_layout(tab, m),
+                                ),
+                                None => (key.clone(), tab.clone()),
+                            };
+                            document.tabs.entry(owner_key).or_insert(owner_tab);
                         }
-                        edit::hide(document, &terminal, created_ms);
+                        edit::hide(document, local_term, created_ms);
                         if document.focus.is_none() {
-                            document.focus = next.clone();
+                            document.focus = next_for_owner.clone();
+                        }
+                        if let Some(prev_active) = prev_active {
+                            document.active = prev_active;
                         }
                         Ok(())
                     })
@@ -443,27 +556,32 @@ async fn start_terminal(
     let Some(known) = &creation.only_if_empty else {
         return spawn(client, creation).await.map(Some);
     };
-    let space = creation.edit.space.clone();
-    if !super::default_workspace::claim(client, &space, known).await? {
+    let on = creation.params.on.clone();
+    let owner_space = on.as_deref().map_or_else(
+        || creation.edit.space.clone(),
+        |m| crate::structure::scope::to_owner_key(&creation.edit.space, m),
+    );
+    if !super::default_workspace::claim(client, on.as_deref(), &owner_space, known).await? {
         return Ok(None);
     }
     let spawned = spawn(client, creation).await;
     if spawned.is_err() {
-        super::default_workspace::abandon(client, &space).await;
+        super::default_workspace::abandon(client, on.as_deref(), &owner_space).await;
     }
     spawned.map(Some)
 }
 
 async fn spawn(client: &Client, creation: &mut Creation) -> Result<Terminal, String> {
+    let on = creation.params.on.clone();
     super::adoption::prepare(client, creation).await?;
     let current = client
         .doc_get(DocGetParams {
             name: "hc-tui".into(),
-            on: None,
+            on: on.clone(),
         })
         .await
         .map_err(|e| e.to_string())?;
-    validate_creation(creation, &Document::decode(current.value)?)?;
+    validate_creation(creation, on.as_deref(), &Document::decode(current.value)?)?;
     client
         .terminal_run(creation.params.clone())
         .await
@@ -471,9 +589,13 @@ async fn spawn(client: &Client, creation: &mut Creation) -> Result<Terminal, Str
         .map_err(|e| format!("Creation failed: {e}; the request was not replayed"))
 }
 
-fn validate_creation(creation: &Creation, document: &Document) -> Result<(), String> {
+fn validate_creation(
+    creation: &Creation,
+    on: Option<&str>,
+    document: &Document,
+) -> Result<(), String> {
     let mut probe = document.clone();
-    let mut edit = creation.edit.clone();
+    let mut edit = on.map_or_else(|| creation.edit.clone(), |m| creation.edit.strip_machine(m));
     match &mut edit.change {
         Change::Split { terminal, .. } => *terminal = "pending-created-terminal".into(),
         Change::NewTab { terminal, .. } => {

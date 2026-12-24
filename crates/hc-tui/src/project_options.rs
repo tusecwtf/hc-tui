@@ -9,8 +9,20 @@ pub(crate) fn project_with_options(
     selected: Option<&str>,
     opts: ReadOptions,
 ) -> Projection {
-    let own = layout_document(view).unwrap_or_default();
-    project_with(view, selected, &own, |machine, terms, selected_here| {
+    let local_own = Arc::new(layout_document(view).unwrap_or_default());
+    let mut resolved: BTreeMap<Option<String>, Arc<crate::structure::Document>> = BTreeMap::new();
+    let doc_for = |machine: Option<&str>| -> Arc<crate::structure::Document> {
+        let Some(machine) = machine else {
+            return Arc::clone(&local_own);
+        };
+        if let Some(cached) = resolved.get(&Some(machine.to_owned())) {
+            return Arc::clone(cached);
+        }
+        let doc = Arc::new(endpoint_layout_document(view, &local_own, Some(machine)));
+        resolved.insert(Some(machine.to_owned()), Arc::clone(&doc));
+        doc
+    };
+    project_with(view, selected, doc_for, |machine, terms, selected_here, own| {
         let spaces = crate::structure::read_with(terms, app_document(view, machine), machine, opts);
         structured_snapshot_from_spaces(
             &spaces,
@@ -18,7 +30,7 @@ pub(crate) fn project_with_options(
             selected_here,
             view.generation,
             view.version,
-            &own,
+            own,
             machine,
         )
     })

@@ -117,11 +117,17 @@ async fn create_remote_workspace_registers_herdr_app_with_machine_routing() {
     let server = tokio::spawn(async move {
         hello(&mut core, &["doc.get", "doc.set", "terminal.run"]).await;
 
-        let read_hc = next(&mut core, "doc.get").await;
+        let read_hc = core.read_request().await;
+        assert_eq!(read_hc["method"], "doc.get");
+        assert_eq!(read_hc["params"]["name"], "hc-tui");
+        assert_eq!(read_hc["params"]["on"], "host-a");
         core.reply(&read_hc["id"], json!({"version":1,"value":{"schema":1}}))
             .await;
 
-        let read_hc2 = next(&mut core, "doc.get").await;
+        let read_hc2 = core.read_request().await;
+        assert_eq!(read_hc2["method"], "doc.get");
+        assert_eq!(read_hc2["params"]["name"], "hc-tui");
+        assert_eq!(read_hc2["params"]["on"], "host-a");
         core.reply(&read_hc2["id"], json!({"version":1,"value":{"schema":1}}))
             .await;
 
@@ -132,11 +138,19 @@ async fn create_remote_workspace_registers_herdr_app_with_machine_routing() {
         terminal["labels"] = json!({"herdr.space":"fresh1","herdr.tab":"fresht","herdr.seen":"0"});
         core.reply(&run["id"], terminal).await;
 
-        let read_hc3 = next(&mut core, "doc.get").await;
+        let read_hc3 = core.read_request().await;
+        assert_eq!(read_hc3["method"], "doc.get");
+        assert_eq!(read_hc3["params"]["name"], "hc-tui");
+        assert_eq!(read_hc3["params"]["on"], "host-a");
         core.reply(&read_hc3["id"], json!({"version":1,"value":{"schema":1}}))
             .await;
-        let write_hc = next(&mut core, "doc.set").await;
+        let write_hc = core.read_request().await;
+        assert_eq!(write_hc["method"], "doc.set");
         assert_eq!(write_hc["params"]["name"], "hc-tui");
+        assert_eq!(write_hc["params"]["on"], "host-a");
+        let owner_tab = &write_hc["params"]["value"]["tabs"]["0:/space:6:fresh1/tab:6:fresht"];
+        assert_eq!(owner_tab["root"]["terminal"], "t7");
+        assert!(write_hc["params"]["value"]["focus"].is_null());
         core.reply(&write_hc["id"], json!({"version":2})).await;
 
         // Post-creation herdr-app registration routed to host-a with local "t7".
@@ -205,7 +219,9 @@ async fn create_remote_workspace_registers_herdr_app_with_machine_routing() {
         .unwrap()
         .unwrap_written();
     assert!(written.herdr_app_warning.is_none());
-    assert_eq!(written.document.focus.as_deref(), Some("host-a/t7"));
+    assert_eq!(written.machine.as_deref(), Some("host-a"));
+    assert_eq!(written.local_effect.focus.as_deref(), Some("host-a/t7"));
+    assert_eq!(written.document.focus, None);
     server.await.unwrap();
 }
 

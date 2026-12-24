@@ -73,6 +73,89 @@ pub enum Change {
 }
 
 impl Edit {
+    /// The remote machine that owns this edit's workspace/tab, or `None` for local.
+    pub(super) fn target_machine(&self) -> Option<&str> {
+        crate::structure::scope::layout_key_machine(&self.space)
+            .or_else(|| crate::structure::scope::layout_key_machine(&self.tab))
+    }
+
+    /// Translate a viewer-scoped remote edit into owner-local coordinates (`0:/...`,
+    /// bare terminal addresses).
+    pub(super) fn strip_machine(&self, machine: &str) -> Self {
+        let strip = |addr: &str| {
+            crate::structure::scope::strip_machine_prefix(addr, machine)
+                .unwrap_or(addr)
+                .to_owned()
+        };
+        let change = match &self.change {
+            Change::Focus(t) => Change::Focus(strip(t)),
+            Change::Split {
+                target,
+                terminal,
+                vertical,
+                zoomed,
+            } => Change::Split {
+                target: strip(target),
+                terminal: strip(terminal),
+                vertical: *vertical,
+                zoomed: *zoomed,
+            },
+            Change::Swap { first, second } => Change::Swap {
+                first: strip(first),
+                second: strip(second),
+            },
+            Change::Resize {
+                terminal,
+                direction,
+                area,
+                delta,
+            } => Change::Resize {
+                terminal: strip(terminal),
+                direction: *direction,
+                area: *area,
+                delta: *delta,
+            },
+            Change::Ratio {
+                expected,
+                path,
+                ratio,
+            } => Change::Ratio {
+                expected: expected.map_terminals(&strip),
+                path: path.clone(),
+                ratio: *ratio,
+            },
+            Change::Zoom(t) => Change::Zoom(strip(t)),
+            Change::Name(name) => Change::Name(name.clone()),
+            Change::NewTab { terminal, name } => Change::NewTab {
+                terminal: strip(terminal),
+                name: name.clone(),
+            },
+            Change::MoveTab {
+                tab_id,
+                direction,
+                fallback,
+            } => Change::MoveTab {
+                tab_id: tab_id.clone(),
+                direction: *direction,
+                fallback: fallback.clone(),
+            },
+        };
+        let incarnations = self
+            .incarnations
+            .iter()
+            .filter_map(|(k, v)| {
+                crate::structure::scope::strip_machine_prefix(k, machine).map(|l| (l.to_owned(), *v))
+            })
+            .collect();
+        Self {
+            tab: crate::structure::scope::to_owner_key(&self.tab, machine),
+            space: crate::structure::scope::to_owner_key(&self.space, machine),
+            fallback: self.fallback.map_terminals(&strip),
+            incarnations,
+            change,
+        }
+    }
+
     /// The local focus and geometry intention of this edit, independent of any
     /// unrelated foreign focus that may exist in the rebased shared document.
     pub fn local_effect(&self) -> LocalLayoutEffect {
@@ -136,6 +219,20 @@ impl Edit {
         document: &mut Document,
         gone: &BTreeSet<String>,
     ) -> Result<(), String> {
+        if let Change::Focus(terminal) = &self.change
+            && self.target_machine().is_some()
+        {
+            let tab = document.tabs.entry(self.tab.clone()).or_default();
+            if tab.focused.as_ref() != Some(terminal) {
+                tab.previous = tab.focused.clone();
+            }
+            tab.focused = Some(terminal.clone());
+            // Clear any stale legacy local tree so owner-core layout wins.
+            tab.root = None;
+            document.focus = Some(terminal.clone());
+            document.active.insert(self.space.clone(), self.tab.clone());
+            return Ok(());
+        }
         if let Change::MoveTab {
             tab_id,
             direction,

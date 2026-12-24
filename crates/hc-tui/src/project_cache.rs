@@ -4,7 +4,9 @@
 //! reconcile and calls `project` only when the answer is no.
 use self::equality::{terms_equal, terms_structurally_equal};
 use super::snapshot_builder::structured_snapshot_from_spaces;
-use super::{EndpointSnapshot, Projection, local_status, machine_of, project_with};
+use super::{
+    EndpointSnapshot, Projection, local_status, machine_of, project_with, remote_hc_tui_ready,
+};
 use crate::chrome::snapshot::ClientEndpointStatus;
 use crate::structure::{self, ReadOptions, Space};
 use hc_proto::inventory::Inventory;
@@ -55,6 +57,14 @@ struct OwnCache {
     document: Arc<structure::Document>,
 }
 
+/// The merged effective layout document for a remote machine, keyed on
+/// both the local and remote source `hc-tui` `Document`s.
+struct RemoteOwnCache {
+    local_source: Option<Arc<WatchDocument>>,
+    remote_source: Option<Arc<WatchDocument>>,
+    document: Arc<structure::Document>,
+}
+
 /// Per-endpoint incremental cache for [`project_with`]. `Arc`s are held
 /// by value — never as raw pointers — so a copy-on-write replace always
 /// compares as a fresh input instead of mutating behind a stale address.
@@ -62,6 +72,7 @@ struct OwnCache {
 pub(crate) struct ProjectCache {
     last: Option<LastState>,
     own: Option<OwnCache>,
+    remote_own: BTreeMap<String, RemoteOwnCache>,
     endpoints: BTreeMap<Option<String>, EndpointEntry>,
 }
 
@@ -104,9 +115,9 @@ fn app_docs_match(a: &Option<Arc<WatchDocument>>, b: &Option<Arc<WatchDocument>>
     }
 }
 
-/// The projection-relevant slice of a documents map: `hc-tui` on this
-/// core and `herdr-app` on every endpoint. `fetching`, `error`, `version`
-/// and remote `hc-tui` copies never reach the projection.
+/// The projection-relevant slice of a documents map: `hc-tui` and
+/// `herdr-app` on every endpoint. `fetching`, `error`, and `version` never
+/// reach the projection except through `remote_hc_tui_ready`.
 fn doc_value<'a>(
     docs: &'a BTreeMap<DocKey, Arc<WatchDocument>>,
     machine: Option<&str>,
@@ -118,6 +129,14 @@ fn doc_value<'a>(
     })
     .map(|d| &d.value)
     .filter(|v| !v.is_null())
+}
+
+fn doc_ready(docs: &BTreeMap<DocKey, Arc<WatchDocument>>, machine: Option<&str>, name: &str) -> bool {
+    docs.get(&DocKey {
+        machine: machine.map(str::to_owned),
+        name: name.to_owned(),
+    })
+    .is_some_and(|d| remote_hc_tui_ready(d))
 }
 
 fn relevant_documents_equal(old: &BTreeMap<DocKey, Arc<WatchDocument>>, view: &View) -> bool {
@@ -141,6 +160,8 @@ fn relevant_documents_equal(old: &BTreeMap<DocKey, Arc<WatchDocument>>, view: &V
     );
     remotes.into_iter().all(|m| {
         doc_value(old, Some(m), "herdr-app") == doc_value(&view.documents, Some(m), "herdr-app")
+            && doc_ready(old, Some(m), "hc-tui") == doc_ready(&view.documents, Some(m), "hc-tui")
+            && doc_value(old, Some(m), "hc-tui") == doc_value(&view.documents, Some(m), "hc-tui")
     })
 }
 
@@ -184,30 +205,15 @@ impl ProjectCache {
         true
     }
 
-    /// The decoded `hc-tui` document — reused while its source `Document`
-    /// is the same `Arc` or an equal value.
-    pub(crate) fn own_document(&mut self, view: &View) -> Arc<structure::Document> {
-        let key = DocKey {
-            machine: None,
-            name: "hc-tui".into(),
-        };
-        let source = view.documents.get(&key).cloned();
-        if let Some(cache) = &self.own {
-            let same = match (&cache.source, &source) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.value == b.value,
-                _ => false,
-            };
-            if same {
-                return Arc::clone(&cache.document);
-            }
-        }
-        let document = Arc::new(super::layout_document(view).unwrap_or_default());
-        self.own = Some(OwnCache {
-            source,
-            document: Arc::clone(&document),
-        });
-        document
+    /// The effective `hc-tui` document for `machine`: local returns the
+    /// cached local document; a remote caches the merged owner + local
+    /// client-private view (falling back to local when absent or unready).
+    pub(crate) fn endpoint_document(
+        &mut self,
+        view: &View,
+        machine: Option<&str>,
+    ) -> Arc<structure::Document> {
+        endpoint_document_in(&mut self.own, &mut self.remote_own, view, machine)
     }
 
     /// Build `Projection` with per-endpoint reuse without recording `last`
@@ -219,10 +225,14 @@ impl ProjectCache {
         selected: Option<&str>,
         opts: ReadOptions,
     ) -> Projection {
-        let own = self.own_document(view);
+        let own_cache = &mut self.own;
+        let remote_cache = &mut self.remote_own;
         let endpoints = &mut self.endpoints;
-        let projection = project_with(view, selected, &own, |machine, terms, selected_here| {
-            endpoint(endpoints, view, &own, machine, terms, selected_here, opts)
+        let doc_for = |machine: Option<&str>| {
+            endpoint_document_in(own_cache, remote_cache, view, machine)
+        };
+        let projection = project_with(view, selected, doc_for, |machine, terms, selected_here, own| {
+            endpoint(endpoints, view, own, machine, terms, selected_here, opts)
         });
         // Drop entries for machines that left `machine.list` and whose
         // terminals are gone — `None` (local) always stays.
@@ -241,6 +251,7 @@ impl ProjectCache {
             .collect();
         self.endpoints
             .retain(|key, _| key.as_deref().is_none_or(|m| remotes.contains(m)));
+        self.remote_own.retain(|m, _| remotes.contains(m.as_str()));
         projection
     }
 
@@ -268,6 +279,92 @@ impl ProjectCache {
         });
         projection
     }
+}
+
+fn own_document_in(own_cache: &mut Option<OwnCache>, view: &View) -> Arc<structure::Document> {
+    let key = DocKey {
+        machine: None,
+        name: "hc-tui".into(),
+    };
+    let source = view.documents.get(&key).cloned();
+    if let Some(cache) = own_cache.as_ref() {
+        let same = match (&cache.source, &source) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.value == b.value,
+            _ => false,
+        };
+        if same {
+            return Arc::clone(&cache.document);
+        }
+    }
+    let document = Arc::new(super::layout_document(view).unwrap_or_default());
+    *own_cache = Some(OwnCache {
+        source,
+        document: Arc::clone(&document),
+    });
+    document
+}
+
+fn endpoint_document_in(
+    own_cache: &mut Option<OwnCache>,
+    remote_cache: &mut BTreeMap<String, RemoteOwnCache>,
+    view: &View,
+    machine: Option<&str>,
+) -> Arc<structure::Document> {
+    let local_own = own_document_in(own_cache, view);
+    let Some(machine) = machine else {
+        return local_own;
+    };
+    let local_source = view
+        .documents
+        .get(&DocKey {
+            machine: None,
+            name: "hc-tui".into(),
+        })
+        .cloned();
+    let remote_source = view
+        .documents
+        .get(&DocKey {
+            machine: Some(machine.to_owned()),
+            name: "hc-tui".into(),
+        })
+        .cloned();
+    if let Some(cache) = remote_cache.get(machine) {
+        let local_same = match (&cache.local_source, &local_source) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.value == b.value,
+            _ => false,
+        };
+        let remote_same = match (&cache.remote_source, &remote_source) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                remote_hc_tui_ready(a) == remote_hc_tui_ready(b)
+                    && (Arc::ptr_eq(a, b) || a.value == b.value)
+            }
+            _ => false,
+        };
+        if local_same && remote_same {
+            return Arc::clone(&cache.document);
+        }
+    }
+    let document = match remote_source.as_deref().filter(|d| remote_hc_tui_ready(d)) {
+        Some(remote) => match structure::Document::decode_ref(&remote.value) {
+            Ok(owner) => Arc::new(structure::scope::merge_remote_owner(
+                &local_own, &owner, machine,
+            )),
+            Err(_) => local_own,
+        },
+        None => local_own,
+    };
+    remote_cache.insert(
+        machine.to_owned(),
+        RemoteOwnCache {
+            local_source,
+            remote_source,
+            document: Arc::clone(&document),
+        },
+    );
+    document
 }
 
 /// `project_with`'s per-endpoint builder: reuse the cached snapshot when

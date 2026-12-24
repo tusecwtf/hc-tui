@@ -49,6 +49,31 @@ pub struct Promotion {
 }
 
 impl Promotion {
+    /// Translate promotion layout keys into owner-local coordinates (`0:/...`,
+    /// `machine: None`), while keeping `members[i].terminal` viewer-qualified
+    /// for `terminal.*` RPCs.
+    pub(super) fn strip_machine(&self, machine: &str) -> Self {
+        let to_owner = |k: &str| crate::structure::scope::to_owner_key(k, machine);
+        Self {
+            key: to_owner(&self.key),
+            proposal: crate::structure::scope::strip_adoption(&self.proposal, machine),
+            members: self
+                .members
+                .iter()
+                .map(|m| Member {
+                    terminal: m.terminal.clone(),
+                    tab: to_owner(&m.tab),
+                    labels: m.labels.clone(),
+                })
+                .collect(),
+            stale_tabs: self
+                .stale_tabs
+                .iter()
+                .map(|(k, v)| (to_owner(k), v.clone()))
+                .collect(),
+        }
+    }
+
     /// The proposed tab keys and stored raw values that were stale under the
     /// stored adoption at construction time: each raw tab is carried by a
     /// live terminal of the same machine outside `members`. Finished
@@ -341,6 +366,8 @@ pub struct Request {
 
 pub struct Written {
     pub core: String,
+    /// Owner machine whose `"hc-tui"` document was written (`None` = local core).
+    pub machine: Option<String>,
     pub document: Document,
     pub version: u64,
     /// The terminal a `Create` spawned, when the creation asked for it

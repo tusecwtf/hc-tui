@@ -629,6 +629,7 @@ async fn pending_local_creation_claims_when_inventory_arrives_unless_superseded(
     app.sizing.record_submit(1);
     app.on_operation(Some(Ok(Outcome::Written(Box::new(Written {
         core: "id-host-a".into(),
+        machine: None,
         document: crate::structure::Document::decode(json!({"schema": 1, "focus": "t3"})).unwrap(),
         version: 2,
         created: Some("t3".into()),

@@ -267,7 +267,9 @@ impl App {
                 if term.labels.contains_key(crate::app::popup::POPUP_LABEL) {
                     return true;
                 }
-                let own = self.project_cache.own_document(&self.view);
+                let own = self
+                    .project_cache
+                    .endpoint_document(&self.view, crate::project::machine_of(&focused));
                 if own.closed.get(&focused) == Some(&term.created_ms) {
                     return true;
                 }
@@ -303,7 +305,9 @@ impl App {
     /// Whether `id` exited on its own (e.g. `Ctrl+D` / `exit`), rather than
     /// being closed via a layout-document tombstone from another client.
     fn exited_naturally(&mut self, id: &str) -> bool {
-        let own = self.project_cache.own_document(&self.view);
+        let own = self
+            .project_cache
+            .endpoint_document(&self.view, crate::project::machine_of(id));
         match self.view.inventory.get(id) {
             None => !own.closed.contains_key(id),
             Some(term) => term.state == "finished" && own.closed.get(id) != Some(&term.created_ms),
