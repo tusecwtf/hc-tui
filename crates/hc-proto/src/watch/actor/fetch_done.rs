@@ -103,10 +103,16 @@ impl Actor {
         result: Result<(u64, Result<MachineListResult, CallError>), JoinError>,
     ) {
         self.machine_fetch = None;
-        let Ok((epoch, result)) = result else { return };
+        let Ok((epoch, result)) = result else {
+            if !self.machines_pending && std::mem::take(&mut self.publish_on_machines) {
+                self.publish();
+            }
+            return;
+        };
         if epoch != self.rpc_epoch {
             return;
         }
+        let deferred = !self.machines_pending && std::mem::take(&mut self.publish_on_machines);
         match result {
             Ok(list) => {
                 let old: BTreeSet<String> = self
@@ -133,8 +139,9 @@ impl Actor {
                     self.doc_pending.retain(keep);
                 }
                 let note_cleared = self.notes.remove("machine.list").is_some();
-                let changed =
-                    self.machines.as_deref() != Some(list.machines.as_slice()) || note_cleared;
+                let changed = self.machines.as_deref() != Some(list.machines.as_slice())
+                    || note_cleared
+                    || deferred;
                 self.machines = Some(list.machines);
                 if changed {
                     self.publish();
@@ -143,7 +150,8 @@ impl Actor {
             Err(CallError::Unsupported { reason, .. }) => {
                 let changed = self.machines_enabled
                     || self.machines.is_some()
-                    || self.notes.get("machine.list") != Some(&reason);
+                    || self.notes.get("machine.list") != Some(&reason)
+                    || deferred;
                 self.machines_enabled = false;
                 self.machines = None;
                 self.notes.insert("machine.list".into(), reason);
@@ -153,7 +161,7 @@ impl Actor {
             }
             Err(e) => {
                 let reason = e.to_string();
-                let changed = self.notes.get("machine.list") != Some(&reason);
+                let changed = self.notes.get("machine.list") != Some(&reason) || deferred;
                 self.notes.insert("machine.list".into(), reason);
                 if changed {
                     self.publish();

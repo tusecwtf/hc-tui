@@ -56,3 +56,103 @@ fn an_older_core_that_omits_machines_reads_the_same() {
     actor.static_done(Ok((0, Ok(omitted))));
     assert_eq!(actor.machines.as_deref(), Some(&[][..]));
 }
+
+#[tokio::test]
+async fn remote_disconnect_holds_publish_until_machine_list_confirms_state() {
+    use crate::codec::Reader;
+    use crate::events::{EventParams, ServerNotification};
+    use crate::machine::MachineListResult;
+    use tokio::io::AsyncWriteExt;
+
+    let mut actor = actor();
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(server_io);
+        let mut reader = Reader::new(r);
+        if let Ok(Some(line)) = reader.read_line().await {
+            let req: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {
+                    "generation": 1,
+                    "version": "fake-core 0.0",
+                    "framed": true,
+                    "core": {"id": "core-1", "name": "local"},
+                    "methods": ["machine.list", "doc.get"],
+                    "features": []
+                }
+            });
+            let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+        }
+        let _ = reader.read_frame().await;
+    });
+    let (cr, cw) = tokio::io::split(client_io);
+    let client = crate::client::Client::open(Box::pin(cr), Box::pin(cw), None)
+        .await
+        .unwrap();
+    actor.install_rpc(Ok(Ok(client)));
+
+    // Seed an active epoch where `host-a` is connected with terminal `host-a/t1`.
+    let initial: ListResult = serde_json::from_value(json!({
+        "terminals": [
+            {"address": "t1", "labels": {}, "argv": ["sh"], "cwd": "/tmp", "state": "live", "cols": 80, "rows": 24, "created_ms": 1, "screen": "exact"},
+            {"address": "host-a/t1", "labels": {}, "argv": ["sh"], "cwd": "/tmp", "state": "live", "cols": 80, "rows": 24, "created_ms": 2, "screen": "exact"}
+        ],
+        "hidden_finished": 0,
+        "machines": [{"name": "host-a", "target": "host-a", "id": "id-a", "host": "host-a", "version": "0.1.23", "state": "connected"}]
+    }))
+    .unwrap();
+    actor.static_done(Ok((actor.rpc_epoch, Ok(initial))));
+    let seeded: Vec<_> = actor.inventory.terminals().values().cloned().collect();
+    Arc::make_mut(&mut actor.inventory).replace(1, seeded);
+    let published_before = actor.view.lock().unwrap().version;
+
+    // Now an event removes `host-a/t1` while `actor.machines` still says `"connected"`.
+    // The actor must defer publishing until `machine.list` returns `"connecting"`.
+    actor.notification(Ok(ServerNotification::Event(EventParams {
+        seq: 2,
+        terminal: Some("host-a/t1".into()),
+        kind: "removed".into(),
+        machine: None,
+        data: serde_json::Value::Null,
+    })));
+    assert!(actor.publish_on_machines);
+    assert!(actor.machines_pending);
+    assert_eq!(
+        actor.view.lock().unwrap().version,
+        published_before,
+        "must not publish torn state where remote terminals vanished while machine still reports connected"
+    );
+
+    // An older in-flight `machine.list` finishing before the post-removal
+    // refresh spawns (`machines_pending == true`) still holds the torn publish!
+    let stale: Vec<crate::machine::MachineView> = serde_json::from_value(json!([
+        {"name": "host-a", "target": "host-a", "id": "id-a", "host": "host-a", "version": "0.1.23", "state": "connected"}
+    ]))
+    .unwrap();
+    actor.machines_done(Ok((
+        actor.rpc_epoch,
+        Ok(MachineListResult { machines: stale }),
+    )));
+    assert!(actor.publish_on_machines);
+    assert_eq!(actor.view.lock().unwrap().version, published_before);
+
+    // Once the post-removal `machine.list` refresh drains and completes,
+    // `publish_on_machines` clears and publishes the consistent state.
+    actor.drain_refreshes();
+    let updated: Vec<crate::machine::MachineView> = serde_json::from_value(json!([
+        {"name": "host-a", "target": "host-a", "id": "id-a", "host": "host-a", "version": "0.1.23", "state": "connecting"}
+    ]))
+    .unwrap();
+    actor.machines_done(Ok((
+        actor.rpc_epoch,
+        Ok(MachineListResult { machines: updated }),
+    )));
+    assert!(!actor.publish_on_machines);
+    let view = actor.view.lock().unwrap().clone();
+    assert!(view.version > published_before);
+    assert!(view.inventory.get("host-a/t1").is_none());
+    assert_eq!(view.machines.unwrap()[0].state, "connecting");
+    server.abort();
+}

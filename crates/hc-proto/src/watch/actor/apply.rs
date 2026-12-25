@@ -44,11 +44,37 @@ impl Actor {
                     }
                 }
                 // A machine has no event of its own; membership changes
-                // are the closest signal a machine list changed.
+                // are the closest signal a machine list changed. When an
+                // event removes the last terminals of a connected remote
+                // machine, wait for the immediate `machine.list` refresh
+                // before publishing so downstream caches never see a torn
+                // `(remote terminals gone, machine still "connected")` state.
                 if !effect.created.is_empty() || !effect.removed.is_empty() {
                     self.machines_pending = true;
                 }
-                self.publish();
+                let emptied_connected_remote = self.client.is_some()
+                    && self.machines_enabled
+                    && effect
+                        .removed
+                        .iter()
+                        .filter_map(|addr| addr.split_once('/').map(|(m, _)| m))
+                        .any(|m| {
+                            self.machines
+                                .as_deref()
+                                .unwrap_or_default()
+                                .iter()
+                                .any(|mv| mv.name == m && mv.state == "connected")
+                                && !self
+                                    .inventory
+                                    .terminals()
+                                    .keys()
+                                    .any(|k| k.split_once('/').is_some_and(|(km, _)| km == m))
+                        });
+                if emptied_connected_remote {
+                    self.publish_on_machines = true;
+                } else {
+                    self.publish();
+                }
             }
             Ok(ServerNotification::Heartbeat(heartbeat)) => {
                 // `heartbeat` only mutates when it detects a gap: the
@@ -118,6 +144,7 @@ impl Actor {
             handle.abort();
             self.machines_pending = true;
         }
+        self.publish_on_machines = false;
         if let Some(handle) = self.static_fetch.take() {
             handle.abort();
             self.static_pending = true;

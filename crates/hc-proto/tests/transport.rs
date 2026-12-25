@@ -234,7 +234,9 @@ async fn fake_ssh_gets_batch_argv_and_remote_line() {
     .unwrap();
     let (mut reader, writer, guard) = conn.split();
     let args = fake_argv(&mut reader).await;
-    assert_eq!(args.len(), 17, "{args:?}");
+    assert_eq!(args.len(), 18, "{args:?}");
+    assert_eq!(args[0], "-T");
+    assert_eq!(args[1], "-C");
     for (i, option) in [
         "BatchMode=yes",
         "ConnectTimeout=10",
@@ -245,20 +247,19 @@ async fn fake_ssh_gets_batch_argv_and_remote_line() {
     .iter()
     .enumerate()
     {
-        assert_eq!(args[1 + i * 2], "-o");
-        assert_eq!(args[2 + i * 2], *option);
+        assert_eq!(args[2 + i * 2], "-o");
+        assert_eq!(args[3 + i * 2], *option);
     }
-    assert_eq!(args[0], "-T");
-    assert_eq!(args[11], "-o");
+    assert_eq!(args[12], "-o");
     assert!(
-        args[12].starts_with("ControlPath=") && args[12].ends_with("/%C"),
+        args[13].starts_with("ControlPath=") && args[13].ends_with("/%C"),
         "{:?}",
-        args[12]
+        args[13]
     );
-    assert_eq!(args[13], "-o");
-    assert_eq!(args[14], "ControlPersist=600");
-    assert_eq!(args[15], "alice@host-b");
-    assert_eq!(args[16], r"hc connect --session 'o'\''clock'");
+    assert_eq!(args[14], "-o");
+    assert_eq!(args[15], "ControlPersist=600");
+    assert_eq!(args[16], "alice@host-b");
+    assert_eq!(args[17], r"hc connect --session 'o'\''clock'");
     // Guard::close: stdin EOF lets the fake exit, status and tail come back.
     drop(writer);
     let closed = timeout(guard.close()).await.unwrap();

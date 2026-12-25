@@ -277,8 +277,8 @@ fn data_dirs(env: &Env) -> (PathBuf, PathBuf) {
     let profile = get(env, "USERPROFILE").map_or_else(|| PathBuf::from(r"C:\"), PathBuf::from);
     let local =
         get(env, "LOCALAPPDATA").map_or_else(|| profile.join(r"AppData\Local"), PathBuf::from);
-    let roaming = get(env, "APPDATA")
-        .map_or_else(|| profile.join(r"AppData\Roaming"), PathBuf::from);
+    let roaming =
+        get(env, "APPDATA").map_or_else(|| profile.join(r"AppData\Roaming"), PathBuf::from);
     (local, roaming)
 }
 
@@ -423,16 +423,17 @@ impl Remote {
     }
 
     /// The ssh argument vector after the program name. `-T` because the
-    /// stream is a pipe, never a terminal; batch mode so ssh fails fast
-    /// instead of asking our UI for a password; keepalives so a dead link
-    /// closes instead of hanging forever. On Unix a usable `control_dir`
-    /// adds the options that share one login per target for 10 minutes
-    /// past the last stream (see [`control_options`]). `None` — always
-    /// off Unix, for a refused directory or an over-long socket path —
-    /// leaves each open its own login; the user's ssh config may still
-    /// share it.
+    /// stream is a pipe, never a terminal; `-C` so framed terminal output,
+    /// history replays and JSON-RPC metadata compress on slow or jittery
+    /// links; batch mode so ssh fails fast instead of asking our UI for a
+    /// password; keepalives so a dead link closes instead of hanging
+    /// forever. On Unix a usable `control_dir` adds the options that share
+    /// one login per target for 10 minutes past the last stream (see
+    /// [`control_options`]). `None` — always off Unix, for a refused
+    /// directory or an over-long socket path — leaves each open its own
+    /// login; the user's ssh config may still share it.
     pub fn argv(&self, control_dir: Option<&Path>) -> Vec<OsString> {
-        let mut argv = vec![OsString::from("-T")];
+        let mut argv = vec![OsString::from("-T"), OsString::from("-C")];
         for option in [
             "BatchMode=yes",
             "ConnectTimeout=10",

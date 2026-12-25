@@ -345,6 +345,7 @@ fn remote_argv_is_batch_piped_and_unshellable() {
         argv,
         [
             OsStr::new("-T"),
+            OsStr::new("-C"),
             OsStr::new("-o"),
             OsStr::new("BatchMode=yes"),
             OsStr::new("-o"),
@@ -370,6 +371,7 @@ fn remote_argv_shares_one_login_under_a_control_dir() {
         argv,
         [
             OsStr::new("-T"),
+            OsStr::new("-C"),
             OsStr::new("-o"),
             OsStr::new("BatchMode=yes"),
             OsStr::new("-o"),

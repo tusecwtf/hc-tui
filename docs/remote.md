@@ -10,8 +10,9 @@ hc-tui --remote host-a --session work
 ```
 
 `--remote` takes anything your `ssh` accepts, such as a host alias from `~/.ssh/config` or `user@host`. hc-tui runs
-`ssh <target> hc connect --session <s>`, so `hc` has to be on the remote machine's non-interactive `PATH`. Check with
-`ssh host-a hc -V`.
+`ssh -T -C <target> hc connect --session <s>`, so `hc` has to be on the remote machine's non-interactive `PATH`. Check with
+`ssh host-a hc -V`. `-C` enables SSH stream compression on the transport pipe so terminal history replays, redraws and
+JSON-RPC payloads stay compact over slow or jittery links.
 
 Logins use your normal SSH setup, including keys, your agent and `ProxyJump`. hc-tui never asks for or stores a
 password. It runs ssh with prompts turned off, so a login that needs one fails right away.
