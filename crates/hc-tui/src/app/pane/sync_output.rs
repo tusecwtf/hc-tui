@@ -20,8 +20,11 @@ use super::*;
 /// slow link never splits a frame, short enough that a program which
 /// forgets the reset costs one visible second, not a frozen pane.
 pub(super) const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Hard total wait ceiling for an actively streaming synchronized frame on a
+/// remote pane (e.g. Tailscale relay) while chunks keep arriving.
+pub(super) const SYNC_OUTPUT_REMOTE_MAX_TIMEOUT: Duration = Duration::from_secs(4);
 /// Most bytes a single text-only frame may hold before it is fed regardless.
-pub(super) const SYNC_OUTPUT_MAX_HELD: usize = 256 * 1024;
+pub(super) const SYNC_OUTPUT_MAX_HELD: usize = 2 * 1024 * 1024;
 /// Most bytes a graphics-enabled frame may hold so a single inline image
 /// transmission inside `?2026h`…`?2026l` lands atomically.
 pub(super) const GRAPHICS_SYNC_OUTPUT_MAX_HELD: usize = 16 * 1024 * 1024;
@@ -56,11 +59,27 @@ pub(super) struct SyncOutput {
     open: bool,
     /// When the open frame began — the timeout's clock.
     since: Option<Instant>,
+    /// Current timeout deadline (fixed 1s for local; streaming-extended up to
+    /// `SYNC_OUTPUT_REMOTE_MAX_TIMEOUT` for remote panes).
+    deadline: Option<Instant>,
+    /// Whether the current attach targets a remote machine (`machine/t...`).
+    remote: bool,
     #[cfg(test)]
     scanned_bytes: usize,
 }
 
 impl SyncOutput {
+    /// Marks whether this pane streams from a remote machine so active chunk
+    /// delivery refreshes the timeout up to `SYNC_OUTPUT_REMOTE_MAX_TIMEOUT`.
+    pub(super) fn set_remote(&mut self, remote: bool) {
+        self.remote = remote;
+    }
+
+    /// `true` while a synchronized frame is held open.
+    pub(super) fn is_holding(&self) -> bool {
+        self.open
+    }
+
     /// Appends one DATA chunk; returns the bytes that may be fed now, in
     /// wire order. Empty while a frame is held.
     pub(super) fn push(&mut self, bytes: &[u8], now: Instant, max_held: usize) -> Vec<u8> {
@@ -73,6 +92,7 @@ impl SyncOutput {
         self.buffer.extend_from_slice(bytes);
         let mut feed_to = 0usize;
         let mut scan = self.scanned;
+        let mut repeated_begin = false;
         #[cfg(test)]
         {
             self.scanned_bytes = self
@@ -88,13 +108,17 @@ impl SyncOutput {
                     // the rest of the frame waits here.
                     self.open = true;
                     self.since = Some(now);
+                    self.deadline = Some(now + SYNC_OUTPUT_TIMEOUT);
                     feed_to = end;
+                } else {
+                    // A repeated set inside a frame does not restart it.
+                    repeated_begin = true;
                 }
-                // A repeated set inside a frame does not restart it.
             } else {
                 // The reset ends the frame: everything up to it is fed.
                 self.open = false;
                 self.since = None;
+                self.deadline = None;
                 feed_to = end;
             }
             scan = end;
@@ -103,6 +127,14 @@ impl SyncOutput {
             // Recognize any closing marker above before enforcing the cap.
             if self.buffer.len() - feed_to >= max_held {
                 return self.flush();
+            }
+            if self.remote
+                && !repeated_begin
+                && let Some(started) = self.since
+            {
+                self.deadline = Some(
+                    (now + SYNC_OUTPUT_TIMEOUT).min(started + SYNC_OUTPUT_REMOTE_MAX_TIMEOUT),
+                );
             }
             let next_scan = scan.max(self.buffer.len().saturating_sub(PREFIX.len()));
             self.scanned = next_scan.saturating_sub(feed_to);
@@ -118,7 +150,7 @@ impl SyncOutput {
 
     /// The instant the hold's bounded wait expires, while one is open.
     pub(super) fn wake(&self) -> Option<Instant> {
-        self.since.map(|since| since + SYNC_OUTPUT_TIMEOUT)
+        self.deadline
     }
 
     /// Past its bound: the held bytes to feed now, or `None` when the
@@ -146,6 +178,7 @@ impl SyncOutput {
         self.scanned = 0;
         self.open = false;
         self.since = None;
+        self.deadline = None;
     }
 
     /// `true` while a frame is held (tests and diagnostics).
@@ -163,6 +196,7 @@ impl SyncOutput {
     fn flush(&mut self) -> Vec<u8> {
         self.open = false;
         self.since = None;
+        self.deadline = None;
         self.scanned = 0;
         std::mem::take(&mut self.buffer)
     }
@@ -227,7 +261,7 @@ pub(super) fn apply_ready(live: &mut Live, vt: &mut Option<Vt>, ready: &[u8], no
     };
     if let Some(repaint) = &mut live.repaint {
         match repaint.feed(vt, ready, now) {
-            Ok(repaint::Release::Marker) => live.repaint = None,
+            Ok(repaint::Release::Marker) | Ok(repaint::Release::NotCore) => live.repaint = None,
             Ok(repaint::Release::Fallback) => {
                 live.repaint = None;
                 live.paint_fallback = Some(paint_gate::PAINT_FALLBACK_REASON);

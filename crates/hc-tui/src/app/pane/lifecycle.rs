@@ -13,6 +13,9 @@ impl Pane {
         // A fresh attach starts a fresh wire: any held synchronized frame
         // belonged to the previous wire and must never paint here.
         self.sync_output.clear();
+        self.sync_output.set_remote(spec.terminal.contains('/'));
+        self.resize_burst.clear();
+        self.resize_burst.set_remote(spec.terminal.contains('/'));
         // A screen handed over in this tick is installed first: the
         // retained paint stays on screen while the attach opens, and it
         // decides whether this open may ask for the screen alone.
@@ -95,6 +98,7 @@ impl Pane {
         // Held synchronized-frame bytes belong to the wire that just went
         // away: a half frame must never reach the replacement wire's VT.
         self.sync_output.clear();
+        self.resize_burst.clear();
         let state = std::mem::replace(&mut self.state, State::Idle);
         match state {
             State::Opening { task, .. } => task.abort(),
@@ -117,6 +121,7 @@ impl Pane {
     /// `None` when nothing live could be parked.
     pub fn park_outgoing(&mut self) -> Option<u64> {
         self.sweep_parked();
+        self.flush_resize_burst(Instant::now());
         let State::Live(_) = &self.state else {
             return None;
         };
@@ -354,12 +359,14 @@ impl Pane {
     /// The semantic key travels whole so generated text/shifted
     /// alternates encode against the live post-paint modes.
     pub fn key(&mut self, key: &crate::app::input::TerminalKey) -> bool {
+        self.flush_resize_burst(Instant::now());
         self.reset_scroll();
         self.push_pending(Pending::Key(key.clone()))
     }
 
     /// Pasted text: encoded against the terminal's paste mode.
     pub fn paste(&mut self, text: &[u8]) {
+        self.flush_resize_burst(Instant::now());
         self.reset_scroll();
         self.push_pending(Pending::Paste(text.to_vec()));
     }
@@ -367,6 +374,7 @@ impl Pane {
     /// Pre-encoded protocol input (SGR mouse reports): queued like a
     /// key, delivered verbatim.
     pub fn input_encoded(&mut self, bytes: Vec<u8>) {
+        self.flush_resize_burst(Instant::now());
         self.reset_scroll();
         self.mouse_input(bytes);
     }
@@ -374,10 +382,12 @@ impl Pane {
     /// Mouse motion does not reset local history; other mouse events do so
     /// at the caller, exactly like Source server/pane_input.rs.
     pub(crate) fn mouse_input(&mut self, bytes: Vec<u8>) {
+        self.flush_resize_burst(Instant::now());
         self.push_pending(Pending::Encoded(bytes, None, false));
     }
 
     pub(crate) fn mouse(&mut self, input: hc_vt::MouseInput) -> bool {
+        self.flush_resize_burst(Instant::now());
         if !matches!(self.state, State::Opening { .. } | State::Live(_)) {
             return false;
         }

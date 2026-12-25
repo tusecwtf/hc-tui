@@ -317,6 +317,7 @@ impl Pane {
                 live.paint_gate.wake(),
                 live.repaint.as_ref().map(repaint::Repaint::deadline),
                 self.sync_output.wake(),
+                self.resize_burst.wake(),
                 live.resize_echoes.wake(),
             ]
             .into_iter()
@@ -343,7 +344,10 @@ impl Pane {
             return true;
         }
         let released = self.fire_paint_fallback(now);
-        released | self.fire_sync_output(now) | self.settle_resize_notice(now)
+        released
+            | self.fire_sync_output(now)
+            | self.fire_resize_burst(now)
+            | self.settle_resize_notice(now)
     }
 
     /// The retained screen, if any — the draw layer clips/pads it.

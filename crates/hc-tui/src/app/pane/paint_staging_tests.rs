@@ -469,3 +469,235 @@ async fn warm_core_paint_extends_deadline_past_200ms_and_commits_atomically() {
     assert!(pane.paint_fallback().is_none());
     assert!(vt_text(&mut pane).contains("mid-chunk-done"));
 }
+
+#[tokio::test]
+async fn active_pane_stages_core_replacement_paint_after_resize_atomically() {
+    let (mut pane, mut rx, mut accept) = rig();
+    pane.want(Some(spec(Role::Active)));
+    let mut core = serve(&mut accept, true).await;
+    step_until_live(&mut pane, &mut rx).await;
+    paint(&mut pane, &mut rx, &mut core, b"before-resize").await;
+    assert!(pane.next_wake().is_none());
+
+    // Output::Resize on Role::Active arms core-only detection without a wake timer.
+    core.send_stream(CH, Kind::Resize, &[90, 0, 30, 0]).await;
+    timeout(T, async {
+        while !matches!(&pane.state, State::Live(live) if live.core_grid == (90, 30)) {
+            step(&mut pane, &mut rx).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        pane.next_wake().is_none(),
+        "Output::Resize on Role::Active must not arm an idle timer"
+    );
+
+    // Multi-chunk core replacement paint stages offscreen until ?9001l.
+    let t0 = Instant::now();
+    raw_paint_at(&mut pane, &mut rx, &mut core, b"\x18\x1b[!p\x1b[H\x1b[2Jpart-1 ", t0).await;
+    assert!(vt_text(&mut pane).contains("before-resize"));
+    assert!(!vt_text(&mut pane).contains("part-1"));
+
+    let t1 = t0 + Duration::from_millis(300);
+    raw_paint_at(&mut pane, &mut rx, &mut core, b"part-2 ", t1).await;
+    assert!(vt_text(&mut pane).contains("before-resize"));
+    assert!(!vt_text(&mut pane).contains("part-2"));
+
+    let t2 = t0 + Duration::from_millis(500);
+    raw_paint_at(&mut pane, &mut rx, &mut core, b"done\x1b[?9001l", t2).await;
+    assert!(pane.paint_fallback().is_none());
+    assert!(vt_text(&mut pane).contains("part-1 part-2 done"));
+}
+
+#[tokio::test]
+async fn active_pane_passes_non_core_bytes_after_resize_immediately_without_fallback() {
+    let (mut pane, mut rx, mut accept) = rig();
+    pane.want(Some(spec(Role::Active)));
+    let mut core = serve(&mut accept, true).await;
+    step_until_live(&mut pane, &mut rx).await;
+    paint(&mut pane, &mut rx, &mut core, b"initial").await;
+
+    core.send_stream(CH, Kind::Resize, &[85, 0, 25, 0]).await;
+    timeout(T, async {
+        while !matches!(&pane.state, State::Live(live) if live.core_grid == (85, 25)) {
+            step(&mut pane, &mut rx).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(pane.next_wake().is_none());
+
+    raw_paint(&mut pane, &mut rx, &mut core, b"\x1b[H\x1b[2Jplain live").await;
+    assert!(pane.paint_fallback().is_none());
+    assert!(vt_text(&mut pane).contains("plain live"));
+
+    // Split leading byte that then diverges from \x18\x1b[!p also drops out cleanly.
+    core.send_stream(CH, Kind::Resize, &[86, 0, 25, 0]).await;
+    timeout(T, async {
+        while !matches!(&pane.state, State::Live(live) if live.core_grid == (86, 25)) {
+            step(&mut pane, &mut rx).await;
+        }
+    })
+    .await
+    .unwrap();
+    raw_paint(&mut pane, &mut rx, &mut core, b"\x18").await;
+    raw_paint(&mut pane, &mut rx, &mut core, b"diverge").await;
+    assert!(pane.paint_fallback().is_none());
+    assert!(vt_text(&mut pane).contains("diverge"));
+}
+
+#[tokio::test]
+async fn remote_resize_burst_coalesces_conpty_cursor_hide_redraw_and_flushes_on_input() {
+    // 1. Remote pane resized on attach coalesces chunked ?25l ... ?25h redraw.
+    let (mut pane, mut rx, mut accept) = rig();
+    pane.allocated(100, 30);
+    pane.want(Some(Spec {
+        terminal: "host-b/t1".into(),
+        role: Role::Active,
+    }));
+    let mut core = serve(&mut accept, true).await; // reply reports 80x24 != allocated 100x30
+    step_until_live(&mut pane, &mut rx).await;
+    let t0 = Instant::now();
+    raw_paint_at(
+        &mut pane,
+        &mut rx,
+        &mut core,
+        b"\x18\x1b[!p\x1b[H\x1b[2Jold-screen\x1b[?9001l",
+        t0,
+    )
+    .await;
+    assert!(vt_text(&mut pane).contains("old-screen"));
+    assert!(pane.next_wake().is_none() || matches!(&pane.state, State::Live(l) if l.resize_echoes.waiting()));
+
+    // First unbracketed ConPTY redraw chunk hides cursor and writes half screen.
+    raw_paint_at(
+        &mut pane,
+        &mut rx,
+        &mut core,
+        b"\x1b[?25l\x1b[H\x1b[2Jconpty-top",
+        t0 + Duration::from_millis(50),
+    )
+    .await;
+    assert!(vt_text(&mut pane).contains("old-screen"));
+    assert!(!vt_text(&mut pane).contains("conpty-top"));
+
+    // Second chunk shows cursor -> commits whole redraw atomically.
+    raw_paint_at(
+        &mut pane,
+        &mut rx,
+        &mut core,
+        b" conpty-bottom\x1b[?25h",
+        t0 + Duration::from_millis(120),
+    )
+    .await;
+    assert!(vt_text(&mut pane).contains("conpty-top conpty-bottom"));
+
+    // 2. Idle settle releases an unclosed burst after 250 ms.
+    let t1 = t0 + Duration::from_millis(500);
+    core.send_stream(CH, Kind::Resize, &[101, 0, 30, 0]).await;
+    timeout(T, async {
+        while !matches!(&pane.state, State::Live(live) if live.core_grid == (101, 30)) {
+            step(&mut pane, &mut rx).await;
+        }
+    })
+    .await
+    .unwrap();
+    raw_paint_at(&mut pane, &mut rx, &mut core, b"\x1b[H\x1b[2Jhalf-idle", t1).await;
+    assert!(!vt_text(&mut pane).contains("half-idle"));
+    assert!(!pane.fire_retry(t1 + Duration::from_millis(249)));
+    assert!(pane.fire_retry(t1 + Duration::from_millis(250)));
+    assert!(vt_text(&mut pane).contains("half-idle"));
+
+    // 3. User input flushes a held burst immediately.
+    let t2 = t1 + Duration::from_millis(500);
+    core.send_stream(CH, Kind::Resize, &[102, 0, 30, 0]).await;
+    timeout(T, async {
+        while !matches!(&pane.state, State::Live(live) if live.core_grid == (102, 30)) {
+            step(&mut pane, &mut rx).await;
+        }
+    })
+    .await
+    .unwrap();
+    raw_paint_at(&mut pane, &mut rx, &mut core, b"\x1b[?25l\x1b[H\x1b[2Jpre-key", t2).await;
+    assert!(!vt_text(&mut pane).contains("pre-key"));
+    pane.key(&key('x'));
+    assert!(vt_text(&mut pane).contains("pre-key"));
+
+    // 4. Synchronized ?2026h chunk passes straight through to SyncOutput.
+    let t3 = t2 + Duration::from_millis(500);
+    core.send_stream(CH, Kind::Resize, &[103, 0, 30, 0]).await;
+    timeout(T, async {
+        while !matches!(&pane.state, State::Live(live) if live.core_grid == (103, 30)) {
+            step(&mut pane, &mut rx).await;
+        }
+    })
+    .await
+    .unwrap();
+    raw_paint_at(
+        &mut pane,
+        &mut rx,
+        &mut core,
+        b"\x1b[?2026h\x1b[H\x1b[2Jsync-body",
+        t3,
+    )
+    .await;
+    assert!(pane.sync_output.is_holding());
+    assert!(pane.resize_burst.wake().is_none());
+    raw_paint_at(&mut pane, &mut rx, &mut core, b"\x1b[?2026l", t3).await;
+    assert!(vt_text(&mut pane).contains("sync-body"));
+
+    // 5. Local pane passes non-?25l output through immediately, while coalescing
+    //    cursor-hide-framed (?25l ... ?25h) redraw bursts after a size change.
+    let (mut local_pane, mut lrx, mut laccept) = rig();
+    local_pane.allocated(100, 30);
+    local_pane.want(Some(spec(Role::Active)));
+    let mut lcore = serve(&mut laccept, true).await;
+    step_until_live(&mut local_pane, &mut lrx).await;
+    raw_paint_at(
+        &mut local_pane,
+        &mut lrx,
+        &mut lcore,
+        b"\x18\x1b[!p\x1b[H\x1b[2Jlocal-old\x1b[?9001l",
+        t3,
+    )
+    .await;
+    raw_paint_at(
+        &mut local_pane,
+        &mut lrx,
+        &mut lcore,
+        b"\x1b[H\x1b[2Jlocal-immediate",
+        t3,
+    )
+    .await;
+    assert!(vt_text(&mut local_pane).contains("local-immediate"));
+
+    let t4 = t3 + Duration::from_millis(500);
+    lcore.send_stream(CH, Kind::Resize, &[101, 0, 30, 0]).await;
+    timeout(T, async {
+        while !matches!(&local_pane.state, State::Live(live) if live.core_grid == (101, 30)) {
+            step(&mut local_pane, &mut lrx).await;
+        }
+    })
+    .await
+    .unwrap();
+    raw_paint_at(
+        &mut local_pane,
+        &mut lrx,
+        &mut lcore,
+        b"\x1b[?25l\x1b[H\x1b[2Jlocal-top",
+        t4,
+    )
+    .await;
+    assert!(vt_text(&mut local_pane).contains("local-immediate"));
+    assert!(!vt_text(&mut local_pane).contains("local-top"));
+    raw_paint_at(
+        &mut local_pane,
+        &mut lrx,
+        &mut lcore,
+        b" local-bottom\x1b[?25h",
+        t4 + Duration::from_millis(40),
+    )
+    .await;
+    assert!(vt_text(&mut local_pane).contains("local-top local-bottom"));
+}

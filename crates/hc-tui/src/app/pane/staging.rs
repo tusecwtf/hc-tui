@@ -148,7 +148,7 @@ impl Pane {
         };
         let mut outcome = self.feed_paint_bytes(paint_bytes, now);
         if let Some(end) = released {
-            self.promote_staging(matches!(end, paint_gate::GateEnd::Fallback));
+            self.promote_staging(matches!(end, paint_gate::GateEnd::Fallback), now);
             outcome = sync_output::FeedOutcome::Applied;
             if !live_tail.is_empty() {
                 let _ = self.feed_live_data(live_tail, now);
@@ -251,7 +251,7 @@ impl Pane {
 
     /// Atomically commits staged initial paint to `self.vt` when the paint
     /// gate releases (at `?9001h/l`, byte cap, or timer fallback).
-    pub(super) fn promote_staging(&mut self, fallback: bool) {
+    pub(super) fn promote_staging(&mut self, fallback: bool, now: Instant) {
         let mut replies_to_send = Vec::new();
         let mut bells = 0u64;
         {
@@ -305,6 +305,9 @@ impl Pane {
                     resize_to_core_grid(&mut self.vt, live);
                 }
             }
+            if std::mem::take(&mut live.arm_resize_burst_after_paint) {
+                self.resize_burst.arm(now);
+            }
         }
         self.pending_bells = self.pending_bells.saturating_add(bells);
         for reply in replies_to_send {
@@ -314,6 +317,54 @@ impl Pane {
 
     /// Feeds post-paint live program bytes through `SyncOutput` into `self.vt`.
     fn feed_live_data(&mut self, bytes: &[u8], now: Instant) -> sync_output::FeedOutcome {
+        let had_repaint = {
+            let State::Live(live) = &mut self.state else {
+                return sync_output::FeedOutcome::Held;
+            };
+            if live.expect_core_repaint && live.repaint.is_none() && !bytes.is_empty() {
+                live.expect_core_repaint = false;
+                let maybe_core = bytes.starts_with(paint_gate::CORE_PAINT_PREFIX)
+                    || (bytes.len() < paint_gate::CORE_PAINT_PREFIX.len()
+                        && paint_gate::CORE_PAINT_PREFIX.starts_with(bytes));
+                if maybe_core && let Some(vt) = self.vt.as_mut() {
+                    match repaint::Repaint::new_core_only(vt, now) {
+                        Ok(repaint) => live.repaint = Some(repaint),
+                        Err(error) => {
+                            live.vt_broken = Some(format!("appearance snapshot: {error}"))
+                        }
+                    }
+                }
+            }
+            let has_repaint = live.repaint.is_some();
+            if !has_repaint && std::mem::take(&mut live.arm_resize_burst_after_paint) {
+                self.resize_burst.arm(now);
+            }
+            has_repaint
+        };
+        let committed = if !had_repaint {
+            match self
+                .resize_burst
+                .push(bytes, now, self.sync_output.is_holding())
+            {
+                resize_burst::BurstAction::Held => return sync_output::FeedOutcome::Held,
+                resize_burst::BurstAction::Commit(all) => Some(all),
+                resize_burst::BurstAction::PassThrough => None,
+            }
+        } else {
+            None
+        };
+        let to_feed = committed.as_deref().unwrap_or(bytes);
+        self.apply_live_bytes(to_feed, now, had_repaint)
+    }
+
+    /// Feeds `bytes` through `SyncOutput` without re-entering `resize_burst`,
+    /// draining bells, clipboard writes, and replies.
+    fn apply_live_bytes(
+        &mut self,
+        bytes: &[u8],
+        now: Instant,
+        had_repaint: bool,
+    ) -> sync_output::FeedOutcome {
         let max_held = self.sync_output_max_held();
         let mut replies_to_send = Vec::new();
         let (outcome, bells, clipboard) = {
@@ -328,6 +379,12 @@ impl Pane {
                 now,
                 max_held,
             );
+            if had_repaint
+                && live.repaint.is_none()
+                && std::mem::take(&mut live.arm_resize_burst_after_paint)
+            {
+                self.resize_burst.arm(now);
+            }
             if outcome == sync_output::FeedOutcome::Held {
                 return outcome;
             }
@@ -353,6 +410,28 @@ impl Pane {
             self.push_reply(reply);
         }
         outcome
+    }
+
+    /// Flushes any bytes currently held in `resize_burst` (e.g. on input, resize, close).
+    pub(super) fn flush_resize_burst(&mut self, now: Instant) -> bool {
+        let Some(bytes) = self.resize_burst.take_held() else {
+            return false;
+        };
+        let had_repaint = matches!(&self.state, State::Live(live) if live.repaint.is_some());
+        let outcome = self.apply_live_bytes(&bytes, now, had_repaint);
+        self.flush_pending();
+        outcome == sync_output::FeedOutcome::Applied
+    }
+
+    /// Releases a `resize_burst` buffer whose idle/max deadline elapsed.
+    pub(super) fn fire_resize_burst(&mut self, now: Instant) -> bool {
+        let Some(bytes) = self.resize_burst.fire(now) else {
+            return false;
+        };
+        let had_repaint = matches!(&self.state, State::Live(live) if live.repaint.is_some());
+        let outcome = self.apply_live_bytes(&bytes, now, had_repaint);
+        self.flush_pending();
+        outcome == sync_output::FeedOutcome::Applied
     }
 }
 

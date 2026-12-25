@@ -252,3 +252,43 @@ fn every_marker_split_boundary_bridges_cleanly() {
         assert!(!sync.holding());
     }
 }
+
+/// On remote panes, actively streaming chunks refresh the timeout up to
+/// `SYNC_OUTPUT_REMOTE_MAX_TIMEOUT` (4s), while silence for 1s still releases.
+#[test]
+fn remote_streaming_frame_refreshes_deadline_up_to_cap_while_idle_still_times_out() {
+    let mut sync = split();
+    sync.set_remote(true);
+    let t0 = Instant::now();
+    assert_eq!(
+        sync.push(b"\x1b[?2026hchunk-0", t0, SYNC_OUTPUT_MAX_HELD),
+        b"\x1b[?2026h"
+    );
+    assert_eq!(sync.wake(), Some(t0 + SYNC_OUTPUT_TIMEOUT));
+
+    // Streaming chunks every 600ms keep the frame held past the 1s local timeout.
+    for step in 1..=6 {
+        let now = t0 + Duration::from_millis(step * 600);
+        assert!(
+            sync.push(b"chunk", now, SYNC_OUTPUT_MAX_HELD).is_empty(),
+            "streaming frame must stay open at {}ms",
+            step * 600
+        );
+        let expected = (now + SYNC_OUTPUT_TIMEOUT).min(t0 + SYNC_OUTPUT_REMOTE_MAX_TIMEOUT);
+        assert_eq!(sync.wake(), Some(expected));
+    }
+    let cap = t0 + SYNC_OUTPUT_REMOTE_MAX_TIMEOUT;
+    assert!(sync.release(cap - Duration::from_millis(1)).is_none());
+    assert!(sync.release(cap).is_some());
+    assert!(!sync.holding());
+
+    // An idle gap of 1s after streaming still releases promptly.
+    let t1 = cap + Duration::from_secs(1);
+    sync.push(b"\x1b[?2026hstart", t1, SYNC_OUTPUT_MAX_HELD);
+    let t2 = t1 + Duration::from_millis(400);
+    sync.push(b"-mid", t2, SYNC_OUTPUT_MAX_HELD);
+    let idle_due = t2 + SYNC_OUTPUT_TIMEOUT;
+    assert_eq!(sync.wake(), Some(idle_due));
+    assert!(sync.release(idle_due - Duration::from_millis(1)).is_none());
+    assert_eq!(sync.release(idle_due), Some(b"start-mid".to_vec()));
+}

@@ -79,6 +79,15 @@ impl Pane {
         ));
         let silent = spec.role != Role::Active;
         let size_owned = !passive || self.allocation_changed_disconnected;
+        let prior_grid = self
+            .inventory_grid
+            .or_else(|| self.vt.as_ref().and_then(|vt| vt.size().ok()));
+        let resized_on_open =
+            prior_grid.is_some_and(|grid| grid != core_grid || grid != self.allocated);
+        let arm_resize_burst_after_paint = spec.role != Role::SizeLease
+            && (resized_on_open
+                || (size_owned
+                    && (core_grid != self.allocated || requested_grid != self.allocated)));
         self.state = State::Live(Box::new(Live {
             held: held::Held::default(),
             spec,
@@ -94,6 +103,8 @@ impl Pane {
             paint_started: false,
             staging: None,
             repaint: None,
+            expect_core_repaint: false,
+            arm_resize_burst_after_paint,
             registered_grid: requested_grid,
             open_size: intent.size,
             size_owned,

@@ -21,9 +21,9 @@ pub(super) const PAINT_FALLBACK_DELAY: Duration = Duration::from_millis(200);
 /// past 200 ms mid-replay; waiting longer prevents promoting half-replayed
 /// history onto the visible screen while `COLD_HISTORY_MAX_DELAY` still
 /// bounds total wait.
-pub(super) const COLD_HISTORY_IDLE_DELAY: Duration = Duration::from_millis(1500);
+pub(super) const COLD_HISTORY_IDLE_DELAY: Duration = Duration::from_millis(2500);
 /// Hard total wait ceiling for an actively streaming core history replay.
-pub(super) const COLD_HISTORY_MAX_DELAY: Duration = Duration::from_secs(12);
+pub(super) const COLD_HISTORY_MAX_DELAY: Duration = Duration::from_secs(15);
 /// Hard total wait ceiling for an actively streaming warm (`history == 0`) core
 /// replacement paint (`\x18\x1b[!p`).
 pub(super) const WARM_CORE_PAINT_MAX_DELAY: Duration = Duration::from_secs(5);
@@ -229,7 +229,7 @@ impl Pane {
             false
         };
         if gate_fired {
-            self.promote_staging(true);
+            self.promote_staging(true, now);
         }
         let repaint_fired = {
             let State::Live(live) = &mut self.state else {
@@ -245,6 +245,9 @@ impl Pane {
                     repaint.finish_without_marker(vt);
                 }
                 live.paint_fallback = Some(PAINT_FALLBACK_REASON);
+                if std::mem::take(&mut live.arm_resize_burst_after_paint) {
+                    self.resize_burst.arm(now);
+                }
                 true
             } else {
                 false

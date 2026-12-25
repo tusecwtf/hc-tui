@@ -21,6 +21,10 @@ pub(super) struct Repaint {
     /// Distinguishes genuine `herdr-core` replacement paints (`\x18\x1b[!p`) from
     /// legacy/non-core streams.
     prefix: PrefixState,
+    /// When `true` (used on `Role::Active` after `Output::Resize`), a chunk
+    /// sequence that diverges from `\x18\x1b[!p` drops out immediately and
+    /// feeds the live VT raw without replay rewriting or appearance restore.
+    core_only: bool,
     /// First data arrival instant, bounding total streaming wait for core paints.
     started_at: Option<Instant>,
     /// Armed at creation and refreshed for actively streaming core paints.
@@ -38,15 +42,26 @@ pub(super) enum Release {
     Waiting,
     /// The bounded fallback released without a marker; staged bytes flushed.
     Fallback,
+    /// `core_only` repaint diverged from `\x18\x1b[!p`; raw bytes fed live.
+    NotCore,
 }
 
 impl Repaint {
     pub fn new(vt: &mut Vt, now: Instant) -> Result<Self, hc_vt::Error> {
+        Self::new_inner(vt, now, false)
+    }
+
+    pub fn new_core_only(vt: &mut Vt, now: Instant) -> Result<Self, hc_vt::Error> {
+        Self::new_inner(vt, now, true)
+    }
+
+    fn new_inner(vt: &mut Vt, now: Instant, core_only: bool) -> Result<Self, hc_vt::Error> {
         Ok(Self {
             saved: vt.capture_appearance()?,
             staged: Vec::new(),
             scanned: 0,
             prefix: PrefixState::Matching(0),
+            core_only,
             started_at: None,
             deadline: now + PAINT_FALLBACK_DELAY,
             images: ReplayRewriter::for_vt(vt),
@@ -120,6 +135,12 @@ impl Repaint {
         if !bytes.is_empty() {
             self.prefix.observe(bytes);
             self.staged.extend_from_slice(bytes);
+        }
+        if self.core_only && self.prefix == PrefixState::Other {
+            let buf = std::mem::take(&mut self.staged);
+            self.scanned = 0;
+            vt.feed(&buf);
+            return Ok(Release::NotCore);
         }
         if let Some(rel) = find_marker(&self.staged[self.scanned..]) {
             let end = self.scanned + rel;

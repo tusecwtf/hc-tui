@@ -111,6 +111,7 @@ impl Pane {
     /// Caller closes the UI event receiver first: writer progress must not
     /// wait for the exited UI while accepted keys and releases drain.
     pub async fn shutdown(&mut self) {
+        self.flush_resize_burst(Instant::now());
         let state = std::mem::replace(&mut self.state, State::Idle);
         match state {
             State::Opening { task, .. } => {

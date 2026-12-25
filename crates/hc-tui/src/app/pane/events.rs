@@ -205,6 +205,23 @@ impl Pane {
         if let Output::Data(bytes) = out {
             return self.on_data(&bytes, now) == sync_output::FeedOutcome::Applied;
         }
+        match &out {
+            Output::Resize { cols, rows } | Output::SizeControl { cols, rows, .. } => {
+                let grid = ((*cols).max(1), (*rows).max(1));
+                let should_flush = matches!(
+                    &self.state,
+                    State::Live(live)
+                        if live.spec.role != Role::SizeLease && grid != live.core_grid
+                );
+                if should_flush {
+                    self.flush_resize_burst(now);
+                }
+            }
+            Output::Closed(_) | Output::Failed(_) => {
+                self.flush_resize_burst(now);
+            }
+            _ => {}
+        }
         let State::Live(live) = &mut self.state else {
             return false;
         };
@@ -228,8 +245,28 @@ impl Pane {
                             }
                         }
                     }
+                } else if live.spec.role == Role::Active
+                    && !live.paint_gate.await_paint()
+                    && let Some(vt) = &mut self.vt
+                {
+                    if let Some(repaint) = &mut live.repaint {
+                        repaint.interrupt(vt, now);
+                    } else {
+                        live.expect_core_repaint = true;
+                    }
                 }
+                let grid_changed = grid != live.core_grid;
                 live.core_grid = grid;
+                if grid_changed && live.spec.role != Role::SizeLease {
+                    if live.paint_gate.await_paint()
+                        || live.repaint.is_some()
+                        || live.expect_core_repaint
+                    {
+                        live.arm_resize_burst_after_paint = true;
+                    } else {
+                        self.resize_burst.arm(now);
+                    }
+                }
                 let expected = live.resize_echoes.reported(grid);
                 if live.spec.role != Role::Observe
                     && !expected
@@ -266,12 +303,14 @@ impl Pane {
                         format!("closed: {}", crate::sidebar::clean(&text))
                     }
                 };
+                live.expect_core_repaint = false;
                 leave_live(live);
                 self.arm_down(spec, why, 0, now);
             }
             Output::Failed(reason) => {
                 let spec = live.spec.clone();
                 let why = format!("failed: {}", crate::sidebar::clean(&reason));
+                live.expect_core_repaint = false;
                 leave_live(live);
                 self.arm_down(spec, why, 0, now);
             }
@@ -280,7 +319,16 @@ impl Pane {
                 // Ordinary resizes do not trigger replacement paints; apply
                 // the grid in place to preserve soft wraps.
                 let grid = (cols.max(1), rows.max(1));
+                let grid_changed = grid != live.core_grid;
+                live.expect_core_repaint = false;
                 live.core_grid = grid;
+                if grid_changed && live.spec.role != Role::SizeLease {
+                    if live.paint_gate.await_paint() || live.repaint.is_some() {
+                        live.arm_resize_burst_after_paint = true;
+                    } else {
+                        self.resize_burst.arm(now);
+                    }
+                }
                 live.resize_echoes.reported(grid);
                 if live.spec.role != Role::Observe {
                     live.size_owned = leads;

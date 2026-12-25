@@ -114,6 +114,18 @@ impl Pane {
                         Out::Resize(cols, rows) => {
                             live.registered_grid = (cols, rows);
                             live.size_owned = true;
+                            if live.spec.role != Role::SizeLease
+                                && (cols, rows) != live.core_grid
+                            {
+                                if live.paint_gate.await_paint()
+                                    || live.repaint.is_some()
+                                    || live.expect_core_repaint
+                                {
+                                    live.arm_resize_burst_after_paint = true;
+                                } else {
+                                    self.resize_burst.arm(Instant::now());
+                                }
+                            }
                             if live.spec.role == Role::Active {
                                 live.resize_echoes.sent(
                                     (cols, rows),
@@ -160,6 +172,18 @@ impl Pane {
                                     Ok(()) => {
                                         live.registered_grid = (cols, rows);
                                         live.size_owned = true;
+                                        if live.spec.role != Role::SizeLease
+                                            && (cols, rows) != live.core_grid
+                                        {
+                                            if live.paint_gate.await_paint()
+                                                || live.repaint.is_some()
+                                                || live.expect_core_repaint
+                                            {
+                                                live.arm_resize_burst_after_paint = true;
+                                            } else {
+                                                self.resize_burst.arm(Instant::now());
+                                            }
+                                        }
                                         if live.spec.role == Role::Active {
                                             live.resize_echoes.sent(
                                                 (cols, rows),
