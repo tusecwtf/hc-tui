@@ -123,7 +123,10 @@ fn graphics_stay_off_until_enabled_so_programs_fall_back_to_text() {
 #[test]
 fn virtual_placement_is_exposed_separately_from_direct_placements() {
     let mut vt = graphics_vt();
-    vt.feed(&apc("a=T,U=1,f=32,s=2,v=2,i=7,p=3,c=4,r=2,q=2", RGBA_2X2_B64));
+    vt.feed(&apc(
+        "a=T,U=1,f=32,s=2,v=2,i=7,p=3,c=4,r=2,q=2",
+        RGBA_2X2_B64,
+    ));
 
     assert!(vt.kitty_placements().unwrap().is_empty());
     let vps = vt.kitty_virtual_placements().unwrap();

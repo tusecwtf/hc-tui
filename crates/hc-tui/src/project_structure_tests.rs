@@ -579,7 +579,12 @@ fn remote_owner_hc_tui_doc_overrides_stale_local_tree_and_keeps_local_focus() {
 
     // Viewer has a stale H(H(t15, t16), t1g) split tree and its own local focus/active.
     let stale_root = Tree::split(
-        Tree::split(Tree::pane("host-a/t15"), Tree::pane("host-a/t16"), false, 0.5),
+        Tree::split(
+            Tree::pane("host-a/t15"),
+            Tree::pane("host-a/t16"),
+            false,
+            0.5,
+        ),
         Tree::pane("host-a/t1g"),
         false,
         0.5,
@@ -588,7 +593,9 @@ fn remote_owner_hc_tui_doc_overrides_stale_local_tree_and_keeps_local_focus() {
         focus: Some("host-a/t15".into()),
         ..Default::default()
     };
-    local_own.active.insert(space_viewer.clone(), tab1_viewer.clone());
+    local_own
+        .active
+        .insert(space_viewer.clone(), tab1_viewer.clone());
     local_own.tabs.insert(
         tab1_viewer.clone(),
         crate::structure::TabLayout {
@@ -599,7 +606,12 @@ fn remote_owner_hc_tui_doc_overrides_stale_local_tree_and_keeps_local_focus() {
             ..Default::default()
         },
     );
-    doc(&mut v, "hc-tui", None, serde_json::to_value(&local_own).unwrap());
+    doc(
+        &mut v,
+        "hc-tui",
+        None,
+        serde_json::to_value(&local_own).unwrap(),
+    );
 
     // Without remote owner doc, fallback uses local_own (with not-yet-closed t99 appended).
     let fallback = project(&v, Some("host-a/t15"));
@@ -662,7 +674,12 @@ fn remote_owner_hc_tui_doc_overrides_stale_local_tree_and_keeps_local_focus() {
             ..Default::default()
         },
     );
-    doc(&mut v, "hc-tui", Some("host-a"), serde_json::to_value(owner_doc).unwrap());
+    doc(
+        &mut v,
+        "hc-tui",
+        Some("host-a"),
+        serde_json::to_value(owner_doc).unwrap(),
+    );
 
     let projected = project(&v, None);
     let host_a = projected
@@ -684,7 +701,12 @@ fn remote_owner_hc_tui_doc_overrides_stale_local_tree_and_keeps_local_focus() {
     let focused_proj = project(&v, Some("host-a/t15"));
     let expected_root = Tree::split(
         Tree::pane("host-a/t15"),
-        Tree::split(Tree::pane("host-a/t16"), Tree::pane("host-a/t1g"), true, 0.5),
+        Tree::split(
+            Tree::pane("host-a/t16"),
+            Tree::pane("host-a/t1g"),
+            true,
+            0.5,
+        ),
         false,
         0.5,
     );
@@ -692,7 +714,10 @@ fn remote_owner_hc_tui_doc_overrides_stale_local_tree_and_keeps_local_focus() {
         focused_proj.layouts[tab1_local].root.as_ref(),
         Some(&expected_root)
     );
-    assert_eq!(focused_proj.layouts[tab1_local].name.as_deref(), Some("owner-tab"));
+    assert_eq!(
+        focused_proj.layouts[tab1_local].name.as_deref(),
+        Some("owner-tab")
+    );
     assert_eq!(
         focused_proj.layouts[tab1_local].focused.as_deref(),
         Some("host-a/t15")

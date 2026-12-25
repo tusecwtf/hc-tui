@@ -12,6 +12,11 @@ use std::time::{Duration, Instant};
 
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder, ImageFormat, Limits};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+};
 use windows_sys::Win32::Foundation::{
     GlobalFree, HANDLE, HGLOBAL, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING,
 };
@@ -32,11 +37,6 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
-use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT,
-    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
-};
 
 use super::{ClipboardImage, ClipboardRead, LimitedRead, MAX_CLIPBOARD_IMAGE_BYTES, read_limited};
 
@@ -355,11 +355,13 @@ fn copy_clipboard_image() -> Result<Candidate, ClipboardRead> {
     match format {
         Format::Png => Ok(Candidate::Png(bytes.to_vec())),
         Format::Dib => Ok(Candidate::Dib(bytes.to_vec())),
-        Format::FileDrop => single_wide_path(bytes)
-            .map(Candidate::FilePath)
-            .ok_or(ClipboardRead::Unavailable(
-                "Clipboard image format is unsupported",
-            )),
+        Format::FileDrop => {
+            single_wide_path(bytes)
+                .map(Candidate::FilePath)
+                .ok_or(ClipboardRead::Unavailable(
+                    "Clipboard image format is unsupported",
+                ))
+        }
     }
 }
 
@@ -674,11 +676,17 @@ fn volume_root(drive: u8, targets: &mut [u16; 1024]) -> Option<&[u16]> {
             targets.len() as u32,
         )
     };
-    let end = targets.get(..len as usize)?.iter().position(|&unit| unit == 0)?;
+    let end = targets
+        .get(..len as usize)?
+        .iter()
+        .position(|&unit| unit == 0)?;
     let target = &targets[..end];
     let prefix = b"\\Device\\HarddiskVolume";
     let (base, digits) = target.split_at_checked(prefix.len())?;
-    if !base.iter().copied().eq(prefix.iter().copied().map(u16::from))
+    if !base
+        .iter()
+        .copied()
+        .eq(prefix.iter().copied().map(u16::from))
         || digits.is_empty()
         || !digits.iter().all(|unit| (48..=57).contains(unit))
     {

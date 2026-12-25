@@ -99,12 +99,9 @@ fn local_datetime() -> Option<time::PrimitiveDateTime> {
     let mut st = unsafe { std::mem::zeroed::<SYSTEMTIME>() };
     unsafe { GetLocalTime(&mut st) };
     let month = time::Month::try_from(u8::try_from(st.wMonth).ok()?).ok()?;
-    let date = time::Date::from_calendar_date(
-        i32::from(st.wYear),
-        month,
-        u8::try_from(st.wDay).ok()?,
-    )
-    .ok()?;
+    let date =
+        time::Date::from_calendar_date(i32::from(st.wYear), month, u8::try_from(st.wDay).ok()?)
+            .ok()?;
     let time = time::Time::from_hms(
         u8::try_from(st.wHour).ok()?,
         u8::try_from(st.wMinute).ok()?,

@@ -523,12 +523,7 @@ async fn remote_focus_writes_only_local_doc_and_clears_stale_local_root() {
     let (mut store, mut core) = store();
     let space = crate::project::layout_key(Some("host-a"), "space:4:work");
     let tab = crate::project::layout_key(Some("host-a"), "space:4:work/tab:3:tab");
-    let stale_root = Tree::split(
-        Tree::pane("host-a/t1"),
-        Tree::pane("host-a/t2"),
-        false,
-        0.5,
-    );
+    let stale_root = Tree::split(Tree::pane("host-a/t1"), Tree::pane("host-a/t2"), false, 0.5);
     let tab_clone = tab.clone();
     let space_clone = space.clone();
     let server = tokio::spawn(async move {

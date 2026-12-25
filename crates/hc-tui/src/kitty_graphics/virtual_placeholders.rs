@@ -329,9 +329,14 @@ pub(crate) fn collect_virtual_placements(
             + (u64::from(base_sw) * u64::from(block.img_col) / u64::from(total_cols)) as u32;
         let sy = base_sy
             + (u64::from(base_sh) * u64::from(block.img_row) / u64::from(total_rows)) as u32;
-        let sx2 = base_sx + (u64::from(base_sw) * u64::from(end_col) / u64::from(total_cols)) as u32;
-        let sy2 = base_sy + (u64::from(base_sh) * u64::from(end_row) / u64::from(total_rows)) as u32;
-        let sw = sx2.saturating_sub(sx).max(1).min(image.width.saturating_sub(sx));
+        let sx2 =
+            base_sx + (u64::from(base_sw) * u64::from(end_col) / u64::from(total_cols)) as u32;
+        let sy2 =
+            base_sy + (u64::from(base_sh) * u64::from(end_row) / u64::from(total_rows)) as u32;
+        let sw = sx2
+            .saturating_sub(sx)
+            .max(1)
+            .min(image.width.saturating_sub(sx));
         let sh = sy2
             .saturating_sub(sy)
             .max(1)
@@ -394,7 +399,12 @@ mod tests {
         s
     }
 
-    fn row_of(img_row: usize, cols: usize, fg: CellColor, ul: CellColor) -> Vec<VirtualPlaceholderCell> {
+    fn row_of(
+        img_row: usize,
+        cols: usize,
+        fg: CellColor,
+        ul: CellColor,
+    ) -> Vec<VirtualPlaceholderCell> {
         let mut prev = None;
         let mut out = Vec::new();
         for c in 0..cols {
@@ -421,7 +431,10 @@ mod tests {
         let mut vt = Vt::new(80, 24, 0);
         vt.enable_kitty_graphics().unwrap();
         vt.set_cell_px(10, 20);
-        vt.feed(format!("\x1b_Ga=T,U=1,f=32,s=2,v=2,i=7,p=3,c=4,r=2,q=2;{RGBA_2X2_B64}\x1b\\").as_bytes());
+        vt.feed(
+            format!("\x1b_Ga=T,U=1,f=32,s=2,v=2,i=7,p=3,c=4,r=2,q=2;{RGBA_2X2_B64}\x1b\\")
+                .as_bytes(),
+        );
 
         let fg = CellColor::Rgb(Rgb { r: 0, g: 0, b: 7 });
         let ul = CellColor::Rgb(Rgb { r: 0, g: 0, b: 3 });
@@ -433,7 +446,10 @@ mod tests {
         let p = &out[0];
         assert_eq!((p.image_id, p.placement_id), (7, 3));
         assert_eq!((p.col, p.row, p.cols, p.rows), (0, 0, 4, 2));
-        assert_eq!((p.source_x, p.source_y, p.source_width, p.source_height), (0, 0, 2, 2));
+        assert_eq!(
+            (p.source_x, p.source_y, p.source_width, p.source_height),
+            (0, 0, 2, 2)
+        );
     }
 
     #[test]
@@ -441,7 +457,10 @@ mod tests {
         let mut vt = Vt::new(80, 24, 0);
         vt.enable_kitty_graphics().unwrap();
         vt.set_cell_px(10, 20);
-        vt.feed(format!("\x1b_Ga=T,U=1,f=32,s=2,v=2,i=7,p=3,c=4,r=2,q=2;{RGBA_2X2_B64}\x1b\\").as_bytes());
+        vt.feed(
+            format!("\x1b_Ga=T,U=1,f=32,s=2,v=2,i=7,p=3,c=4,r=2,q=2;{RGBA_2X2_B64}\x1b\\")
+                .as_bytes(),
+        );
 
         let fg = CellColor::Rgb(Rgb { r: 0, g: 0, b: 7 });
         let ul = CellColor::Rgb(Rgb { r: 0, g: 0, b: 3 });
@@ -453,7 +472,10 @@ mod tests {
         assert_eq!(out.len(), 1);
         let p = &out[0];
         assert_eq!((p.col, p.row, p.cols, p.rows), (0, 0, 4, 1));
-        assert_eq!((p.source_x, p.source_y, p.source_width, p.source_height), (0, 1, 2, 1));
+        assert_eq!(
+            (p.source_x, p.source_y, p.source_width, p.source_height),
+            (0, 1, 2, 1)
+        );
     }
 
     #[test]

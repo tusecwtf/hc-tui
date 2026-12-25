@@ -75,7 +75,11 @@ impl ResizeBurst {
     }
 
     fn max_hold(&self) -> Duration {
-        if self.remote { MAX_HOLD } else { LOCAL_MAX_HOLD }
+        if self.remote {
+            MAX_HOLD
+        } else {
+            LOCAL_MAX_HOLD
+        }
     }
 
     /// Arms passive burst detection for `ARM_WINDOW` unless already holding.
@@ -129,7 +133,10 @@ impl ResizeBurst {
                 } else {
                     !contains_subslice(bytes, CURSOR_HIDE)
                 };
-                if now > *until || sync_holding || contains_subslice(bytes, SYNC_BEGIN) || ineligible
+                if now > *until
+                    || sync_holding
+                    || contains_subslice(bytes, SYNC_BEGIN)
+                    || ineligible
                 {
                     self.state = BurstState::Idle;
                     return BurstAction::PassThrough;

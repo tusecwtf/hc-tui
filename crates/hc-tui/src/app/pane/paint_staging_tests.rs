@@ -453,13 +453,23 @@ async fn warm_core_paint_extends_deadline_past_200ms_and_commits_atomically() {
     step_until_live(&mut pane, &mut rx).await;
 
     let t0 = Instant::now();
-    raw_paint_at(&mut pane, &mut rx, &mut core, b"\x18\x1b[!p\x1b[H\x1b[2Jmid", t0).await;
+    raw_paint_at(
+        &mut pane,
+        &mut rx,
+        &mut core,
+        b"\x18\x1b[!p\x1b[H\x1b[2Jmid",
+        t0,
+    )
+    .await;
     assert!(!pane.is_painted());
     assert!(vt_text(&mut pane).contains("warm-before"));
 
     let t1 = t0 + Duration::from_millis(300);
     raw_paint_at(&mut pane, &mut rx, &mut core, b"-chunk", t1).await;
-    assert!(!pane.is_painted(), "warm core paint must not trip 200ms fallback");
+    assert!(
+        !pane.is_painted(),
+        "warm core paint must not trip 200ms fallback"
+    );
     assert!(pane.paint_fallback().is_none());
     assert!(vt_text(&mut pane).contains("warm-before"));
 
@@ -495,7 +505,14 @@ async fn active_pane_stages_core_replacement_paint_after_resize_atomically() {
 
     // Multi-chunk core replacement paint stages offscreen until ?9001l.
     let t0 = Instant::now();
-    raw_paint_at(&mut pane, &mut rx, &mut core, b"\x18\x1b[!p\x1b[H\x1b[2Jpart-1 ", t0).await;
+    raw_paint_at(
+        &mut pane,
+        &mut rx,
+        &mut core,
+        b"\x18\x1b[!p\x1b[H\x1b[2Jpart-1 ",
+        t0,
+    )
+    .await;
     assert!(vt_text(&mut pane).contains("before-resize"));
     assert!(!vt_text(&mut pane).contains("part-1"));
 
@@ -568,7 +585,10 @@ async fn remote_resize_burst_coalesces_conpty_cursor_hide_redraw_and_flushes_on_
     )
     .await;
     assert!(vt_text(&mut pane).contains("old-screen"));
-    assert!(pane.next_wake().is_none() || matches!(&pane.state, State::Live(l) if l.resize_echoes.waiting()));
+    assert!(
+        pane.next_wake().is_none()
+            || matches!(&pane.state, State::Live(l) if l.resize_echoes.waiting())
+    );
 
     // First unbracketed ConPTY redraw chunk hides cursor and writes half screen.
     raw_paint_at(
@@ -619,7 +639,14 @@ async fn remote_resize_burst_coalesces_conpty_cursor_hide_redraw_and_flushes_on_
     })
     .await
     .unwrap();
-    raw_paint_at(&mut pane, &mut rx, &mut core, b"\x1b[?25l\x1b[H\x1b[2Jpre-key", t2).await;
+    raw_paint_at(
+        &mut pane,
+        &mut rx,
+        &mut core,
+        b"\x1b[?25l\x1b[H\x1b[2Jpre-key",
+        t2,
+    )
+    .await;
     assert!(!vt_text(&mut pane).contains("pre-key"));
     pane.key(&key('x'));
     assert!(vt_text(&mut pane).contains("pre-key"));

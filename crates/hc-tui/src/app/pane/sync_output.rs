@@ -132,9 +132,8 @@ impl SyncOutput {
                 && !repeated_begin
                 && let Some(started) = self.since
             {
-                self.deadline = Some(
-                    (now + SYNC_OUTPUT_TIMEOUT).min(started + SYNC_OUTPUT_REMOTE_MAX_TIMEOUT),
-                );
+                self.deadline =
+                    Some((now + SYNC_OUTPUT_TIMEOUT).min(started + SYNC_OUTPUT_REMOTE_MAX_TIMEOUT));
             }
             let next_scan = scan.max(self.buffer.len().saturating_sub(PREFIX.len()));
             self.scanned = next_scan.saturating_sub(feed_to);

@@ -354,7 +354,9 @@ mod tests {
         let env = env_with(&[("USERPROFILE", "/profile")]);
         assert_eq!(
             cache_path(&env),
-            Some(PathBuf::from("/profile/.local/state/hc-tui/update-check.json"))
+            Some(PathBuf::from(
+                "/profile/.local/state/hc-tui/update-check.json"
+            ))
         );
         assert_eq!(cache_path(&env_with(&[])), None);
     }

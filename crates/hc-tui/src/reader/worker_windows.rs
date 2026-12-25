@@ -114,10 +114,7 @@ fn push_event(
 fn motion_mouse_of(ev: &UiEvent) -> Option<MouseInput> {
     match ev {
         UiEvent::Mouse(mouse)
-            if matches!(
-                mouse.kind,
-                MouseEventKind::Moved | MouseEventKind::Drag(_)
-            ) =>
+            if matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) =>
         {
             Some(*mouse)
         }

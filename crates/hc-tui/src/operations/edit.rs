@@ -144,7 +144,8 @@ impl Edit {
             .incarnations
             .iter()
             .filter_map(|(k, v)| {
-                crate::structure::scope::strip_machine_prefix(k, machine).map(|l| (l.to_owned(), *v))
+                crate::structure::scope::strip_machine_prefix(k, machine)
+                    .map(|l| (l.to_owned(), *v))
             })
             .collect();
         Self {

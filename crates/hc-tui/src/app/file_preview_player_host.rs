@@ -2,10 +2,10 @@
 //! macOS `afplay`). Always compiled so clippy and cross-platform builds verify
 //! it, while tests inject a silent stub spawner.
 
-#[cfg(not(windows))]
-use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(windows)]
 use std::io::Read;
+#[cfg(not(windows))]
+use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(not(windows))]
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr};
@@ -14,11 +14,11 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(not(windows))]
+use super::file_preview_player::build_wav_header;
 use super::file_preview_player::{
     AudioPlayerHandle, FinishedHandle, PlaybackPoll, PlaybackRequest, pcm_slice_range,
 };
-#[cfg(not(windows))]
-use super::file_preview_player::build_wav_header;
 
 #[cfg_attr(test, allow(dead_code))]
 pub(super) fn spawn_host_audio_player(

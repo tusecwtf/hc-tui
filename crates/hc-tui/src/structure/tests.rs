@@ -184,8 +184,14 @@ fn floating_terminals_keep_their_foreign_tab_membership() {
 
 #[test]
 fn windows_paths_use_last_directory_component_for_labels_and_jobs() {
-    assert_eq!(super::reader::basename_for_test(r"C:\Users\alice"), "alice");
-    assert_eq!(super::reader::basename_for_test(r"C:\Users\alice\"), "alice");
+    assert_eq!(
+        super::reader::basename_for_test(r"C:\Users\alice"),
+        "alice"
+    );
+    assert_eq!(
+        super::reader::basename_for_test(r"C:\Users\alice\"),
+        "alice"
+    );
     assert_eq!(
         super::reader::basename_for_test(r"D:\work\demo\proj-a\"),
         "proj-a"
@@ -217,12 +223,14 @@ fn windows_paths_use_last_directory_component_for_labels_and_jobs() {
         argv: vec![r"C:\Program Files\PowerShell\7\pwsh.exe".into()],
         cwd: r"D:\work\demo\proj-a\".into(),
     });
-    fg_term
-        .labels
-        .insert("herdr.space".into(), "a5babd5581185712b11d2c8f24aba221".into());
-    fg_term
-        .labels
-        .insert("herdr.tab".into(), "c6195323c9aa19cd85f372ce965448f4".into());
+    fg_term.labels.insert(
+        "herdr.space".into(),
+        "a5babd5581185712b11d2c8f24aba221".into(),
+    );
+    fg_term.labels.insert(
+        "herdr.tab".into(),
+        "c6195323c9aa19cd85f372ce965448f4".into(),
+    );
     let doc = json!({
         "spaces": [{
             "id": "spe96e138746b3a8dc776f949d9b3b3f2f",

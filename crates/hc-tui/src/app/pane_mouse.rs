@@ -46,8 +46,10 @@ impl App {
                     .pane
                     .vt()
                     .is_some_and(|vt| vt.mode(1016).unwrap_or(false));
-            if (desired != self.host_pixel_mouse_active || enabled != self.host_mouse_capture_active)
-                && let Ok(sequence) = crate::terminal_modes::mouse_capture_sequence(enabled, desired)
+            if (desired != self.host_pixel_mouse_active
+                || enabled != self.host_mouse_capture_active)
+                && let Ok(sequence) =
+                    crate::terminal_modes::mouse_capture_sequence(enabled, desired)
                 && (self.host_control)(&sequence).is_ok()
             {
                 self.host_pixel_mouse_active = desired;

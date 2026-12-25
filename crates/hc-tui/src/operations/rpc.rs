@@ -469,11 +469,14 @@ pub(super) async fn run(
                 let local_term = on
                     .and_then(|m| crate::structure::scope::strip_machine_prefix(&terminal, m))
                     .unwrap_or(&terminal);
-                let next_for_owner = next.as_deref().filter(|n| crate::project::machine_of(n) == on).map(|n| {
-                    on.and_then(|m| crate::structure::scope::strip_machine_prefix(n, m))
-                        .unwrap_or(n)
-                        .to_owned()
-                });
+                let next_for_owner = next
+                    .as_deref()
+                    .filter(|n| crate::project::machine_of(n) == on)
+                    .map(|n| {
+                        on.and_then(|m| crate::structure::scope::strip_machine_prefix(n, m))
+                            .unwrap_or(n)
+                            .to_owned()
+                    });
                 last = Some(
                     update_on(client, on, |document| {
                         let prev_active = on.is_some().then(|| document.active.clone());

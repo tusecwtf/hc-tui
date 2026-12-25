@@ -299,14 +299,8 @@ fn expand_opener_argv_substitutes_all_placeholders() {
 
 #[test]
 fn windows_paths_and_host_aware_file_uris_resolve_cleanly() {
-    assert_eq!(
-        resolve_path(r"C:\a\b\..\c.png", None, None),
-        r"C:\a\c.png"
-    );
-    assert_eq!(
-        resolve_path(r"C:\..\foo.txt", None, None),
-        r"C:\foo.txt"
-    );
+    assert_eq!(resolve_path(r"C:\a\b\..\c.png", None, None), r"C:\a\c.png");
+    assert_eq!(resolve_path(r"C:\..\foo.txt", None, None), r"C:\foo.txt");
     assert_eq!(
         resolve_path(r"src\main.rs", Some(r"C:\Users\u\proj"), None),
         r"C:\Users\u\proj\src\main.rs"

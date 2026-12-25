@@ -22,18 +22,24 @@ pub(crate) fn project_with_options(
         resolved.insert(Some(machine.to_owned()), Arc::clone(&doc));
         doc
     };
-    project_with(view, selected, doc_for, |machine, terms, selected_here, own| {
-        let spaces = crate::structure::read_with(terms, app_document(view, machine), machine, opts);
-        structured_snapshot_from_spaces(
-            &spaces,
-            terms,
-            selected_here,
-            view.generation,
-            view.version,
-            own,
-            machine,
-        )
-    })
+    project_with(
+        view,
+        selected,
+        doc_for,
+        |machine, terms, selected_here, own| {
+            let spaces =
+                crate::structure::read_with(terms, app_document(view, machine), machine, opts);
+            structured_snapshot_from_spaces(
+                &spaces,
+                terms,
+                selected_here,
+                view.generation,
+                view.version,
+                own,
+                machine,
+            )
+        },
+    )
 }
 
 /// Whether the projection lists `term` at all: not hidden by a matching

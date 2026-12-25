@@ -12,7 +12,9 @@ pub(super) async fn connect_local(path: &Path) -> Result<Connection, Error> {
     let pipe_name = path_bytes.get(PIPE_PREFIX.len()..).unwrap_or_default();
     if pipe_name.is_empty()
         || !path_bytes[..PIPE_PREFIX.len()].eq_ignore_ascii_case(PIPE_PREFIX)
-        || pipe_name.iter().any(|&byte| matches!(byte, 0 | b'\\' | b'/'))
+        || pipe_name
+            .iter()
+            .any(|&byte| matches!(byte, 0 | b'\\' | b'/'))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

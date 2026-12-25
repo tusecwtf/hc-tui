@@ -259,7 +259,14 @@ async fn wake_coalesces_consecutive_chrome_drags_and_preserves_release() {
     let mut parked = None;
     let mut pane_open = false;
     let mut consecutive = 0;
-    let batch = app.drain_input_batch(first, None, &mut rx, &mut parked, &mut pane_open, &mut consecutive);
+    let batch = app.drain_input_batch(
+        first,
+        None,
+        &mut rx,
+        &mut parked,
+        &mut pane_open,
+        &mut consecutive,
+    );
     assert!(batch.dirty);
     assert!(batch.lightweight_mouse);
     assert_eq!(app.sidebar_width, 36);

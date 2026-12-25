@@ -466,7 +466,19 @@ fn cached_terminal_size_avoids_backend_queries_until_updated() {
     let mut bytes = Vec::new();
     let mut backend = AnsiBackend::new(&mut bytes);
     backend.set_terminal_size(Some((132, 43)));
-    assert_eq!(backend.size().unwrap(), Size { width: 132, height: 43 });
+    assert_eq!(
+        backend.size().unwrap(),
+        Size {
+            width: 132,
+            height: 43
+        }
+    );
     backend.set_terminal_size(Some((80, 24)));
-    assert_eq!(backend.size().unwrap(), Size { width: 80, height: 24 });
+    assert_eq!(
+        backend.size().unwrap(),
+        Size {
+            width: 80,
+            height: 24
+        }
+    );
 }

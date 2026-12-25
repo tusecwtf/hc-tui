@@ -71,10 +71,9 @@ impl PartialEq for UiEvent {
             (Self::Key(a), Self::Key(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
             (Self::Paste(a), Self::Paste(b)) => a == b,
-            (
-                Self::Resize { cols: c1, rows: r1 },
-                Self::Resize { cols: c2, rows: r2 },
-            ) => c1 == c2 && r1 == r2,
+            (Self::Resize { cols: c1, rows: r1 }, Self::Resize { cols: c2, rows: r2 }) => {
+                c1 == c2 && r1 == r2
+            }
             (Self::Focus(a), Self::Focus(b)) => a == b,
             (Self::Mouse(a), Self::Mouse(b)) => a == b,
             (Self::Unsupported, Self::Unsupported) => true,
@@ -561,19 +560,13 @@ mod tests {
         assert_eq!(ctrl_shift_r.input.key, Key::Char('r'));
         assert_eq!(ctrl_shift_r.input.mods, Mods::CTRL.union(Mods::SHIFT));
 
-        let ctrl_bracket = single_key(tr.translate_key(
-            key(0xDB, 0x1B, LEFT_CTRL_PRESSED),
-            Some('['),
-            false,
-        ));
+        let ctrl_bracket =
+            single_key(tr.translate_key(key(0xDB, 0x1B, LEFT_CTRL_PRESSED), Some('['), false));
         assert_eq!(ctrl_bracket.input.key, Key::Char('['));
         assert_eq!(ctrl_bracket.input.mods, Mods::CTRL);
 
-        let ctrl_minus = single_key(tr.translate_key(
-            key(0xBD, 0, LEFT_CTRL_PRESSED),
-            Some('-'),
-            false,
-        ));
+        let ctrl_minus =
+            single_key(tr.translate_key(key(0xBD, 0, LEFT_CTRL_PRESSED), Some('-'), false));
         assert_eq!(ctrl_minus.input.key, Key::Char('-'));
         assert_eq!(ctrl_minus.input.mods, Mods::CTRL);
     }
@@ -581,11 +574,7 @@ mod tests {
     #[test]
     fn printable_punctuation_cjk_and_surrogate_pairs() {
         let mut tr = WindowsTranslator::default();
-        let q = single_key(tr.translate_key(
-            key(0xBF, '?' as u16, SHIFT_PRESSED),
-            None,
-            false,
-        ));
+        let q = single_key(tr.translate_key(key(0xBF, '?' as u16, SHIFT_PRESSED), None, false));
         assert_eq!(q.input.key, Key::Char('?'));
         assert_eq!(q.input.mods, Mods::NONE);
         assert_eq!(q.text_commit.as_deref(), Some("?"));
@@ -672,7 +661,10 @@ mod tests {
     #[test]
     fn focus_and_altgr_and_scan_zero_escape() {
         let mut tr = WindowsTranslator::default();
-        assert_eq!(tr.translate_focus(true), Translated::Ui(UiEvent::Focus(true)));
+        assert_eq!(
+            tr.translate_focus(true),
+            Translated::Ui(UiEvent::Focus(true))
+        );
         assert_eq!(
             WindowsTranslator::windows_key_modifiers(RIGHT_ALT_PRESSED | LEFT_CTRL_PRESSED),
             Mods::NONE
@@ -819,7 +811,10 @@ mod tests {
             },
             (0, 0),
         );
-        assert_eq!(tr.translate_focus(false), Translated::Ui(UiEvent::Focus(false)));
+        assert_eq!(
+            tr.translate_focus(false),
+            Translated::Ui(UiEvent::Focus(false))
+        );
         let after_blur = tr.translate_mouse(
             WinMouseRecord {
                 x: 5,

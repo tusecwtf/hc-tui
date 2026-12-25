@@ -201,16 +201,21 @@ pub(super) fn format_copied_path(path: &str) -> String {
     if count <= MAX_CHARS {
         return format!("copied: {path}");
     }
-    let tail: String = path.chars().rev().take(MAX_CHARS - 1).collect::<Vec<_>>().into_iter().rev().collect();
+    let tail: String = path
+        .chars()
+        .rev()
+        .take(MAX_CHARS - 1)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     format!("copied: \u{2026}{tail}")
 }
 
 fn local_env_home() -> Option<String> {
     #[cfg(windows)]
     {
-        std::env::var("USERPROFILE")
-            .ok()
-            .filter(|h| !h.is_empty())
+        std::env::var("USERPROFILE").ok().filter(|h| !h.is_empty())
     }
     #[cfg(not(windows))]
     {

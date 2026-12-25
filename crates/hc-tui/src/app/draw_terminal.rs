@@ -324,7 +324,9 @@ pub(in crate::app) fn mark_wide_tail_slots_skipping(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hc_vt::{Cell, CellColor, Colors, Cursor, CursorShape, Dirty, Frame, Rgb, Row, Underline, Wide};
+    use hc_vt::{
+        Cell, CellColor, Colors, Cursor, CursorShape, Dirty, Frame, Rgb, Row, Underline, Wide,
+    };
 
     #[test]
     fn paint_row_blanks_and_extracts_kitty_placeholders() {
@@ -398,7 +400,11 @@ mod tests {
             },
             colors: Colors {
                 background: Rgb { r: 0, g: 0, b: 0 },
-                foreground: Rgb { r: 255, g: 255, b: 255 },
+                foreground: Rgb {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                },
                 cursor: None,
                 palette: [Rgb { r: 0, g: 0, b: 0 }; 256],
             },
@@ -414,8 +420,24 @@ mod tests {
         paint_row(&mut buf, &mut ph, &row, &frame, &paint, 4);
 
         assert_eq!(ph.len(), 2);
-        assert_eq!((ph[0].image_id, ph[0].placement_id, ph[0].img_row, ph[0].img_col), (7, 3, 0, 0));
-        assert_eq!((ph[1].image_id, ph[1].placement_id, ph[1].img_row, ph[1].img_col), (7, 3, 0, 1));
+        assert_eq!(
+            (
+                ph[0].image_id,
+                ph[0].placement_id,
+                ph[0].img_row,
+                ph[0].img_col
+            ),
+            (7, 3, 0, 0)
+        );
+        assert_eq!(
+            (
+                ph[1].image_id,
+                ph[1].placement_id,
+                ph[1].img_row,
+                ph[1].img_col
+            ),
+            (7, 3, 0, 1)
+        );
         assert_eq!(buf[(0, 0)].symbol(), " ");
         assert_eq!(buf[(1, 0)].symbol(), " ");
         assert_eq!(buf[(0, 0)].fg, Color::Reset);

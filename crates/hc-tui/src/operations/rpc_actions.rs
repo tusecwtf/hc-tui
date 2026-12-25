@@ -33,9 +33,10 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
         }
         Action::RenameSpace { key, proposal } => {
             let on = crate::structure::scope::layout_key_machine(&key).map(str::to_owned);
-            let owner_key = on
-                .as_deref()
-                .map_or_else(|| key.clone(), |m| crate::structure::scope::to_owner_key(&key, m));
+            let owner_key = on.as_deref().map_or_else(
+                || key.clone(),
+                |m| crate::structure::scope::to_owner_key(&key, m),
+            );
             let owner_proposal = on.as_deref().map_or_else(
                 || proposal.clone(),
                 |m| crate::structure::scope::strip_adoption(&proposal, m),

@@ -431,7 +431,9 @@ fn a_changed_remote_hc_tui_doc_invalidates_and_rebuilds_only_that_endpoint() {
     let b_snap = projected
         .endpoints
         .iter()
-        .find(|e| e.endpoint_id == crate::chrome::snapshot::ClientEndpointId::Remote("host-b".into()))
+        .find(|e| {
+            e.endpoint_id == crate::chrome::snapshot::ClientEndpointId::Remote("host-b".into())
+        })
         .and_then(|e| e.snapshot.as_deref())
         .expect("host-b snapshot");
     assert_eq!(b_snap.tabs[0].label, "b-renamed");

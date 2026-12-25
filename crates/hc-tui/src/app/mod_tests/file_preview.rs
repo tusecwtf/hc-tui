@@ -1080,7 +1080,10 @@ async fn ctrl_shift_click_copies_pure_absolute_path_on_local_and_remote_panes() 
 
     // Relative path with :12:4 -> pure absolute path without suffix.
     ctrl_shift_click(&mut app, rect.x + 2, rect.y);
-    assert_eq!(native.lock().unwrap().last().map(String::as_str), Some("/work/demo/src/app.rs"));
+    assert_eq!(
+        native.lock().unwrap().last().map(String::as_str),
+        Some("/work/demo/src/app.rs")
+    );
     let osc = String::from_utf8_lossy(&host_bytes.lock().unwrap()).into_owned();
     assert!(
         osc.contains(&crate::selection::osc52_sequence(b"/work/demo/src/app.rs")),
@@ -1089,11 +1092,17 @@ async fn ctrl_shift_click_copies_pure_absolute_path_on_local_and_remote_panes() 
 
     // ~/notes.md uses local home.
     ctrl_shift_click(&mut app, rect.x + 18, rect.y);
-    assert_eq!(native.lock().unwrap().last().map(String::as_str), Some("/home/alice/notes.md"));
+    assert_eq!(
+        native.lock().unwrap().last().map(String::as_str),
+        Some("/home/alice/notes.md")
+    );
 
     // OSC 8 file:// URI strips #L42.
     ctrl_shift_click(&mut app, rect.x + 28, rect.y);
-    assert_eq!(native.lock().unwrap().last().map(String::as_str), Some("/opt/data/a.png"));
+    assert_eq!(
+        native.lock().unwrap().last().map(String::as_str),
+        Some("/opt/data/a.png")
+    );
 
     // Non-link text still forwards to mouse-reporting pane.
     let before = app.pane.input_backlog().0;
@@ -1102,9 +1111,7 @@ async fn ctrl_shift_click_copies_pure_absolute_path_on_local_and_remote_panes() 
 
     // Remote Linux pane (`host-a/t1`): ~/ resolves asynchronously via machine.exec.
     let mut vt_remote = hc_vt::Vt::new(100, 10, 1024);
-    vt_remote.feed(
-        b"file://host-a/srv/foo.rs#L9 ~/cfg.toml https://example.com/a",
-    );
+    vt_remote.feed(b"file://host-a/srv/foo.rs#L9 ~/cfg.toml https://example.com/a");
     let PreviewHarness {
         app: mut fapp,
         host_bytes: fbytes,
@@ -1128,7 +1135,10 @@ async fn ctrl_shift_click_copies_pure_absolute_path_on_local_and_remote_panes() 
 
     // Host-aware file://host-a/... accepted and stripped.
     ctrl_shift_click(&mut fapp, frect.x + 12, frect.y);
-    assert_eq!(fnative.lock().unwrap().last().map(String::as_str), Some("/srv/foo.rs"));
+    assert_eq!(
+        fnative.lock().unwrap().last().map(String::as_str),
+        Some("/srv/foo.rs")
+    );
 
     // Remote ~/ triggers async home probe and copies resolved path.
     ctrl_shift_click(&mut fapp, frect.x + 30, frect.y);
@@ -1168,10 +1178,7 @@ async fn ctrl_shift_click_copies_pure_absolute_path_on_local_and_remote_panes() 
     // Remote Windows pane (`host-b/t1`): backslash paths and PowerShell $HOME probe.
     let mut vt_win = hc_vt::Vt::new(100, 10, 1024);
     vt_win.feed(br"src\main.rs:7 C:\temp\a.png:3 ~/win.txt");
-    let PreviewHarness {
-        app: mut zapp,
-        ..
-    } = app_for_pane("host-b/t1", r"C:\work\demo", vt_win);
+    let PreviewHarness { app: mut zapp, .. } = app_for_pane("host-b/t1", r"C:\work\demo", vt_win);
     let znative = attach_native_clipboard(&mut zapp);
     let (zrpc_tx, zrpc_rx) = mpsc::channel(4);
     let (zreq_tx, _zreq_rx) = mpsc::channel(16);
@@ -1227,7 +1234,9 @@ async fn ctrl_shift_click_inside_popup_copies_path() {
     let mut popup_term = crate::sidebar::fixture::term("p1");
     popup_term.cwd = "/popup".into();
     let t1_term = app.view.inventory.get("t1").unwrap().clone();
-    app.view.inventory_mut().replace(2, vec![t1_term, popup_term]);
+    app.view
+        .inventory_mut()
+        .replace(2, vec![t1_term, popup_term]);
     app.popup = Some(crate::app::popup::PopupState {
         pane: popup_pane,
         terminal: "p1".into(),

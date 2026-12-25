@@ -59,7 +59,12 @@ fn main() {
             .into_iter()
             .map(|name| zig_lib.join(name))
             .find(|path| path.is_file())
-            .unwrap_or_else(|| panic!("no static ghostty-vt archive found in {}", zig_lib.display()));
+            .unwrap_or_else(|| {
+                panic!(
+                    "no static ghostty-vt archive found in {}",
+                    zig_lib.display()
+                )
+            });
         std::fs::copy(&src_lib, lib.join("libghostty-vt.a")).unwrap();
         println!("cargo:rustc-link-lib=dylib=ntdll");
         println!("cargo:rustc-link-lib=dylib=kernel32");
@@ -68,7 +73,12 @@ fn main() {
             .into_iter()
             .map(|name| zig_lib.join(name))
             .find(|path| path.is_file())
-            .unwrap_or_else(|| panic!("no static ghostty-vt archive found in {}", zig_lib.display()));
+            .unwrap_or_else(|| {
+                panic!(
+                    "no static ghostty-vt archive found in {}",
+                    zig_lib.display()
+                )
+            });
         std::fs::copy(&src_lib, lib.join("ghostty-vt.lib")).unwrap();
     } else {
         std::fs::copy(zig_lib.join("libghostty-vt.a"), lib.join("libghostty-vt.a")).unwrap();
