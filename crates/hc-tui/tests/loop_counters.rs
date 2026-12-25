@@ -47,7 +47,7 @@ async fn run_two_panes(publish_panes: bool) -> Arc<Probe> {
         let _session = loopcore::Session::connect(
             &mut subs,
             &mut attaches,
-            4,
+            2,
             json!({
                 "seq": 1,
                 "terminals": [
@@ -97,7 +97,7 @@ async fn wakes_dirt_draws_and_panes_are_counted_through_the_loop() {
     let panes: Vec<u64> = probe.panes.iter().map(|p| p.load(Relaxed)).collect();
     assert_eq!(
         panes,
-        vec![1, 1, 2, 0],
+        vec![1, 1, 0, 0],
         "active, observer, size lease, popup"
     );
 }

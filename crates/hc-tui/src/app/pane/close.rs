@@ -190,7 +190,7 @@ impl Pane {
                     live.held
                         .release_into(vt, &mut pending, &mut self.close_error);
                 }
-                if live.spec.role == Role::Active && (live.size_owned || live.positive_focus_sent) {
+                if live.positive_focus_sent || (live.spec.role == Role::Active && live.size_owned) {
                     pending.push_back(Out::Focus(false));
                 }
                 self.start_drain(Drain {

@@ -186,7 +186,7 @@ impl App {
         self.sync_target();
         self.pane.on_view(&self.view);
         self.sizing
-            .sync_ownership(&self.pane, &self.size_leases, &self.view);
+            .sync_ownership(&self.pane, &self.observers, &self.size_leases, &self.view);
         if let Some(popup) = self.popup.as_mut() {
             popup.pane.on_view(&self.view);
         }
@@ -198,6 +198,7 @@ impl App {
         self.synthesize_alerts(Instant::now());
         self.share_seen();
         self.reap_exited();
+        self.sync_herdr_app_documents();
         self.ensure_default_workspace();
     }
 
@@ -262,7 +263,15 @@ impl App {
             return true;
         };
         match self.view.inventory.get(&focused) {
-            None => true,
+            None => {
+                let own = self
+                    .project_cache
+                    .endpoint_document(&self.view, crate::project::machine_of(&focused));
+                own.closed.contains_key(&focused)
+                    || !self
+                        .project_cache
+                        .has_retained_terminal(&self.view, &focused)
+            }
             Some(term) => {
                 if term.labels.contains_key(crate::app::popup::POPUP_LABEL) {
                     return true;
@@ -287,6 +296,15 @@ impl App {
         }
     }
 
+    /// Whether `address` is present in the live inventory (or retained for a
+    /// temporarily disconnected remote machine).
+    pub(super) fn terminal_known(&self, address: &str) -> bool {
+        self.view.inventory.get(address).is_some()
+            || self
+                .project_cache
+                .has_retained_terminal(&self.view, address)
+    }
+
     /// Whether `id` was locally owned for PTY sizing before the latest
     /// inventory publish pruned vanished terminals.
     fn pane_was_locally_owned(&self, id: &str) -> bool {
@@ -295,6 +313,11 @@ impl App {
                 .pane
                 .size_owned_grid()
                 .is_some_and(|(target, _)| target == id)
+            || self
+                .observers
+                .get(id)
+                .and_then(pane::Pane::size_owned_grid)
+                .is_some()
             || self
                 .size_leases
                 .get(id)

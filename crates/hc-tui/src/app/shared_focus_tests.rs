@@ -211,11 +211,8 @@ async fn per_client_focus_bootstraps_once_passively_then_ignores_remote_focus() 
         drive_one(&mut app).await;
     }
     draw_now(&mut app, &mut term);
-    let (mut lease, lease_params) = serve_until(&mut requests, &app, "t1", false).await;
-    assert!(lease_params.resumed, "bootstrap lease must stay passive");
     drain_events(&mut app).await;
     assert_no_claiming_or_focus_frames(&mut active, 40).await;
-    assert_no_claiming_or_focus_frames(&mut lease, 40).await;
 
     let notice = app.pane.notice().expect("size mismatch notice visible");
     assert!(notice.take_control);
@@ -379,7 +376,7 @@ async fn passive_pane_stays_silent_on_resize_and_focus_until_input_then_claims_a
         drive_one(&mut app).await;
     }
     app.sizing
-        .sync_ownership(&app.pane, &app.size_leases, &app.view);
+        .sync_ownership(&app.pane, &app.observers, &app.size_leases, &app.view);
     assert!(app.sizing.owns("t1"));
 
     app.sizing.authorize_local_geometry();
@@ -412,7 +409,7 @@ async fn passive_pane_stays_silent_on_resize_and_focus_until_input_then_claims_a
         drive_one(&mut app).await;
     }
     app.sizing
-        .sync_ownership(&app.pane, &app.size_leases, &app.view);
+        .sync_ownership(&app.pane, &app.observers, &app.size_leases, &app.view);
     assert!(!app.sizing.owns("t1"));
 
     // Focus loss (since positive focus was previously sent) still forwards,
@@ -472,13 +469,13 @@ async fn single_client_owned_tab_resizes_after_switch_while_foreign_offtab_chang
         drive_one(&mut app).await;
     }
     draw_now(&mut app, &mut term);
-    let (mut t1_lease, t1_lease_params) = serve_until(&mut requests, &app, "t1", false).await;
-    assert!(
-        !t1_lease_params.resumed,
-        "locally created lease claims size"
-    );
     drain_events(&mut app).await;
     let owned_grid = app.pane.allocated_size();
+    let init_resize = read_kind(&mut t1_core, Kind::Resize).await;
+    t1_core
+        .send_stream(CH, Kind::Resize, &init_resize.payload)
+        .await;
+    drain_events(&mut app).await;
     let mut t1_term = make_term("t1", "tab1", 1, owned_grid.0, owned_grid.1);
     app.view.inventory_mut().replace(
         2,
@@ -488,7 +485,7 @@ async fn single_client_owned_tab_resizes_after_switch_while_foreign_offtab_chang
     assert!(app.sizing.owns("t1"));
 
     // Switch to unowned `t2` (passive), resize outer window, switch back to
-    // owned `t1`: `t1` claims seamlessly at the new window size!
+    // owned `t1`: `t1` promotes in place with 0 reattaches and claims at the new size!
     app.sizing.authorize_local_focus();
     app.focused = Some("t2".into());
     app.refresh_projection();
@@ -501,30 +498,45 @@ async fn single_client_owned_tab_resizes_after_switch_while_foreign_offtab_chang
     app.focused = Some("t1".into());
     app.refresh_projection();
     app.sync_target();
-    let (_t1_back, t1_back_params) = serve_until(&mut requests, &app, "t1", false).await;
-    assert!(
-        !t1_back_params.resumed,
-        "returning to an owned terminal with unchanged core grid claims seamlessly"
+    let reclaim_resize = read_kind(&mut t1_core, Kind::Resize).await;
+    let reclaimed_grid = (
+        u16::from_le_bytes([reclaim_resize.payload[0], reclaim_resize.payload[1]]),
+        u16::from_le_bytes([reclaim_resize.payload[2], reclaim_resize.payload[3]]),
     );
-    assert_ne!((t1_back_params.cols, t1_back_params.rows), owned_grid);
+    assert_ne!(
+        reclaimed_grid, owned_grid,
+        "returning to an owned terminal in place resizes seamlessly to the new window size"
+    );
+    t1_core
+        .send_stream(CH, Kind::Resize, &reclaim_resize.payload)
+        .await;
+    drain_events(&mut app).await;
 
-    // Switch away again; this time another client resizes `t1` while `t1` is
-    // off-tab (notifying its live size lease and updating inventory) ->
-    // returning to `t1` must now open passively!
+    // Switch away again (t2 promotes in place); another client resizes `t1`
+    // while `t1` is an off-tab Standby wire -> returning to `t1` promotes
+    // passively in place without fighting back!
     app.sizing.authorize_local_focus();
     app.focused = Some("t2".into());
     app.refresh_projection();
     app.sync_target();
-    let _ = serve_until(&mut requests, &app, "t2", false).await;
+    drain_events(&mut app).await;
+    while matches!(
+        timeout(
+            std::time::Duration::from_millis(20),
+            t1_core.try_read_frame()
+        )
+        .await,
+        Ok(Some(_))
+    ) {}
 
     let mut foreign = Vec::with_capacity(4);
     foreign.extend_from_slice(&77u16.to_le_bytes());
     foreign.extend_from_slice(&22u16.to_le_bytes());
-    t1_lease.send_stream(CH, Kind::Resize, &foreign).await;
+    t1_core.send_stream(CH, Kind::Resize, &foreign).await;
     while app
-        .size_leases
+        .observers
         .get("t1")
-        .is_some_and(|lease| lease.is_passive_size().is_none())
+        .is_some_and(|standby| standby.is_passive_size().is_none())
     {
         drive_one(&mut app).await;
     }
@@ -544,11 +556,8 @@ async fn single_client_owned_tab_resizes_after_switch_while_foreign_offtab_chang
     app.focused = Some("t1".into());
     app.refresh_projection();
     app.sync_target();
-    let (_t1_passive, t1_passive_params) = serve_until(&mut requests, &app, "t1", false).await;
-    assert!(
-        t1_passive_params.resumed,
-        "after foreign off-tab resize, returning to t1 must stay passive"
-    );
+    drain_events(&mut app).await;
+    assert_no_claiming_or_focus_frames(&mut t1_core, 40).await;
 }
 
 #[tokio::test]
@@ -565,11 +574,10 @@ async fn shared_split_opens_new_lease_passively_and_preserves_existing_live_leas
         drive_one(&mut app).await;
     }
     draw_now(&mut app, &mut term);
-    let (mut lease_t1, _) = serve_until(&mut requests, &app, "t1", false).await;
     drain_events(&mut app).await;
 
     // Remote peer adds `t2` in a split on the same tab: both `t1` and new
-    // `t2` lease stay passive.
+    // `t2` standby wire stay passive.
     let tab_id = app.projection.snapshot.focused_tab_id.clone().unwrap();
     let key = crate::project::layout_key(None, &tab_id);
     app.view.inventory_mut().replace(
@@ -602,15 +610,14 @@ async fn shared_split_opens_new_lease_passively_and_preserves_existing_live_leas
     assert_eq!(app.focused.as_deref(), Some("t1"));
     draw_now(&mut app, &mut term);
 
-    let (mut lease_t2, lease_t2_params) = serve_until(&mut requests, &app, "t2", false).await;
+    let (mut standby_t2, standby_t2_params) = serve_until(&mut requests, &app, "t2", false).await;
     assert!(
-        lease_t2_params.resumed,
-        "remote split lease must open passively"
+        standby_t2_params.resumed,
+        "remote split standby wire must open passively"
     );
     drain_events(&mut app).await;
     assert_no_claiming_or_focus_frames(&mut active, 40).await;
-    assert_no_claiming_or_focus_frames(&mut lease_t1, 40).await;
-    assert_no_claiming_or_focus_frames(&mut lease_t2, 40).await;
+    assert_no_claiming_or_focus_frames(&mut standby_t2, 40).await;
 }
 
 #[tokio::test]
@@ -719,7 +726,6 @@ async fn owned_pane_alt_screen_scrollbar_toggle_resizes_without_banner_while_uno
         drive_one(&mut app).await;
     }
     draw_now(&mut app, &mut term);
-    let (mut lease, _) = serve_until(&mut requests, &app, "t1", false).await;
     drain_events(&mut app).await;
     let primary_grid = app.pane.allocated_size();
     assert_eq!(primary_grid, (93, 39));
@@ -731,7 +737,7 @@ async fn owned_pane_alt_screen_scrollbar_toggle_resizes_without_banner_while_uno
 
     // Program enters alt-screen (e.g. nvim / less): scrollbar gutter drops (+1 col).
     // Even with local_geometry cleared by the previous frame, the owned pane
-    // claims the 1-col resize on both active wire and lease with no banner.
+    // claims the 1-col resize on its persistent active wire with no banner.
     active
         .send_stream(CH, Kind::Data, b"\x1b[?1049h\x1b[H\x1b[2Jnvim")
         .await;
@@ -750,14 +756,6 @@ async fn owned_pane_alt_screen_scrollbar_toggle_resizes_without_banner_while_uno
         (
             u16::from_le_bytes([active_resize.payload[0], active_resize.payload[1]]),
             u16::from_le_bytes([active_resize.payload[2], active_resize.payload[3]])
-        ),
-        alt_grid
-    );
-    let lease_resize = read_kind(&mut lease, Kind::Resize).await;
-    assert_eq!(
-        (
-            u16::from_le_bytes([lease_resize.payload[0], lease_resize.payload[1]]),
-            u16::from_le_bytes([lease_resize.payload[2], lease_resize.payload[3]])
         ),
         alt_grid
     );
@@ -849,20 +847,19 @@ async fn closing_locally_owned_split_via_shell_exit_expands_owned_sibling_withou
         drive_one(&mut app).await;
     }
     draw_now(&mut app, &mut term);
-    let (mut t1_lease, _) = serve_until(&mut requests, &app, "t1", false).await;
     drain_events(&mut app).await;
     let full_grid = app.pane.allocated_size();
     // Drain the initial claiming RESIZE (93x38 -> full_grid).
-    let init_lease = read_kind(&mut t1_lease, Kind::Resize).await;
+    let init_resize = read_kind(&mut t1_active, Kind::Resize).await;
     assert_eq!(
         (
-            u16::from_le_bytes([init_lease.payload[0], init_lease.payload[1]]),
-            u16::from_le_bytes([init_lease.payload[2], init_lease.payload[3]])
+            u16::from_le_bytes([init_resize.payload[0], init_resize.payload[1]]),
+            u16::from_le_bytes([init_resize.payload[2], init_resize.payload[3]])
         ),
         full_grid
     );
-    t1_lease
-        .send_stream(CH, Kind::Resize, &init_lease.payload)
+    t1_active
+        .send_stream(CH, Kind::Resize, &init_resize.payload)
         .await;
     drain_events(&mut app).await;
 
@@ -911,14 +908,13 @@ async fn closing_locally_owned_split_via_shell_exit_expands_owned_sibling_withou
         drive_one(&mut app).await;
     }
     draw_now(&mut app, &mut term);
-    let (_t2_lease, _) = serve_until(&mut requests, &app, "t2", false).await;
-    let half_t1 = read_kind(&mut t1_lease, Kind::Resize).await;
+    let half_t1 = read_kind(&mut t1_active, Kind::Resize).await;
     let half_grid = (
         u16::from_le_bytes([half_t1.payload[0], half_t1.payload[1]]),
         u16::from_le_bytes([half_t1.payload[2], half_t1.payload[3]]),
     );
     assert!(half_grid.0 < full_grid.0);
-    t1_lease
+    t1_active
         .send_stream(CH, Kind::Resize, &half_t1.payload)
         .await;
     drain_events(&mut app).await;
@@ -926,32 +922,21 @@ async fn closing_locally_owned_split_via_shell_exit_expands_owned_sibling_withou
     assert!(app.sizing.owns("t2"));
 
     // User exits `t2` with Ctrl+D: `t2` leaves inventory naturally with no
-    // layout tombstone. Surviving sibling `t1` must keep ownership and expand
-    // to full width automatically without showing the take-control banner.
+    // layout tombstone. Surviving sibling `t1` promotes in place with 0
+    // reattaches, keeps ownership, and expands to full width automatically.
     app.view.inventory_mut().replace(
         3,
         vec![make_term("t1", "tab1", 1, half_grid.0, half_grid.1)],
     );
     app.reconcile_published_view();
     assert_eq!(app.focused.as_deref(), Some("t1"));
-    let (mut t1_back, t1_back_params) = serve_until(&mut requests, &app, "t1", false).await;
-    assert!(
-        !t1_back_params.resumed,
-        "surviving locally owned sibling must reopen claiming after Ctrl+D exit"
-    );
-    assert_eq!((t1_back_params.cols, t1_back_params.rows), full_grid);
-    t1_back
-        .send_stream(CH, Kind::Data, b"\x1b[?9001lback")
-        .await;
-    while !app.pane.has_fresh_paint() {
-        drive_one(&mut app).await;
-    }
+    assert!(app.pane.has_fresh_paint());
     draw_now(&mut app, &mut term);
-    let lease_full = read_kind(&mut t1_lease, Kind::Resize).await;
+    let expand_t1 = read_kind(&mut t1_active, Kind::Resize).await;
     assert_eq!(
         (
-            u16::from_le_bytes([lease_full.payload[0], lease_full.payload[1]]),
-            u16::from_le_bytes([lease_full.payload[2], lease_full.payload[3]])
+            u16::from_le_bytes([expand_t1.payload[0], expand_t1.payload[1]]),
+            u16::from_le_bytes([expand_t1.payload[2], expand_t1.payload[3]])
         ),
         full_grid
     );
@@ -1028,7 +1013,11 @@ async fn auto_claim_size_claims_on_startup_focus_gain_and_tab_switch_without_pin
     drain_events(&mut app).await;
     // Drain any initial startup Focus/Facts frames before checking foreign-resize silence.
     while matches!(
-        timeout(std::time::Duration::from_millis(20), active.try_read_frame()).await,
+        timeout(
+            std::time::Duration::from_millis(20),
+            active.try_read_frame()
+        )
+        .await,
         Ok(Some(_))
     ) {}
     assert!(app.sizing.owns("t1"));
@@ -1043,7 +1032,7 @@ async fn auto_claim_size_claims_on_startup_focus_gain_and_tab_switch_without_pin
         drive_one(&mut app).await;
     }
     app.sizing
-        .sync_ownership(&app.pane, &app.size_leases, &app.view);
+        .sync_ownership(&app.pane, &app.observers, &app.size_leases, &app.view);
     assert!(!app.sizing.owns("t1"));
     draw_now(&mut app, &mut term);
     drain_events(&mut app).await;
@@ -1108,7 +1097,11 @@ async fn auto_claim_size_click_in_reporting_pane_draws_and_clears_layout_geometr
     drive_one(&mut app).await;
     drain_events(&mut app).await;
     while matches!(
-        timeout(std::time::Duration::from_millis(20), active.try_read_frame()).await,
+        timeout(
+            std::time::Duration::from_millis(20),
+            active.try_read_frame()
+        )
+        .await,
         Ok(Some(_))
     ) {}
 
@@ -1135,7 +1128,11 @@ async fn auto_claim_size_click_in_reporting_pane_draws_and_clears_layout_geometr
     draw_now(&mut app, &mut term);
     drain_events(&mut app).await;
     while matches!(
-        timeout(std::time::Duration::from_millis(20), active.try_read_frame()).await,
+        timeout(
+            std::time::Duration::from_millis(20),
+            active.try_read_frame()
+        )
+        .await,
         Ok(Some(_))
     ) {}
 
@@ -1148,7 +1145,7 @@ async fn auto_claim_size_click_in_reporting_pane_draws_and_clears_layout_geometr
         drive_one(&mut app).await;
     }
     app.sizing
-        .sync_ownership(&app.pane, &app.size_leases, &app.view);
+        .sync_ownership(&app.pane, &app.observers, &app.size_leases, &app.view);
     assert!(!app.sizing.owns("t1"));
     draw_now(&mut app, &mut term);
     drain_events(&mut app).await;
@@ -1168,12 +1165,7 @@ async fn auto_claim_size_suppresses_duplicate_in_flight_resize_on_repeated_draws
     assert!(!active_params.resumed, "active attach claims size");
     let alloc = (active_params.cols, active_params.rows);
 
-    // Drawing creates the accompanying SizeLease for the focused pane; it keeps
-    // `lease_open_intent` so ownership survives focus leaving the tab.
     draw_now(&mut app, &mut term);
-    let (mut lease, lease_params) = serve_until(&mut requests, &app, "t1", false).await;
-    assert_eq!((lease_params.cols, lease_params.rows), alloc);
-
     active
         .send_stream(CH, Kind::Data, b"\x1b[?9001lready")
         .await;
@@ -1183,7 +1175,7 @@ async fn auto_claim_size_suppresses_duplicate_in_flight_resize_on_repeated_draws
     draw_now(&mut app, &mut term);
     drain_events(&mut app).await;
     // Active sends one claiming Resize; drain any initial startup Focus/Facts frames
-    // on both active and lease before asserting repeated draws emit nothing extra.
+    // before asserting repeated draws emit nothing extra.
     let resize = read_kind(&mut active, Kind::Resize).await;
     assert_eq!(
         (
@@ -1193,19 +1185,18 @@ async fn auto_claim_size_suppresses_duplicate_in_flight_resize_on_repeated_draws
         alloc
     );
     while matches!(
-        timeout(std::time::Duration::from_millis(20), active.try_read_frame()).await,
-        Ok(Some(_))
-    ) {}
-    while matches!(
-        timeout(std::time::Duration::from_millis(20), lease.try_read_frame()).await,
+        timeout(
+            std::time::Duration::from_millis(20),
+            active.try_read_frame()
+        )
+        .await,
         Ok(Some(_))
     ) {}
 
     // Repeated draw and claim allocate while the echo is still in flight must not
-    // emit a duplicate Resize on either active or the focused SizeLease.
+    // emit a duplicate Resize on the unified active wire.
     draw_now(&mut app, &mut term);
     app.pane.allocate(alloc.0, alloc.1, pane::SizeIntent::Claim);
     drain_events(&mut app).await;
     assert_no_claiming_or_focus_frames(&mut active, 40).await;
-    assert_no_claiming_or_focus_frames(&mut lease, 40).await;
 }

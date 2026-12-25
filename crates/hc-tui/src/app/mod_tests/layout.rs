@@ -99,7 +99,8 @@ async fn cached_observer_keeps_one_shot_cursor_and_palette_across_switching() {
         .await
         .unwrap()
         .unwrap();
-    assert!(params.observe);
+    assert!(!params.observe);
+    assert!(params.resumed);
     let terminal = serde_json::to_value(crate::sidebar::fixture::term("t1")).unwrap();
     core.serve_attach(testcore::attach_result(7, terminal, true))
         .await;

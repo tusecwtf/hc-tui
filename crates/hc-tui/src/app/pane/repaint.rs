@@ -27,8 +27,9 @@ pub(super) struct Repaint {
     core_only: bool,
     /// First data arrival instant, bounding total streaming wait for core paints.
     started_at: Option<Instant>,
-    /// Armed at creation and refreshed for actively streaming core paints.
-    deadline: Instant,
+    /// Armed on the first DATA chunk — never before bytes start arriving, so a
+    /// high-RTT link cannot release the repaint gate ahead of `\x18\x1b[!p`.
+    deadline: Option<Instant>,
     /// Keeps the VT's images through the repaint; `None` without images.
     images: Option<ReplayRewriter>,
 }
@@ -55,7 +56,7 @@ impl Repaint {
         Self::new_inner(vt, now, true)
     }
 
-    fn new_inner(vt: &mut Vt, now: Instant, core_only: bool) -> Result<Self, hc_vt::Error> {
+    fn new_inner(vt: &mut Vt, _now: Instant, core_only: bool) -> Result<Self, hc_vt::Error> {
         Ok(Self {
             saved: vt.capture_appearance()?,
             staged: Vec::new(),
@@ -63,13 +64,13 @@ impl Repaint {
             prefix: PrefixState::Matching(0),
             core_only,
             started_at: None,
-            deadline: now + PAINT_FALLBACK_DELAY,
+            deadline: None,
             images: ReplayRewriter::for_vt(vt),
         })
     }
 
-    /// The instant the timer path may release this repaint.
-    pub fn deadline(&self) -> Instant {
+    /// The instant the timer path may release this repaint once bytes started.
+    pub fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
 
@@ -77,7 +78,7 @@ impl Repaint {
     /// into the VT and start a fresh offscreen repaint wait. The interrupted
     /// replay may have left the VT on the primary screen, so the image rewriter
     /// keeps the screen it started from for the next replay.
-    pub fn interrupt(&mut self, vt: &mut Vt, now: Instant) {
+    pub fn interrupt(&mut self, vt: &mut Vt, _now: Instant) {
         let staged = std::mem::take(&mut self.staged);
         self.scanned = 0;
         if !staged.is_empty() {
@@ -85,7 +86,7 @@ impl Repaint {
         }
         self.prefix = PrefixState::Matching(0);
         self.started_at = None;
-        self.deadline = now + PAINT_FALLBACK_DELAY;
+        self.deadline = None;
     }
 
     /// Releases without `?9001`: commit all staged bytes now.
@@ -159,17 +160,21 @@ impl Repaint {
         } else {
             PAINT_FALLBACK_MAX_BYTES
         };
-        if self.staged.len() >= max_bytes || (self.started_at.is_some() && now >= self.deadline) {
+        if self.staged.len() >= max_bytes || self.deadline.is_some_and(|d| now >= d) {
             let buf = std::mem::take(&mut self.staged);
             self.scanned = 0;
             self.replay(vt, &buf);
             self.end_replay(vt);
             return Ok(Release::Fallback);
         }
-        let started = *self.started_at.get_or_insert(now);
-        if core {
-            self.deadline =
-                (now + COLD_HISTORY_IDLE_DELAY).min(started + WARM_CORE_PAINT_MAX_DELAY);
+        if !bytes.is_empty() {
+            let started = *self.started_at.get_or_insert(now);
+            if core {
+                self.deadline =
+                    Some((now + COLD_HISTORY_IDLE_DELAY).min(started + WARM_CORE_PAINT_MAX_DELAY));
+            } else {
+                self.deadline.get_or_insert(now + PAINT_FALLBACK_DELAY);
+            }
         }
         Ok(Release::Waiting)
     }

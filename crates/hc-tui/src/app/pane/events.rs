@@ -245,7 +245,7 @@ impl Pane {
                             }
                         }
                     }
-                } else if live.spec.role == Role::Active
+                } else if matches!(live.spec.role, Role::Active | Role::Standby)
                     && !live.paint_gate.await_paint()
                     && let Some(vt) = &mut self.vt
                 {
@@ -274,6 +274,7 @@ impl Pane {
                     && grid != live.registered_grid
                 {
                     live.size_owned = false;
+                    self.owned_incarnation = None;
                     if live.desired_focus == Some(true) {
                         live.desired_focus = None;
                     }
@@ -333,9 +334,13 @@ impl Pane {
                 if live.spec.role != Role::Observe {
                     live.size_owned = leads;
                     if leads {
+                        self.owned_incarnation = self.incarnation;
                         live.registered_grid = grid;
-                    } else if live.desired_focus == Some(true) {
-                        live.desired_focus = None;
+                    } else {
+                        self.owned_incarnation = None;
+                        if live.desired_focus == Some(true) {
+                            live.desired_focus = None;
+                        }
                     }
                 }
                 self.vt_grid = grid;

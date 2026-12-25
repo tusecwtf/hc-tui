@@ -35,6 +35,7 @@ pub mod reader;
 pub mod selection;
 pub mod sidebar;
 pub mod term;
+mod term_signal;
 pub mod terminal_modes;
 pub mod terminal_notify;
 #[cfg(test)]

@@ -123,6 +123,26 @@ impl App {
         tab.root.as_ref().map(|r| r.terminals()).unwrap_or_default()
     }
 
+    fn initial_observer_geometry(&self, id: &str) -> (u16, u16) {
+        let (width, height) = self.area;
+        let layout = self.shell.layout_config().layout(
+            width,
+            height,
+            self.shell_state.sidebar_collapsed,
+            pane_geometry::focused_tab_count(self),
+            self.sidebar_width,
+        );
+        let infos = pane_geometry::pane_infos(self, layout.pane_surface);
+        if let Some(info) = infos.iter().find(|info| info.id == id) {
+            let inner = crate::chrome::panes::pane_inner_rect(info.rect, info.borders);
+            return (inner.width.max(1), inner.height.max(1));
+        }
+        if let Some(term) = self.view.inventory.get(id) {
+            return (term.cols.max(1), term.rows.max(1));
+        }
+        self.pane.allocated_size()
+    }
+
     pub(super) fn sync_observers(&mut self) {
         let current = self
             .projection
@@ -133,8 +153,9 @@ impl App {
             .and_then(|t| t.root.as_ref())
             .map(|root| root.terminals())
             .unwrap_or_else(|| self.focused.iter().cloned().collect());
+        let (view, cache) = (&self.view, &self.project_cache);
         self.observer_mru
-            .retain(|id| self.view.inventory.get(id).is_some());
+            .retain(|id| view.inventory.get(id).is_some() || cache.has_retained_terminal(view, id));
         for id in &current {
             self.observer_mru.retain(|old| old != id);
             self.observer_mru.push_back(id.clone());
@@ -149,38 +170,135 @@ impl App {
             .chain(current.iter().cloned())
             .collect::<std::collections::HashSet<_>>();
         self.observer_mru.retain(|id| keep.contains(id));
+        let leased_routes: std::collections::HashSet<u64> = self
+            .pane_leases
+            .forwarded()
+            .map(|l| self.lease_route(l))
+            .collect();
         // The focused terminal paints through its own active attach — a
-        // duplicate observer would feed a second VT for nothing. One
+        // duplicate standby wire would feed a second VT for nothing. One
         // opened before the focus moved stays only until the active
         // wire finishes its first paint, so a switch never flashes a
         // blank pane; a new one for the focused terminal never opens.
         let focused_ready = self.pane.has_fresh_paint();
-        let active_target = self.pane.target();
-        self.observers.retain(|id, _| {
-            keep.contains(id) && (active_target != Some(id.as_str()) || !focused_ready)
+        let active_target = self.pane.target().map(str::to_owned);
+        self.observers.retain(|id, pane| {
+            let active_same = active_target.as_deref() == Some(id.as_str());
+            let backfill = active_same && pane.is_backfill_alive();
+            let pinned = !active_same
+                && (pane.has_active_drains()
+                    || leased_routes.iter().any(|&route| pane.owns_route(route)));
+            if !backfill && !pinned && !(keep.contains(id) && (!active_same || !focused_ready)) {
+                pane.retire_for_replacement();
+                return false;
+            }
+            true
         });
         for id in keep {
-            if active_target == Some(id.as_str()) && !self.observers.contains_key(&id) {
+            if active_target.as_deref() == Some(id.as_str()) && !self.observers.contains_key(&id) {
                 continue;
             }
             if !self.observers.contains_key(&id) {
+                if self.view.inventory.get(&id).is_none() {
+                    continue;
+                }
                 let mut pane = self.new_tiled_pane();
-                pane.want(Some(Spec {
-                    terminal: id.clone(),
-                    role: Role::Observe,
-                }));
+                let (cols, rows) = self.initial_observer_geometry(&id);
+                pane.allocate(cols, rows, pane::SizeIntent::Passive);
+                let intent = if self.sizing.owns(&id) {
+                    pane::OpenIntent::LOCAL
+                } else {
+                    pane::OpenIntent::PASSIVE
+                };
+                pane.want_with_intent(
+                    Some(Spec {
+                        terminal: id.clone(),
+                        role: Role::Standby,
+                    }),
+                    intent,
+                );
                 self.observers.insert(id.clone(), pane);
             }
             if let Some(pane) = self.observers.get_mut(&id) {
                 pane.on_view(&self.view);
             }
         }
-        // Off-tab observers pace their DATA onto the shared flush grid;
-        // visible ones are rendered surfaces and stay live.
+        // Off-tab standby panes (and background history backfill hydrators)
+        // pace their DATA onto the shared flush grid; visible ones stay live.
         let visible = self.visible_panes();
         for (id, pane) in &mut self.observers {
-            pane.set_off_tab(!visible.iter().any(|v| v == id));
+            pane.set_off_tab(pane.is_history_backfill() || !visible.iter().any(|v| v == id));
         }
+    }
+
+    /// Seamlessly promotes a completed Phase-2 full-history standby hydrator
+    /// into `self.pane` once its initial paint lands and no human input or held
+    /// key/mouse lease is mid-flight on the Phase-1 `history: 0` active wire.
+    pub(super) fn try_promote_history_backfill(&mut self) -> bool {
+        let Some(id) = self.pane.target().map(str::to_owned) else {
+            return false;
+        };
+        let Some(hydrator_inc) = self
+            .observers
+            .get(&id)
+            .filter(|p| p.is_history_backfill() && p.has_fresh_paint())
+            .map(pane::Pane::incarnation)
+        else {
+            return false;
+        };
+        if let (Some(active_inc), Some(backfill_inc)) = (self.pane.incarnation(), hydrator_inc)
+            && active_inc != backfill_inc
+        {
+            if let Some(mut stale) = self.observers.remove(&id) {
+                stale.retire_for_replacement();
+            }
+            return false;
+        }
+        let active_gen = self.pane.generation();
+        if self.pane.input_backlog().0 > 0 || self.pane_mouse_gesture.is_some() {
+            return false;
+        }
+        let needs_key_release = self.host_reports_key_releases
+            && !self
+                .pane
+                .vt_ref()
+                .is_none_or(hc_vt::Vt::keyboard_negotiated_nothing)
+            && self
+                .pane_leases
+                .forwarded()
+                .any(|l| self.lease_route(l) == active_gen);
+        if needs_key_release {
+            return false;
+        }
+        let stale_keys: Vec<_> = self
+            .pane_leases
+            .forwarded()
+            .filter(|l| self.lease_route(l) == active_gen)
+            .map(|l| key_leases::InputLeaseKey::new(0, &l.key))
+            .collect();
+        for key in stale_keys {
+            self.pane_leases.remove(&key);
+        }
+        let alloc = self.pane.allocated_size();
+        let owns_size = self.pane.size_owned_grid().is_some() || self.sizing.owns(&id);
+        let intent = if owns_size {
+            pane::OpenIntent::LOCAL
+        } else {
+            pane::OpenIntent::PASSIVE
+        };
+        let Some(mut hydrator) = self.observers.remove(&id) else {
+            return false;
+        };
+        hydrator.set_history_backfill(false);
+        self.pane.retire_for_replacement();
+        hydrator.absorb_drains(&mut self.pane);
+        let ok = hydrator.promote_to_active(alloc, intent, self.outer_focused);
+        debug_assert!(ok);
+        self.pane = hydrator;
+        self.pane.seed_inventory_grid(&self.view);
+        self.sizing
+            .sync_ownership(&self.pane, &self.observers, &self.size_leases, &self.view);
+        true
     }
 
     /// The active wire's first paint replaces a cached observer's screen.
@@ -228,15 +346,32 @@ impl App {
     pub(super) fn pane_event(&mut self, event: PaneEv, now: Instant) -> bool {
         let route = event.route();
         if self.pane.owns_route(route) {
+            let is_opened = matches!(&event, PaneEv::Opened { generation, .. } if *generation == self.pane.generation());
             self.adopt_cached_screen(&event);
             let dirty = visible_pane_event(&mut self.pane, event, now);
+            if is_opened && self.shell.auto_claim_size && self.outer_focused != Some(false) {
+                let (cols, rows) = self.pane.allocated_size();
+                self.pane.allocate(cols, rows, pane::SizeIntent::Claim);
+                self.sizing.sync_ownership(
+                    &self.pane,
+                    &self.observers,
+                    &self.size_leases,
+                    &self.view,
+                );
+            }
             // The focused wire's fresh paint retires the stale observer
             // kept warm for the switch — close it now instead of
-            // waiting for the next view publish.
+            // waiting for the next view publish, unless it is an active
+            // Phase-2 scrollback hydrator.
             if self.pane.has_fresh_paint()
-                && let Some(id) = self.pane.target()
+                && let Some(id) = self.pane.target().map(str::to_owned)
+                && !self
+                    .observers
+                    .get(&id)
+                    .is_some_and(pane::Pane::is_backfill_alive)
+                && let Some(mut stale) = self.observers.remove(&id)
             {
-                self.observers.remove(id);
+                stale.retire_for_replacement();
             }
             return dirty;
         }
@@ -270,10 +405,17 @@ impl App {
             .iter_mut()
             .find(|(_, pane)| pane.owns_route(route))
         {
-            if visible.iter().any(|pane_id| pane_id == id) {
-                return visible_pane_event(pane, event, now);
+            let is_backfill = pane.is_history_backfill();
+            let mut dirty = if visible.iter().any(|pane_id| pane_id == id) && !is_backfill {
+                visible_pane_event(pane, event, now)
+            } else {
+                pane.on_event(event, now);
+                false
+            };
+            if is_backfill {
+                dirty |= self.try_promote_history_backfill();
             }
-            pane.on_event(event, now);
+            return dirty;
         }
         false
     }

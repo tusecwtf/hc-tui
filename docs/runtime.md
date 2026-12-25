@@ -38,11 +38,15 @@ sections keep their current values; valid siblings still reload. A malformed
 or unreadable file keeps the current configuration and shows its diagnostic.
 Manual sidebar width and agent ordering survive reload.
 
-The focused terminal has the human-input connection. Persistent observers
-retain the current tab and 32 most recent off-tab panes. An observer never sends
-human input, automatic replies, size claims or host facts. A role change
-opens a new attach. A recovered active attach uses `resumed` to avoid
-claiming fresh activity merely because the transport recovered.
+The focused terminal has the human-input connection (`Role::Active`). Unfocused
+visible splits and up to 64 most recent off-tab tiled panes stay attached on
+persistent `observe: false` standby sessions (`Role::Standby`), while read-only
+worker previews (`peek`) use `Role::Observe` (`observe: true`). A standby pane
+never sends human input (other than draining a physical key-up release from a
+prior focus), positive focus, or automatic VT replies, and promotes or demotes
+to/from `Role::Active` in place with zero `terminal.attach` round-trips. A
+recovered attach uses `resumed` to avoid claiming fresh activity merely because
+the transport recovered.
 
 `[advanced] scrollback_limit_bytes` — Herdr's own key, default 10000000 —
 is the VT budget for the focused pane and for every cached observer alike:
@@ -55,23 +59,16 @@ hc-tui's own key, default 5000, `0` for none, clamped at 50000 — is the
 scrollback a *cold* attach asks the core to replay; a size-lease attach
 always asks for none.
 
-A tab switch reuses the screen the client already has. Leaving a tab hands
-the focused pane's VT to the observer that inherits the terminal, and that
-observer's attach asks the core for the screen only. Switching back keeps
-the observer's wire feeding the VT until the new active wire's first paint
-arrives, then adopts the VT and applies that paint to it: the cached
-scrollback survives, the paint never scrolls the old screen into it, and
-nothing is downloaded twice. Passive fresh attaches (such as startup bootstrap,
-opening an unowned terminal, or remote layout updates) stay warm-eligible too
-and ask for the screen only when a live observer holds the VT. A wire recovery
-after transport/stream loss, a changed terminal incarnation, an evicted
-observer or a promised screen that never arrives each fall back to a cold
-attach with `attach_history_lines`. Up to 32
-off-tab observers stay live in the LRU: tab switches back onto them need no
-reattach and keep the one-shot cursor and palette state. An observer
-evicted past the LRU drops its attach immediately — it receives zero
-background feeds while evicted — and a revisit opens a fresh observe attach
-that repaints from core history.
+A split or tab switch onto a cached pane promotes its persistent standby
+session to `Role::Active` in place without opening a new attach or replaying
+the screen: the live VT, scrollback, one-shot cursor/palette state and cell
+render cache stay intact, while the outgoing pane demotes to `Role::Standby`
+and sends `FOCUS(false)` when needed. Up to 64 off-tab standby panes stay live
+in the LRU (with off-tab `DATA` coalesced onto a shared 500 ms flush grid). A
+wire recovery after transport/stream loss, a changed terminal incarnation, or a
+revisit after LRU eviction falls back to a cold attach with
+`attach_history_lines`. A standby pane evicted past the LRU drops its attach
+immediately — receiving zero background feeds while evicted.
 
 Initial paints are staged atomically until the core's `?9001h/l` mode barrier
 arrives (or the bounded fallback releases). A cold attach builds its replacement
@@ -142,16 +139,12 @@ under temporary HOME/XDG directories. See [integration](integration.md) and
 [the parity harness](../scripts/parity/README.md). It never discovers or
 connects to an existing session.
 
-Visible panes keep silent size-holder connections, including the focused pane,
-so a focus switch cannot leave a visible terminal without a size lease. These
-connections send geometry and measured display facts, consume output credit
-inside the attach actor — size-holder DATA never crosses the pane event
-channel — and allocate no VT. They never send human input, focus or automatic replies.
-A pane that leaves the visible layout keeps its size lease while retained in
-the observer LRU (or covered by zoom), so switching away and back does not
-drop a program to headless size; evicted panes drop their size lease.
-Zoom-hidden panes retain pinned current-tab observers; off-tab observers enter
-the bounded LRU, strictly observe-only. Each client tracks per-terminal PTY
+Tiled panes hold geometry directly on their single `Active` or `Standby`
+`observe: false` session without opening a duplicate background connection;
+hidden persistent floating terminals (`floats`) keep dedicated silent
+`Role::SizeLease` connections while hidden so their programs never collapse to
+headless size, consuming output credit inside the attach actor without
+allocating a VT. Each client tracks per-terminal PTY
 size ownership automatically without configuration: locally created terminals
 and terminals claimed through human input or `take control` resize seamlessly
 on outer window resizes, sidebar drags, and tab switches as long as no other

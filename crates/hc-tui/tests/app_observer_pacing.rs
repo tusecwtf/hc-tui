@@ -77,7 +77,7 @@ async fn off_tab_observers_pace_data_wakeups_on_the_shared_tick() {
         let mut session = loopcore::Session::connect(
             &mut subs,
             &mut attaches,
-            10,
+            5,
             json!({
                 "seq": 1,
                 "terminals": [
@@ -93,10 +93,10 @@ async fn off_tab_observers_pace_data_wakeups_on_the_shared_tick() {
         let t1 = session.active_wire("t1");
         session.send_data(t1, b"\x1b[?9001lt1 ready\r\n").await;
         let resizes = session.echo_active_resizes("t1");
-        let t2 = session.wire("t2", true);
-        let t3 = session.wire("t3", true);
-        let t4 = session.wire("t4", true);
-        let t5 = session.wire("t5", true);
+        let t2 = session.wire("t2", false);
+        let t3 = session.wire("t3", false);
+        let t4 = session.wire("t4", false);
+        let t5 = session.wire("t5", false);
         // Release the initial `?9001` paint so observers are fully
         // painted before going off-tab.
         session.send_data(t2, b"\x1b[?9001lt2 ready\r\n").await;

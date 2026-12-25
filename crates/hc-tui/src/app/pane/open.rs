@@ -54,6 +54,7 @@ impl Pane {
         }
         if self.incarnation.is_some_and(|old| old != incarnation) {
             self.discard_pending_incarnation();
+            self.owned_incarnation = None;
         }
         self.incarnation = Some(incarnation);
         let core_grid = (term.cols.max(1), term.rows.max(1));
@@ -78,7 +79,13 @@ impl Pane {
             writer_progress.clone(),
         ));
         let silent = spec.role != Role::Active;
-        let size_owned = !passive || self.allocation_changed_disconnected;
+        let recovered_ownership = intent.wire == WireOpen::Recovery
+            && self.owned_incarnation == Some(incarnation)
+            && core_grid == self.allocated;
+        let size_owned = !passive || self.allocation_changed_disconnected || recovered_ownership;
+        if size_owned {
+            self.owned_incarnation = Some(incarnation);
+        }
         let prior_grid = self
             .inventory_grid
             .or_else(|| self.vt.as_ref().and_then(|vt| vt.size().ok()));
@@ -129,7 +136,7 @@ impl Pane {
         // grid. Until the report lands, the older inventory grid must not look
         // like another viewer.
         if let State::Live(live) = &mut self.state
-            && live.spec.role == Role::Active
+            && matches!(live.spec.role, Role::Active | Role::Standby)
         {
             // A negotiated path reports through the stream, so the
             // inventory is no baseline there.

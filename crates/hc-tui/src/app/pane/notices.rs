@@ -41,6 +41,7 @@ impl Pane {
         {
             if live.core_grid != live.registered_grid {
                 live.size_owned = false;
+                self.owned_incarnation = None;
                 if live.desired_focus == Some(true) {
                     live.desired_focus = None;
                 }
@@ -97,6 +98,7 @@ impl Pane {
                 return;
             }
             live.size_owned = true;
+            self.owned_incarnation = self.incarnation;
             live.force_size_claim = true;
             live.desired_size = Some(self.allocated);
             if self.outer_focus == Some(true) && !live.positive_focus_sent {

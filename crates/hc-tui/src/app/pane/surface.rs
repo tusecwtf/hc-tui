@@ -88,6 +88,7 @@ impl Pane {
     /// opens: the retained VT stays on screen and the new attach asks the
     /// core for the screen only, continuing it instead of replaying
     /// history.
+    #[cfg(test)]
     pub(crate) fn want_retained(&mut self, spec: Option<Spec>, retained: Option<Retained>) {
         self.want_retained_with_intent(spec, retained, OpenIntent::LOCAL);
     }
@@ -114,6 +115,10 @@ impl Pane {
             self.vt_current = false;
             self.render_cache = None;
             self.incarnation = None;
+            self.owned_incarnation = None;
+            if current.is_some() {
+                self.history_backfill = false;
+            }
             self.inventory_incarnation = None;
             self.inventory_grid = None;
             self.close_error = None;
@@ -219,6 +224,7 @@ impl Pane {
                 && grid != live.registered_grid
             {
                 live.size_owned = false;
+                self.owned_incarnation = None;
                 if live.desired_focus == Some(true) {
                     live.desired_focus = None;
                 }
@@ -226,6 +232,16 @@ impl Pane {
             if grid != live.core_grid {
                 live.core_grid = grid;
                 self.vt_grid = grid;
+                if live.spec.role != Role::SizeLease {
+                    if live.paint_gate.await_paint()
+                        || live.repaint.is_some()
+                        || live.expect_core_repaint
+                    {
+                        live.arm_resize_burst_after_paint = true;
+                    } else {
+                        self.resize_burst.arm(Instant::now());
+                    }
+                }
                 if let Some(vt) = &mut self.vt
                     && !live.paint_gate.await_paint()
                     && let Err(e) = vt.resize(grid.0, grid.1)
@@ -315,7 +331,7 @@ impl Pane {
             State::Down { retry_at, .. } => Some(*retry_at),
             State::Live(live) => [
                 live.paint_gate.wake(),
-                live.repaint.as_ref().map(repaint::Repaint::deadline),
+                live.repaint.as_ref().and_then(repaint::Repaint::deadline),
                 self.sync_output.wake(),
                 self.resize_burst.wake(),
                 live.resize_echoes.wake(),

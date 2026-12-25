@@ -49,15 +49,18 @@ impl Pane {
             observe: spec.role == Role::Observe,
             resize_notifications: true,
             size_control: true,
-            quiet_human_release: spec.role == Role::Active,
+            quiet_human_release: matches!(spec.role, Role::Active | Role::Standby),
             // A size holder discards wire DATA at the actor — paying for
             // serialized scrollback on its attach is pure waste. A warm
             // attach already holds the scrollback it needs: it asks for
             // the screen only.
             history: if spec.role == Role::SizeLease || self.await_warm {
+                self.next_attach_history = None;
                 0
             } else {
-                self.attach_history
+                self.next_attach_history
+                    .take()
+                    .unwrap_or(self.attach_history)
             },
             cols,
             rows,
@@ -104,9 +107,21 @@ impl Pane {
             State::Opening { task, .. } => task.abort(),
             State::Live(live) => {
                 leave_live(&live);
-                if graceful && let Ok(attach) = Arc::try_unwrap(live.attach) {
+                if graceful {
+                    let Live {
+                        attach,
+                        out,
+                        reader,
+                        writer,
+                        ..
+                    } = *live;
+                    drop(out);
                     tokio::spawn(async move {
-                        let _ = attach.detach().await;
+                        let _ = reader.await;
+                        let _ = writer.await;
+                        if let Ok(attach) = Arc::try_unwrap(attach) {
+                            let _ = attach.detach().await;
+                        }
                     });
                 }
             }
@@ -293,7 +308,7 @@ impl Pane {
     }
 
     /// Drops parked attaches whose writer died (closed `out`).
-    fn sweep_parked(&mut self) {
+    pub(super) fn sweep_parked(&mut self) {
         let mut i = 0;
         while i < self.parked.len() {
             if self.parked[i].out.is_closed() {

@@ -85,9 +85,6 @@ pub(super) async fn drive_until(app: &mut App, mut done: impl FnMut(&App) -> boo
     .expect("paint deadline");
 }
 
-/// The screen-only replay the core sends for a warm attach.
-const WARM: &[u8] = b"\x18\x1b[!p\x1b[H\x1b[2J";
-
 /// Scrollback plus screen as plain text, one row per line.
 fn shown_text(app: &App) -> String {
     app.pane.vt_ref().map(pane_text).unwrap_or_default()
@@ -113,11 +110,11 @@ fn pane_text(vt: &hc_vt::Vt) -> String {
 }
 
 #[tokio::test]
-async fn switching_back_adopts_the_cached_screen_instead_of_history() {
+async fn switching_back_reuses_the_persistent_wire_and_vt_without_reattaching() {
     let mut app = app_with(&["t1", "t2"]);
     let mut requests = with_openers(&mut app);
 
-    // t1 focused: its first active attach has nothing cached to continue.
+    // t1 focused: its first attach opens once with full history.
     visit(&mut app, "t1");
     let (core1, params1) = next_attach(&mut app, &mut requests).await;
     assert_eq!(params1.terminal, "t1");
@@ -129,68 +126,44 @@ async fn switching_back_adopts_the_cached_screen_instead_of_history() {
         .await;
     drive_until(&mut app, |app| app.pane.has_fresh_paint()).await;
     let t1_screen = app.pane.vt_ref().unwrap().id();
+    let t1_gen = app.pane.generation();
 
-    // Leave t1: its screen goes to the observer that inherits it, and
-    // that observer's attach asks for the screen only.
+    // Leave t1 for t2: t1 demotes in place to Standby (zero reattach), and
+    // only t2 opens its initial attach.
     visit(&mut app, "t2");
-    let (observer_core, observer_params) = next_attach(&mut app, &mut requests).await;
-    assert_eq!(observer_params.terminal, "t1");
-    assert!(observer_params.observe);
-    assert_eq!(
-        observer_params.history, 0,
-        "leaving must not download history"
-    );
-    let mut observer_core = serve(observer_core, &observer_params, 2).await;
     let (t2_core, t2_params) = next_attach(&mut app, &mut requests).await;
     assert_eq!(t2_params.terminal, "t2");
     assert!(!t2_params.observe);
     assert_eq!(t2_params.history, DEFAULT_ATTACH_HISTORY_LINES);
-    let mut t2_core = serve(t2_core, &t2_params, 3).await;
+    let mut t2_core = serve(t2_core, &t2_params, 2).await;
     t2_core
-        .send_stream(3, Kind::Data, b"\x1b[?9001lt2 screen")
+        .send_stream(2, Kind::Data, b"\x1b[?9001lt2 screen")
         .await;
-    let mut warm_paint = WARM.to_vec();
-    warm_paint.extend_from_slice(b"t1 warm screen\x1b[?9001l");
-    observer_core.send_stream(2, Kind::Data, &warm_paint).await;
     drive_until(&mut app, |app| app.pane.has_fresh_paint()).await;
-    drive_until(&mut app, |app| {
-        app.observers.get("t1").is_some_and(|o| o.has_fresh_paint())
-    })
-    .await;
+    assert_eq!(app.observers["t1"].generation(), t1_gen);
+    let t2_gen = app.pane.generation();
 
-    // Back to t1. `sync_target` opens the observer for the tab just left
-    // first, then retargets the pane: both ask for the screen only.
+    // Back to t1: t2 demotes in place and t1 promotes in place — zero new
+    // `terminal.attach` requests, zero screen replays, same VT instance.
     visit(&mut app, "t1");
-    let (t2_observer, t2_observer_params) = next_attach(&mut app, &mut requests).await;
-    assert_eq!(t2_observer_params.terminal, "t2");
-    assert!(t2_observer_params.observe);
-    assert_eq!(t2_observer_params.history, 0);
-    let _t2_observer = serve(t2_observer, &t2_observer_params, 4).await;
-    let (back_core, back_params) = next_attach(&mut app, &mut requests).await;
-    assert_eq!(back_params.terminal, "t1");
-    assert!(!back_params.observe);
-    assert_eq!(
-        back_params.history, 0,
-        "a warm switch asks for the screen only"
+    assert!(
+        timeout(std::time::Duration::from_millis(40), requests.recv())
+            .await
+            .is_err(),
+        "switching back onto a cached tab must not open any terminal.attach"
     );
-    let mut back_core = serve(back_core, &back_params, 5).await;
-    back_core
-        .send_stream(5, Kind::Data, &[WARM, b"t1 again\x1b[?9001l"].concat())
-        .await;
-    drive_until(&mut app, |app| app.pane.has_fresh_paint()).await;
+    assert_eq!(app.pane.generation(), t1_gen);
+    assert_eq!(app.observers["t2"].generation(), t2_gen);
     assert_eq!(
         app.pane.vt_ref().map(|vt| vt.id()),
         Some(t1_screen),
-        "the switch continued the cached VT"
+        "the switch kept the exact live VT"
     );
-    assert!(
-        !app.observers.contains_key("t1"),
-        "the observer handed its wire and screen over"
-    );
+    assert!(!app.observers.contains_key("t1"));
 }
 
-/// Every numbered line printed across two switches is still there, in
-/// order — the cached scrollback is continued, never replayed over.
+/// Every numbered line printed across two switches on the persistent wire is
+/// preserved in order without any overlap replay or history re-download.
 #[tokio::test]
 async fn numbered_output_survives_a_switch_and_a_warm_revisit() {
     fn numbered(range: std::ops::Range<usize>) -> Vec<u8> {
@@ -211,19 +184,15 @@ async fn numbered_output_survives_a_switch_and_a_warm_revisit() {
     core1.send_stream(1, Kind::Data, &numbered(0..20)).await;
     drive_until(&mut app, |app| shown_text(app).contains("line 019")).await;
 
-    // Leave t1. The observer continues the same screen, so output that
-    // arrives while the switch is in flight is kept — not downloaded
-    // again from the core's history.
+    // Leave t1: `core1` stays open as t1's Standby session and continues
+    // feeding t1's VT off-tab (unpace for deterministic test delivery).
     visit(&mut app, "t2");
-    let (t1_observer, t1_observer_params) = next_attach(&mut app, &mut requests).await;
-    let mut t1_observer = serve(t1_observer, &t1_observer_params, 2).await;
     let (t2_core, t2_params) = next_attach(&mut app, &mut requests).await;
-    let mut t2_core = serve(t2_core, &t2_params, 3).await;
-    t2_core.send_stream(3, Kind::Data, b"\x1b[?9001lt2").await;
+    let mut t2_core = serve(t2_core, &t2_params, 2).await;
+    t2_core.send_stream(2, Kind::Data, b"\x1b[?9001lt2").await;
     drive_until(&mut app, |app| app.pane.has_fresh_paint()).await;
-    t1_observer
-        .send_stream(2, Kind::Data, &numbered(20..40))
-        .await;
+    app.observers.get_mut("t1").unwrap().set_off_tab(false);
+    core1.send_stream(1, Kind::Data, &numbered(20..40)).await;
     drive_until(&mut app, |app| {
         app.observers
             .get("t1")
@@ -231,26 +200,9 @@ async fn numbered_output_survives_a_switch_and_a_warm_revisit() {
     })
     .await;
 
-    // Back to t1: the warm paint carries the screen only — here the 24
-    // rows the core's screen holds at attach time — and the program
-    // continues on the active wire.
+    // Back to t1: promotes in place on `core1` and continues 40..60.
     visit(&mut app, "t1");
-    let (t2_observer, t2_observer_params) = next_attach(&mut app, &mut requests).await;
-    let _t2_observer = serve(t2_observer, &t2_observer_params, 4).await;
-    let (back_core, back_params) = next_attach(&mut app, &mut requests).await;
-    assert_eq!(back_params.terminal, "t1");
-    assert_eq!(back_params.history, 0);
-    let mut back_core = serve(back_core, &back_params, 5).await;
-    let mut paint = WARM.to_vec();
-    for line in 16..39 {
-        paint.extend_from_slice(format!("line {line:03}\r\n").as_bytes());
-    }
-    paint.extend_from_slice(b"line 039\x1b[?9001l");
-    back_core.send_stream(5, Kind::Data, &paint).await;
-    drive_until(&mut app, |app| app.pane.has_fresh_paint()).await;
-    back_core
-        .send_stream(5, Kind::Data, &numbered(40..60))
-        .await;
+    core1.send_stream(1, Kind::Data, &numbered(40..60)).await;
     drive_until(&mut app, |app| shown_text(app).contains("line 059")).await;
 
     let text = shown_text(&app);
@@ -263,24 +215,15 @@ async fn numbered_output_survives_a_switch_and_a_warm_revisit() {
             seen.push(line);
         }
     }
-    let mut unique = seen.clone();
-    unique.sort_unstable();
-    unique.dedup();
     assert_eq!(
-        unique,
+        seen,
         (0..60).collect::<Vec<_>>(),
-        "every numbered line must survive both switches"
-    );
-    // Duplicates are the overlap window's cost and are reported, never
-    // hidden: the sequence must stay non-decreasing either way.
-    assert!(
-        seen.windows(2).all(|pair| pair[0] <= pair[1]),
-        "scrollback order must be preserved: {seen:?}"
+        "every numbered line must survive both switches without duplicate replays"
     );
 }
 
-/// An evicted observer leaves nothing to adopt: the revisit opens cold
-/// with the configured history.
+/// An evicted standby pane leaves nothing cached: a revisit opens cold with
+/// the configured history while the tab just left demotes in place.
 #[tokio::test]
 async fn an_evicted_screen_is_reopened_cold_with_history() {
     let mut app = app_with(&["t1", "t2"]);
@@ -294,78 +237,59 @@ async fn an_evicted_screen_is_reopened_cold_with_history() {
     drive_until(&mut app, |app| app.pane.has_fresh_paint()).await;
 
     visit(&mut app, "t2");
-    let (observer_core, observer_params) = next_attach(&mut app, &mut requests).await;
-    assert!(observer_params.observe);
-    let _observer = serve(observer_core, &observer_params, 2).await;
     let (t2_core, t2_params) = next_attach(&mut app, &mut requests).await;
-    let mut t2_core = serve(t2_core, &t2_params, 3).await;
+    let mut t2_core = serve(t2_core, &t2_params, 2).await;
     t2_core
-        .send_stream(3, Kind::Data, b"\x1b[?9001lt2 screen")
+        .send_stream(2, Kind::Data, b"\x1b[?9001lt2 screen")
         .await;
     drive_until(&mut app, |app| app.pane.has_fresh_paint()).await;
 
-    // The LRU dropped t1's observer.
+    // The LRU dropped t1's standby session.
     app.observers.remove("t1");
     app.observer_mru.retain(|id| id != "t1");
+    drop(core1);
     visit(&mut app, "t1");
-    // The tab just left gains an observer; t1 has nothing cached, so its
-    // active attach replays history.
-    let (t2_observer, t2_observer_params) = next_attach(&mut app, &mut requests).await;
-    assert_eq!(t2_observer_params.terminal, "t2");
-    assert!(t2_observer_params.observe);
-    let _t2_observer = serve(t2_observer, &t2_observer_params, 4).await;
+    // t2 demotes in place (no new attach); evicted t1 opens cold with history.
     let (cold, cold_params) = next_attach(&mut app, &mut requests).await;
     assert_eq!(cold_params.terminal, "t1");
     assert_eq!(cold_params.history, DEFAULT_ATTACH_HISTORY_LINES);
     drop(cold);
 }
 
-/// Switching away from `t1` and rapidly switching back before `t1`'s
-/// background observer finishes opening must still carry the warm ticket
-/// instead of falling back to a full cold history replay.
+/// Switching away from `t1` while `t1`'s initial attach is still `Opening`
+/// and rapidly switching back keeps that single in-flight attach alive
+/// instead of aborting and re-opening a second `terminal.attach`.
 #[tokio::test]
-async fn fast_switch_back_before_observer_opens_still_uses_warm_attach() {
+async fn fast_switch_back_while_opening_reuses_in_flight_attach() {
     let mut app = app_with(&["t1", "t2"]);
     let mut requests = with_openers(&mut app);
 
     visit(&mut app, "t1");
-    let (core1, params1) = next_attach(&mut app, &mut requests).await;
-    let mut core1 = serve(core1, &params1, 1).await;
-    core1
-        .send_stream(1, Kind::Data, b"scrollback line\r\n\x1b[?9001lt1 screen")
-        .await;
-    drive_until(&mut app, |app| app.pane.has_fresh_paint()).await;
-    let t1_screen = app.pane.vt_ref().unwrap().id();
+    let (t1_opening, params1) = next_attach(&mut app, &mut requests).await;
+    assert_eq!(params1.terminal, "t1");
+    assert!(!params1.observe);
+    let t1_gen = app.pane.generation();
 
-    // Leave t1 for t2, but keep t1's observer attach un-served (still Opening).
+    // Leave t1 for t2 while t1 is still un-served (Opening).
     visit(&mut app, "t2");
-    let (_t1_observer_pending, t1_observer_params) = next_attach(&mut app, &mut requests).await;
-    assert_eq!(t1_observer_params.terminal, "t1");
-    assert!(t1_observer_params.observe);
-    assert_eq!(t1_observer_params.history, 0);
-    let (_t2_pending, t2_params) = next_attach(&mut app, &mut requests).await;
+    let (_t2_opening, t2_params) = next_attach(&mut app, &mut requests).await;
     assert_eq!(t2_params.terminal, "t2");
-    assert!(!t2_params.observe);
 
-    // Immediately switch back to t1 while t1's observer is still Opening.
+    // Immediately switch back to t1: promotes t1's in-flight Opening pane
+    // back to Active without issuing a second `terminal.attach` for t1.
     visit(&mut app, "t1");
-    let (back_core, back_params) = next_attach(&mut app, &mut requests).await;
-    assert_eq!(back_params.terminal, "t1");
-    assert!(!back_params.observe);
-    assert_eq!(
-        back_params.history, 0,
-        "fast switch back before observer opens must still attach warm"
+    assert!(
+        timeout(std::time::Duration::from_millis(40), requests.recv())
+            .await
+            .is_err(),
+        "fast switch back must reuse t1's in-flight attach"
     );
-    let mut back_core = serve(back_core, &back_params, 5).await;
-    back_core
-        .send_stream(5, Kind::Data, &[WARM, b"t1 fast back\x1b[?9001l"].concat())
+    assert_eq!(app.pane.generation(), t1_gen);
+    let mut core1 = serve(t1_opening, &params1, 1).await;
+    core1
+        .send_stream(1, Kind::Data, b"scrollback line\r\n\x1b[?9001lt1 fast back")
         .await;
     drive_until(&mut app, |app| app.pane.has_fresh_paint()).await;
-    assert_eq!(
-        app.pane.vt_ref().map(|vt| vt.id()),
-        Some(t1_screen),
-        "fast switch back must adopt the retained VT"
-    );
     assert!(shown_text(&app).contains("t1 fast back"));
     assert!(!app.observers.contains_key("t1"));
 }

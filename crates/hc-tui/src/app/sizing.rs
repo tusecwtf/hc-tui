@@ -183,12 +183,12 @@ impl SizingState {
         }
     }
 
-    /// Reconciles local size ownership with the active pane, background size
-    /// leases, and watcher inventory. The active pane is authoritative over
-    /// any lagging `SizeLease` for the same terminal.
+    /// Reconciles local size ownership with the active pane, standby tiled
+    /// panes, hidden float size leases, and watcher inventory.
     pub(super) fn sync_ownership(
         &mut self,
         pane: &Pane,
+        observers: &BTreeMap<String, Pane>,
         leases: &BTreeMap<String, Pane>,
         view: &View,
     ) {
@@ -207,6 +207,12 @@ impl SizingState {
         };
 
         observe_pane(pane);
+        for (id, observer) in observers {
+            if focused_target.as_deref() == Some(id.as_str()) {
+                continue;
+            }
+            observe_pane(observer);
+        }
         for (id, lease) in leases {
             if focused_target.as_deref() == Some(id.as_str()) {
                 continue;
@@ -373,7 +379,7 @@ impl App {
         alloc: (u16, u16),
     ) -> OpenIntent {
         self.sizing
-            .sync_ownership(&self.pane, &self.size_leases, &self.view);
+            .sync_ownership(&self.pane, &self.observers, &self.size_leases, &self.view);
         self.sizing
             .take_active_open_intent(target, alloc, &self.view, self.shell.auto_claim_size)
     }

@@ -114,9 +114,8 @@ impl Pane {
                         Out::Resize(cols, rows) => {
                             live.registered_grid = (cols, rows);
                             live.size_owned = true;
-                            if live.spec.role != Role::SizeLease
-                                && (cols, rows) != live.core_grid
-                            {
+                            self.owned_incarnation = self.incarnation;
+                            if live.spec.role != Role::SizeLease && (cols, rows) != live.core_grid {
                                 if live.paint_gate.await_paint()
                                     || live.repaint.is_some()
                                     || live.expect_core_repaint
@@ -126,7 +125,7 @@ impl Pane {
                                     self.resize_burst.arm(Instant::now());
                                 }
                             }
-                            if live.spec.role == Role::Active {
+                            if matches!(live.spec.role, Role::Active | Role::Standby) {
                                 live.resize_echoes.sent(
                                     (cols, rows),
                                     live.core_grid,
@@ -184,7 +183,7 @@ impl Pane {
                                                 self.resize_burst.arm(Instant::now());
                                             }
                                         }
-                                        if live.spec.role == Role::Active {
+                                        if matches!(live.spec.role, Role::Active | Role::Standby) {
                                             live.resize_echoes.sent(
                                                 (cols, rows),
                                                 live.core_grid,
@@ -225,6 +224,7 @@ impl Pane {
                                 Ok(()) => {
                                     if claiming {
                                         live.size_owned = true;
+                                        self.owned_incarnation = self.incarnation;
                                     }
                                     held::Held::forget_parked(
                                         &mut self.parked,

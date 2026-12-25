@@ -175,7 +175,7 @@ async fn one_dirty_pane_costs_a_quarter_of_a_four_pane_paint() {
         let mut session = loopcore::Session::connect(
             &mut subs,
             &mut attaches,
-            8,
+            4,
             json!({
                 "seq": 1,
                 "terminals": [
@@ -188,9 +188,9 @@ async fn one_dirty_pane_costs_a_quarter_of_a_four_pane_paint() {
         )
         .await;
         let t1 = session.active_wire("t1");
-        let t2 = session.wire("t2", true);
-        let t3 = session.wire("t3", true);
-        let t4 = session.wire("t4", true);
+        let t2 = session.wire("t2", false);
+        let t3 = session.wire("t3", false);
+        let t4 = session.wire("t4", false);
         session.send_data(t1, b"\x1b[?9001lalpha").await;
         session.send_data(t2, b"\x1b[?9001lbravo").await;
         session.send_data(t3, b"\x1b[?9001lcharlie").await;

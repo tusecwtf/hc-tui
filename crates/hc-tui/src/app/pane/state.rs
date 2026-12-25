@@ -2,14 +2,20 @@
 //! generations, and the Idle→Opening→Live→Down→Gone machine the runtime drives.
 use super::*;
 
-/// What the pane is allowed to do — fixed for the attach's life.
+/// What the pane is allowed to do on its attach wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// The focused terminal: types, resizes, reports focus.
+    /// The focused terminal: types, resizes, reports focus, answers VT queries.
     Active,
-    /// A visible pane size holder: never sends human input or focus.
+    /// Unfocused or cached tiled terminal on a persistent `observe: false`
+    /// wire: feeds its VT, tracks/holds size, drains held key releases, and
+    /// promotes to `Active` in place without reattaching.
+    Standby,
+    /// Hidden floating pane size holder: consumes DATA at the wire and never
+    /// sends human input or focus.
     SizeLease,
-    /// Persistent presentation or preview: never types or claims size.
+    /// Read-only preview (`peek`): `observe: true` on the wire, never types or
+    /// claims size.
     Observe,
 }
 

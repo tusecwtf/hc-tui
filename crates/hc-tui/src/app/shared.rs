@@ -18,6 +18,7 @@ impl App {
     pub fn set_operations(&mut self, open: OpenRpc) {
         self.start_seen_worker(open.clone());
         self.start_reap_worker(open.clone());
+        self.start_herdr_app_sync_worker(open.clone());
         self.start_waiting_worker(open.clone());
         self.branch.start(open.clone());
         self.start_file_preview_worker(open.clone());

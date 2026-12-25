@@ -4,6 +4,7 @@ mod adoption;
 mod default_workspace;
 mod edit;
 mod herdr_app;
+pub(crate) mod herdr_app_reconcile;
 mod keep;
 mod rebase;
 mod rpc;
@@ -463,6 +464,9 @@ mod creation_tests;
 
 #[cfg(test)]
 mod herdr_app_tests;
+
+#[cfg(test)]
+mod herdr_app_reconcile_tests;
 
 #[cfg(test)]
 mod ratio_tests;

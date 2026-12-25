@@ -166,6 +166,23 @@ impl App {
         events: &mut mpsc::Receiver<UiEvent>,
         replies: &mut mpsc::Receiver<crate::host::HostReply>,
     ) -> Result<(), B::Error> {
+        self.run_with_disconnect(term, events, replies, std::future::pending())
+            .await
+    }
+
+    /// Runs the application loop until clean detach/quit, input EOF, or host
+    /// window close / process termination (`disconnect`), detaching every
+    /// `terminal.attach` channel before returning so `herdr-core` never retains
+    /// stale active viewer ownership.
+    pub async fn run_with_disconnect<B: Backend + crate::ansi::FrameCursor>(
+        &mut self,
+        term: &mut Terminal<B>,
+        events: &mut mpsc::Receiver<UiEvent>,
+        replies: &mut mpsc::Receiver<crate::host::HostReply>,
+        disconnect: impl std::future::Future<Output = ()>,
+    ) -> Result<(), B::Error> {
+        tokio::pin!(disconnect);
+        let mut host_gone = false;
         self.seen = self.watcher.version();
         // The real terminal size seeds `area` — a `^B b` pressed before
         // the first Resize event must still see the true width.
@@ -211,6 +228,10 @@ impl App {
             let mut kind = WakeKind::None;
             tokio::select! {
                 biased;
+                _ = &mut disconnect => {
+                    host_gone = true;
+                    break;
+                },
                 ev = wake::recv_event(&mut pending_event, events) => match ev {
                     Some(ev) => {
                         let batch = self.drain_input_batch(
@@ -398,21 +419,39 @@ impl App {
         // the last processed state is the drawn one. The host terminal may
         // already be gone (the window closed), so a failed paint must not
         // skip the releases and shutdown below or fail a clean exit.
-        let now = Instant::now();
-        self.sched.force_due(now);
-        let _ = self.maybe_draw(term, now);
+        if !host_gone {
+            let now = Instant::now();
+            self.sched.force_due(now);
+            let _ = self.maybe_draw(term, now);
+        }
         // Detach/quitting while keys are held: the pane's program saw
         // presses and must see their releases before the attach dies.
         // The source server drains delivered presses on detach, independently
         // of client leases subsequently consumed by UI bindings.
         self.release_pane_mouse();
+        if host_gone {
+            self.release_pane_leases();
+        }
         // Stop any active audio preview and release its temporary PCM buffer.
         self.file_preview = None;
-        // The host keeps uploaded images after this client leaves its
-        // alternate screen: free them while the terminal is still ours.
-        self.release_host_images();
+        if host_gone {
+            // Drop host-side image bookkeeping without writing into a dead PTY.
+            let _ = self.graphics.release_all();
+        } else {
+            // The host keeps uploaded images after this client leaves its
+            // alternate screen: free them while the terminal is still ours.
+            self.release_host_images();
+        }
         self.pane_rx.close();
-        self.shutdown_panes().await;
+        if host_gone {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(1500),
+                self.shutdown_panes(),
+            )
+            .await;
+        } else {
+            self.shutdown_panes().await;
+        }
         Ok(())
     }
 }

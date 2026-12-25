@@ -238,7 +238,8 @@ impl Pane {
             if live
                 .repaint
                 .as_ref()
-                .is_some_and(|repaint| now >= repaint.deadline())
+                .and_then(repaint::Repaint::deadline)
+                .is_some_and(|deadline| now >= deadline)
                 && let Some(mut repaint) = live.repaint.take()
             {
                 if let Some(vt) = &mut self.vt {

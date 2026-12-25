@@ -17,7 +17,8 @@ pub(super) const OP: Duration = Duration::from_secs(5);
 /// Standard-alphabet base64 decode, shared with the worktree actions.
 pub(super) use crate::selection::base64_decode;
 
-/// `ExecResult.stdout` as text, `None` on any failure.
+/// `ExecResult.stdout` as text, `None` on any wire failure, timeout, or
+/// non-zero exit status (such as `ps` on a non-POSIX remote host).
 pub(super) async fn exec_stdout(
     conn: &Client,
     machine: &Option<String>,
@@ -31,6 +32,14 @@ pub(super) async fn exec_stdout(
         )
         .await
         .ok()?;
+    if result.get("timed_out").and_then(|v| v.as_bool()) == Some(true)
+        || result
+            .get("code")
+            .and_then(|v| v.as_i64())
+            .is_some_and(|code| code != 0)
+    {
+        return None;
+    }
     String::from_utf8(base64_decode(result["stdout"].as_str()?)?).ok()
 }
 

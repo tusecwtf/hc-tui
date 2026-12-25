@@ -10,13 +10,14 @@
 //! for the semantics).
 
 use super::agent_presentation::project_aggregate_status;
-use super::waiting_wire::{HomeCache, exec_stdout, home_of, read_file};
+use super::waiting_wire::{HOME_RETRY, HomeCache, exec_stdout, home_of, read_file};
 use super::*;
 use crate::waiting::{self, Fingerprint, Layer2, ProbePlan, Verdict};
 use hc_proto::client::Client;
 use hc_proto::watch::{Link, OpenRpc};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 
 /// The re-probe cadence while a terminal has a candidate shell, a
 /// Waiting verdict or a `working` word — it must show and clear
@@ -66,114 +67,169 @@ fn cadence_of(verdict: &Verdict) -> Duration {
     }
 }
 
-/// The probe worker: the first queued cycle opens the shared opener,
-/// one cached client afterwards — reopened on death like the seen
-/// writer's. Stale queued cycles collapse to the newest before each
-/// run.
+#[derive(Debug, Clone)]
+struct LaneCycle {
+    plans: Vec<ProbePlan>,
+    eligible: HashSet<String>,
+}
+
+/// The probe dispatcher: routes due probe plans to independent per-machine
+/// lanes (like `branch_probe_worker`) so a slow or unreachable remote host
+/// never stalls local or healthy-remote verdicts, while keeping lazy
+/// connection opening (`no eligible terminal -> no connection`).
 fn spawn_waiting_worker(
     open: OpenRpc,
     mut requests: mpsc::Receiver<Cycle>,
     results: mpsc::Sender<Outcome>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut client = None;
-        let mut homes = HomeCache::default();
-        // One listing's tool shells are candidates: a shell becomes
-        // evidence only when the same pid shows in two consecutive
-        // listings for the same terminal identity — a transient
-        // `sh -c` (a statusLine or a hook) never does.
-        let mut seen_once: BTreeMap<String, (Fingerprint, std::collections::HashSet<u32>)> =
-            BTreeMap::new();
+        let mut lanes: HashMap<Option<String>, mpsc::UnboundedSender<LaneCycle>> = HashMap::new();
+        let mut tasks = JoinSet::new();
         while let Some(mut cycle) = requests.recv().await {
             while let Ok(newer) = requests.try_recv() {
                 cycle = newer;
             }
-            if client.as_ref().is_none_or(Client::is_closed) {
-                homes.clear();
-                seen_once.clear();
-                client = open().await.ok();
-            }
-            let Some(conn) = client.clone() else {
-                continue;
-            };
-            // Drop sightings whose terminal left eligibility; terminals
-            // due in a later cycle keep theirs — one cycle only covers
-            // the terminals that were due for it.
-            seen_once.retain(|address, _| cycle.eligible.contains(address));
-            let exec = conn.explain_unavailable("machine.exec").is_none();
-            let file = conn.explain_unavailable("file.read").is_none();
-            let mut by_machine: BTreeMap<Option<String>, Vec<ProbePlan>> = BTreeMap::new();
+            let mut by_machine: HashMap<Option<String>, Vec<ProbePlan>> = HashMap::new();
             for plan in cycle.plans {
                 by_machine
                     .entry(plan.machine.clone())
                     .or_default()
                     .push(plan);
             }
-            for (machine, plans) in by_machine {
-                // One listing per machine per cycle covers every
-                // terminal it holds.
-                let listing = if exec && plans.iter().any(|p| p.process_tree) {
-                    exec_stdout(&conn, &machine, waiting::ps::PS_ARGV)
-                        .await
-                        .map(|text| waiting::ps::parse_processes(&text))
-                } else {
-                    None
-                };
-                for plan in plans {
-                    let mut candidate = false;
-                    let mut waiting = false;
-                    if plan.process_tree
-                        && let Some(rows) = listing.as_ref()
-                        && let Ok(pid) = u32::try_from(plan.fingerprint.pid)
-                    {
-                        let current = waiting::ps::tool_shell_descendant_pids(
-                            rows,
-                            pid,
-                            waiting::STARTUP_WINDOW_SECS,
-                        );
-                        // A changed fingerprint (state, pid,
-                        // incarnation, record) means a new identity —
-                        // the count starts over for it too.
-                        let prior = seen_once
-                            .get(&plan.address)
-                            .filter(|(fp, _)| fp == &plan.fingerprint)
-                            .map(|(_, pids)| pids);
-                        waiting =
-                            prior.is_some_and(|pids| current.iter().any(|pid| pids.contains(pid)));
-                        candidate = !current.is_empty();
-                        seen_once.insert(plan.address.clone(), (plan.fingerprint.clone(), current));
-                    }
-                    if !waiting
-                        && file
-                        && plan.layer2 == Some(Layer2::ClaudeSessions)
-                        && let Some(home) = home_of(&conn, &machine, &mut homes).await
-                    {
-                        let path = format!(
-                            "{}/.claude/sessions/{}.json",
-                            home.trim_end_matches('/'),
-                            plan.fingerprint.pid
-                        );
-                        if let Some(text) = read_file(&conn, &machine, path).await {
-                            waiting =
-                                waiting::claude::session_is_shell(&text, plan.fingerprint.pid);
-                        }
-                    }
-                    if results
-                        .send(Outcome {
-                            address: plan.address,
-                            fingerprint: plan.fingerprint,
-                            waiting,
-                            candidate,
+            // Forward eligibility-prune updates to already-spawned lanes that
+            // have no due plans in this cycle without spawning new lanes.
+            for (machine, tx) in &lanes {
+                if !by_machine.contains_key(machine)
+                    && tx
+                        .send(LaneCycle {
+                            plans: Vec::new(),
+                            eligible: cycle.eligible.clone(),
                         })
-                        .await
                         .is_err()
-                    {
-                        return;
-                    }
+                {
+                    return;
+                }
+            }
+            for (machine, plans) in by_machine {
+                let lane = lanes.entry(machine.clone()).or_insert_with(|| {
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    tasks.spawn(run_machine_lane(machine, open.clone(), rx, results.clone()));
+                    tx
+                });
+                if lane
+                    .send(LaneCycle {
+                        plans,
+                        eligible: cycle.eligible.clone(),
+                    })
+                    .is_err()
+                {
+                    return;
                 }
             }
         }
     })
+}
+
+async fn run_machine_lane(
+    machine: Option<String>,
+    open: OpenRpc,
+    mut rx: mpsc::UnboundedReceiver<LaneCycle>,
+    results: mpsc::Sender<Outcome>,
+) {
+    let mut client: Option<Client> = None;
+    let mut homes = HomeCache::default();
+    let mut ps_failed_at: Option<Instant> = None;
+    // One listing's tool shells are candidates: a shell becomes evidence only
+    // when the same pid shows in two consecutive listings for the same
+    // terminal identity — a transient `sh -c` never does.
+    let mut seen_once: BTreeMap<String, (Fingerprint, HashSet<u32>)> = BTreeMap::new();
+    while let Some(mut cycle) = rx.recv().await {
+        while let Ok(newer) = rx.try_recv() {
+            if newer.plans.is_empty() {
+                cycle.eligible = newer.eligible;
+            } else {
+                cycle = newer;
+            }
+        }
+        seen_once.retain(|address, _| cycle.eligible.contains(address));
+        if cycle.plans.is_empty() {
+            continue;
+        }
+        if client.as_ref().is_none_or(Client::is_closed) {
+            homes.clear();
+            ps_failed_at = None;
+            seen_once.clear();
+            client = open().await.ok();
+        }
+        let Some(conn) = client.clone() else {
+            continue;
+        };
+        let exec = conn.explain_unavailable("machine.exec").is_none();
+        let file = conn.explain_unavailable("file.read").is_none();
+        let ps_backed_off = ps_failed_at
+            .is_some_and(|at| Instant::now().saturating_duration_since(at) < HOME_RETRY);
+        let listing = if exec && !ps_backed_off && cycle.plans.iter().any(|p| p.process_tree) {
+            match exec_stdout(&conn, &machine, waiting::ps::PS_ARGV).await {
+                Some(text) => {
+                    ps_failed_at = None;
+                    Some(waiting::ps::parse_processes(&text))
+                }
+                None => {
+                    ps_failed_at = Some(Instant::now());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        for plan in cycle.plans {
+            let mut candidate = false;
+            let mut waiting = false;
+            if plan.process_tree
+                && let Some(rows) = listing.as_ref()
+                && let Ok(pid) = u32::try_from(plan.fingerprint.pid)
+            {
+                let current = waiting::ps::tool_shell_descendant_pids(
+                    rows,
+                    pid,
+                    waiting::STARTUP_WINDOW_SECS,
+                );
+                let prior = seen_once
+                    .get(&plan.address)
+                    .filter(|(fp, _)| fp == &plan.fingerprint)
+                    .map(|(_, pids)| pids);
+                waiting = prior.is_some_and(|pids| current.iter().any(|pid| pids.contains(pid)));
+                candidate = !current.is_empty();
+                seen_once.insert(plan.address.clone(), (plan.fingerprint.clone(), current));
+            }
+            if !waiting
+                && file
+                && plan.layer2 == Some(Layer2::ClaudeSessions)
+                && let Some(home) = home_of(&conn, &machine, &mut homes).await
+            {
+                let path = format!(
+                    "{}/.claude/sessions/{}.json",
+                    home.trim_end_matches('/'),
+                    plan.fingerprint.pid
+                );
+                if let Some(text) = read_file(&conn, &machine, path).await {
+                    waiting = waiting::claude::session_is_shell(&text, plan.fingerprint.pid);
+                }
+            }
+            if results
+                .send(Outcome {
+                    address: plan.address,
+                    fingerprint: plan.fingerprint,
+                    waiting,
+                    candidate,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
 }
 
 impl App {

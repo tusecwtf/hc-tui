@@ -99,7 +99,7 @@ async fn run_busy_loop(probe: Arc<Probe>, pulse: impl FnOnce() + Send + 'static)
         let _session = loopcore::Session::connect(
             &mut subs,
             &mut attaches,
-            4,
+            2,
             json!({
                 "seq": 1,
                 "terminals": [

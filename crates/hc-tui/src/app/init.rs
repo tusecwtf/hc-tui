@@ -341,6 +341,9 @@ impl App {
             reap_tx: None,
             reap_task: None,
             reaped_exited: Default::default(),
+            herdr_app_sync_tx: None,
+            herdr_app_sync_task: None,
+            herdr_app_synced: Default::default(),
             outer_focused: None,
             probe,
         }

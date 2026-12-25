@@ -320,7 +320,7 @@ pub(crate) fn project_with(
                 listed.and_then(remote_detail),
             )
         };
-        let selected_here = selected.filter(|address| terms.iter().any(|t| t.address == *address));
+        let selected_here = selected.filter(|address| machine_of(address) == Some(name.as_str()));
         let remote_own = doc_for(Some(&name));
         let (snapshot, remote_layouts) = build(Some(&name), &terms, selected_here, &remote_own);
         if selected_machine.as_deref() == Some(&name) {
@@ -397,10 +397,12 @@ pub(crate) fn layout_document(view: &View) -> Result<crate::structure::Document,
     )
 }
 
-/// Whether a remote machine's watched `hc-tui` document has been fetched
-/// cleanly (or already holds a non-null value) without error.
+/// Whether a remote machine's watched `hc-tui` document has been fetched at
+/// least once or already holds a non-null value. Transient refresh errors keep
+/// the last good value in `watch::Document`, so remote split layouts must not
+/// collapse to `local_own` on a network hiccup.
 pub(crate) fn remote_hc_tui_ready(doc: &hc_proto::watch::Document) -> bool {
-    doc.error.is_none() && (doc.read || !doc.value.is_null())
+    doc.read || !doc.value.is_null()
 }
 
 /// Decode a remote machine's own `hc-tui` document when it is ready.

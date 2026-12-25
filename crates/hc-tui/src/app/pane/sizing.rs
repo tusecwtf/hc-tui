@@ -78,6 +78,7 @@ impl Pane {
                     return;
                 }
                 live.size_owned = true;
+                self.owned_incarnation = self.incarnation;
                 let already_in_flight = !changed
                     && live.registered_grid == (cols, rows)
                     && live.resize_echoes.waiting();

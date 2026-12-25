@@ -47,6 +47,7 @@ mod focus_request;
 pub(crate) use focus_request::FOCUS_DOC_NAME;
 mod global_menu;
 mod help;
+mod herdr_app_sync;
 mod host;
 mod image_paste;
 mod init;
@@ -253,8 +254,10 @@ pub struct App {
     operations: Option<crate::operations::Store>,
     pending_actions: usize,
     default_workspace: default_workspace::DefaultWorkspace,
-    layout_confirmed:
-        std::collections::BTreeMap<hc_proto::watch::DocKey, (String, Arc<hc_proto::watch::Document>)>,
+    layout_confirmed: std::collections::BTreeMap<
+        hc_proto::watch::DocKey,
+        (String, Arc<hc_proto::watch::Document>),
+    >,
     prefix: input::Prefix,
     mode: Mode,
     keyboard_locked: bool,
@@ -559,6 +562,9 @@ pub struct App {
     /// `(address, created_ms)` pairs already queued or handled — pruned
     /// as records leave the inventory, cleared on worker restart.
     reaped_exited: Arc<std::sync::Mutex<std::collections::HashSet<(String, u64)>>>,
+    herdr_app_sync_tx: Option<mpsc::Sender<herdr_app_sync::SyncWork>>,
+    herdr_app_sync_task: Option<tokio::task::JoinHandle<()>>,
+    herdr_app_synced: Arc<std::sync::Mutex<herdr_app_sync::SyncedMap>>,
     outer_focused: Option<bool>,
     probe: Arc<Probe>,
 }

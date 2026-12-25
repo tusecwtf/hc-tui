@@ -125,11 +125,20 @@ impl App {
 
     pub(super) fn reconcile_key_routes(&mut self) {
         for lease in self.pane_leases.forwarded_mut() {
-            if let Some(route) = self.pane.dispatched_route(&lease.key) {
+            let dispatched = self.pane.dispatched_route(&lease.key).or_else(|| {
+                self.observers
+                    .values()
+                    .find_map(|pane| pane.dispatched_route(&lease.key))
+            });
+            if let Some(route) = dispatched {
                 lease.target = route;
             }
         }
-        for route in self.pane.parked_routes() {
+        let mut parked = self.pane.parked_routes();
+        for observer in self.observers.values() {
+            parked.extend(observer.parked_routes());
+        }
+        for route in parked {
             self.unpark_drained_route(route);
         }
     }

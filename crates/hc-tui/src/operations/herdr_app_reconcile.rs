@@ -1,0 +1,367 @@
+//! Full-lifecycle surgical CAS reconciliation of `hc-tui` spaces, tabs, splits,
+//! renames, and closed terminals into the `herdr-app` document when
+//! `[experimental] register_herdr_app_terminals = true` is enabled, keeping
+//! headless `hc-tui` + Herdr mobile setups in sync without `herdr-app` desktop.
+
+use hc_proto::{
+    client::{CallError, Client},
+    doc::{DocGetParams, DocSetParams},
+};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_ATTEMPTS: usize = 8;
+const MAX_DOC_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DesiredTab {
+    pub raw_tab: String,
+    pub custom_name: Option<String>,
+    pub local_terminals: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DesiredSpace {
+    pub raw_space: String,
+    pub initial_name: String,
+    pub custom_name: Option<String>,
+    pub folder: String,
+    pub tabs: Vec<DesiredTab>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SyncPlan {
+    pub machine: Option<String>,
+    pub spaces: Vec<DesiredSpace>,
+    pub live_local_terminals: BTreeSet<String>,
+}
+
+pub(crate) async fn sync_on_core(client: &Client, plan: SyncPlan) -> Result<(), String> {
+    if client.explain_unavailable("doc.get").is_some()
+        || client.explain_unavailable("doc.set").is_some()
+    {
+        return Ok(());
+    }
+    tokio::time::timeout(SYNC_TIMEOUT, sync_inner(client, &plan))
+        .await
+        .map_err(|_| "herdr-app sync timed out".to_owned())?
+}
+
+async fn sync_inner(client: &Client, plan: &SyncPlan) -> Result<(), String> {
+    for _ in 0..MAX_ATTEMPTS {
+        let current = client
+            .doc_get(DocGetParams {
+                name: "herdr-app".into(),
+                on: plan.machine.clone(),
+            })
+            .await
+            .map_err(|e| format!("herdr-app read failed: {e}"))?;
+        let Some(next) = reconcile_document(&current.value, current.version, plan)? else {
+            return Ok(());
+        };
+        if serde_json::to_vec(&next).map_err(|e| e.to_string())?.len() > MAX_DOC_BYTES {
+            return Err("herdr-app document exceeds the core's size limit".into());
+        }
+        match client
+            .doc_set(DocSetParams {
+                name: "herdr-app".into(),
+                on: plan.machine.clone(),
+                value: next,
+                version: current.version,
+            })
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(CallError::Rpc(error))
+                if error.is_kind(hc_proto::jsonrpc::error_kind::CONFLICT) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(format!("herdr-app write failed: {error}")),
+        }
+    }
+    Err("herdr-app kept changing; sync skipped".into())
+}
+
+/// Pure reconciliation check + transformation: returns `Ok(Some(patched))` only
+/// when `value` needs an insert, prune, or custom-label update; `Ok(None)` when
+/// already in sync or when `herdr-app` was explicitly deleted (`null` at
+/// `version > 0`). Preserves all unknown fields and non-terminal mod blocks.
+pub(crate) fn reconcile_document(
+    current: &Value,
+    version: u64,
+    plan: &SyncPlan,
+) -> Result<Option<Value>, String> {
+    let mut value = if current.is_null() {
+        if version != 0 || plan.spaces.is_empty() {
+            return Ok(None);
+        }
+        json!({ "spaces": [] })
+    } else {
+        current.clone()
+    };
+
+    let Some(root) = value.as_object_mut() else {
+        return Err("herdr-app document is not a JSON object".into());
+    };
+    if !root.contains_key("spaces") {
+        if version != 0 {
+            return Ok(None);
+        }
+        root.insert("spaces".into(), json!([]));
+    }
+    let Some(spaces) = root.get_mut("spaces").and_then(Value::as_array_mut) else {
+        return Err("herdr-app spaces is not an array".into());
+    };
+
+    let mut changed = current.is_null();
+
+    // 1. Surgically prune terminal blocks whose local terminal no longer exists
+    //    on this machine, while preserving mod blocks and unknown fields.
+    spaces.retain_mut(|space| {
+        let Some(tabs) = space.get_mut("tabs").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let before_tabs = tabs.len();
+        tabs.retain_mut(|tab| {
+            let Some(tab_obj) = tab.as_object_mut() else {
+                return true;
+            };
+            let Some(mut root_node) = tab_obj.remove("root") else {
+                return true;
+            };
+            let (kept, node_changed) = prune_node(&mut root_node, &plan.live_local_terminals);
+            changed |= node_changed;
+            if kept {
+                tab_obj.insert("root".into(), root_node);
+                true
+            } else {
+                changed = true;
+                false
+            }
+        });
+        if tabs.len() != before_tabs {
+            changed = true;
+        }
+        // Drop a space only if its tabs became empty as a result of pruning
+        // dead terminals (keep pre-existing empty spaces untouched).
+        !(before_tabs > 0 && tabs.is_empty())
+    });
+
+    // 2. Ensure every live labelled space, tab, split block, and custom name is present.
+    let mut existing_terms = collect_all_terminals(spaces);
+    for d_space in &plan.spaces {
+        if d_space.raw_space.is_empty() {
+            continue;
+        }
+        let space_idx = spaces
+            .iter()
+            .position(|s| s.get("id").and_then(Value::as_str) == Some(&d_space.raw_space));
+        let space_idx = match space_idx {
+            Some(idx) => {
+                if let Some(custom_name) = &d_space.custom_name
+                    && spaces[idx].get("name").and_then(Value::as_str) != Some(custom_name.as_str())
+                    && let Some(obj) = spaces[idx].as_object_mut()
+                {
+                    obj.insert("name".into(), Value::String(custom_name.clone()));
+                    changed = true;
+                }
+                idx
+            }
+            None => {
+                let any_missing = d_space
+                    .tabs
+                    .iter()
+                    .flat_map(|t| &t.local_terminals)
+                    .any(|term| !existing_terms.contains(term.as_str()));
+                if !any_missing {
+                    continue;
+                }
+                let space_name = d_space
+                    .custom_name
+                    .clone()
+                    .unwrap_or_else(|| d_space.initial_name.clone());
+                spaces.push(json!({
+                    "id": d_space.raw_space,
+                    "name": space_name,
+                    "folder": d_space.folder,
+                    "tabs": [],
+                }));
+                changed = true;
+                spaces.len() - 1
+            }
+        };
+
+        let Some(tabs) = spaces[space_idx]
+            .get_mut("tabs")
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+
+        for d_tab in &d_space.tabs {
+            if d_tab.raw_tab.is_empty() {
+                continue;
+            }
+            if let Some(tab) = tabs
+                .iter_mut()
+                .find(|t| t.get("id").and_then(Value::as_str) == Some(&d_tab.raw_tab))
+            {
+                if let Some(custom_name) = &d_tab.custom_name
+                    && tab.get("name").and_then(Value::as_str) != Some(custom_name.as_str())
+                    && let Some(obj) = tab.as_object_mut()
+                {
+                    obj.insert("name".into(), Value::String(custom_name.clone()));
+                    changed = true;
+                }
+                for term in &d_tab.local_terminals {
+                    if !term.is_empty() && existing_terms.insert(term.clone()) {
+                        append_terminal_to_tab(tab, term);
+                        changed = true;
+                    }
+                }
+            } else {
+                let fresh_terms: Vec<&String> = d_tab
+                    .local_terminals
+                    .iter()
+                    .filter(|term| !term.is_empty() && !existing_terms.contains(term.as_str()))
+                    .collect();
+                if fresh_terms.is_empty() {
+                    continue;
+                }
+                let children: Vec<Value> = fresh_terms
+                    .iter()
+                    .map(|term| {
+                        existing_terms.insert((*term).clone());
+                        block_node(term)
+                    })
+                    .collect();
+                tabs.push(json!({
+                    "id": d_tab.raw_tab,
+                    "name": d_tab.custom_name.clone().unwrap_or_default(),
+                    "root": {
+                        "type": "row",
+                        "children": children,
+                    }
+                }));
+                changed = true;
+            }
+        }
+    }
+
+    Ok(changed.then_some(value))
+}
+
+fn block_node(terminal: &str) -> Value {
+    json!({
+        "type": "block",
+        "content": { "terminal": terminal },
+        "size": { "weight": 1.0 }
+    })
+}
+
+fn append_terminal_to_tab(tab: &mut Value, terminal: &str) {
+    let Some(tab_obj) = tab.as_object_mut() else {
+        return;
+    };
+    let new_block = block_node(terminal);
+    match tab_obj.get_mut("root") {
+        Some(root) if root.get("children").and_then(Value::as_array).is_some() => {
+            if let Some(children) = root.get_mut("children").and_then(Value::as_array_mut) {
+                children.push(new_block);
+            }
+        }
+        Some(root) => {
+            let previous = root.clone();
+            *root = json!({
+                "type": "row",
+                "children": [previous, new_block],
+            });
+        }
+        None => {
+            tab_obj.insert(
+                "root".into(),
+                json!({
+                    "type": "row",
+                    "children": [new_block],
+                }),
+            );
+        }
+    }
+}
+
+fn collect_all_terminals(spaces: &[Value]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for space in spaces {
+        if let Some(tabs) = space.get("tabs").and_then(Value::as_array) {
+            for tab in tabs {
+                if let Some(root) = tab.get("root") {
+                    collect_node_terminals(root, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_node_terminals(node: &Value, out: &mut BTreeSet<String>) {
+    if let Some(term) = node
+        .get("content")
+        .and_then(|c| c.get("terminal"))
+        .and_then(Value::as_str)
+    {
+        out.insert(term.to_owned());
+    }
+    for key in ["children", "floating"] {
+        if let Some(items) = node.get(key).and_then(Value::as_array) {
+            for child in items {
+                collect_node_terminals(child, out);
+            }
+        }
+    }
+}
+
+/// Returns `(keep_node, mutated)`. Non-terminal mod blocks are always kept.
+fn prune_node(node: &mut Value, live: &BTreeSet<String>) -> (bool, bool) {
+    if let Some(term) = node
+        .get("content")
+        .and_then(|c| c.get("terminal"))
+        .and_then(Value::as_str)
+    {
+        let keep = live.contains(term);
+        return (keep, !keep);
+    }
+    let mut mutated = false;
+    let mut had_managed_lists = false;
+    let mut any_remaining = false;
+    if let Some(obj) = node.as_object_mut() {
+        for key in ["children", "floating"] {
+            if let Some(items) = obj.get_mut(key).and_then(Value::as_array_mut) {
+                had_managed_lists = true;
+                let before = items.len();
+                items.retain_mut(|child| {
+                    let (keep, child_mutated) = prune_node(child, live);
+                    mutated |= child_mutated;
+                    keep
+                });
+                if items.len() != before {
+                    mutated = true;
+                }
+                if !items.is_empty() {
+                    any_remaining = true;
+                }
+            }
+        }
+        // Keep non-container mod nodes (no `children`/`floating` array, e.g. custom block).
+        if !had_managed_lists {
+            return (true, false);
+        }
+        // Also keep a container if it has non-terminal `content`.
+        if obj.contains_key("content") {
+            return (true, mutated);
+        }
+    }
+    (any_remaining, mutated)
+}

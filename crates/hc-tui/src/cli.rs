@@ -280,18 +280,36 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
             attach_for_diag,
         ),
     );
+    let (disconnect_guard, disconnect_rx) = crate::term_signal::install();
     let result = app
-        .run(&mut terminal, &mut reader.ui, &mut reader.replies)
+        .run_with_disconnect(
+            &mut terminal,
+            &mut reader.ui,
+            &mut reader.replies,
+            disconnect_rx.wait(),
+        )
         .await;
+    let host_gone = disconnect_guard.triggered();
+    if host_gone {
+        guard.set_host_gone();
+    }
     let restart = app.take_restart();
+    let app_failure = app.failure().map(str::to_owned);
     if let Some(diag) = diag {
         diag.finish();
     }
     reader.stop();
-    let _ = guard.writer().flush();
+    drop(app);
+    if !host_gone {
+        let _ = guard.writer().flush();
+    }
+    disconnect_guard.finish();
+    if host_gone {
+        return Ok(None);
+    }
     result.map_err(|e| e.to_string())?;
-    if let Some(error) = app.failure() {
-        return Err(error.to_string());
+    if let Some(error) = app_failure {
+        return Err(error);
     }
     if let Some(error) = reader.failure() {
         return Err(format!("input reader: {error}"));

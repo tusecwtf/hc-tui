@@ -25,7 +25,7 @@ async fn serve_observer(
         .expect("attach accept deadline")
         .expect("attach accept");
     assert_eq!(params.terminal, terminal);
-    assert!(params.observe);
+    assert!(!params.observe);
     core.serve_attach(testcore::attach_result(
         channel,
         serde_json::to_value(crate::sidebar::fixture::term(terminal)).unwrap(),

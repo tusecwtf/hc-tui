@@ -84,6 +84,19 @@ pub(crate) fn rpc_offline(view: &View) -> bool {
     matches!(view.rpc, Link::Offline { .. } | Link::Stopped)
 }
 
+/// Whether `machine` is a listed remote endpoint whose link to the core is
+/// currently degraded (`connecting`, `unreachable`, `failed`, or local
+/// watch/rpc offline).
+pub(crate) fn remote_machine_disconnected(view: &View, machine: &str) -> bool {
+    let Some(machines) = view.machines.as_deref() else {
+        return false;
+    };
+    let Some(entry) = machines.iter().find(|m| m.name == machine) else {
+        return false;
+    };
+    entry.state != "connected" || stream_offline(view) || rpc_offline(view)
+}
+
 /// The core id `Presentation::project` baselines on — none until the
 /// first inventory-bearing publish.
 fn presentation_core_id(view: &View) -> Option<&str> {
@@ -131,7 +144,11 @@ fn doc_value<'a>(
     .filter(|v| !v.is_null())
 }
 
-fn doc_ready(docs: &BTreeMap<DocKey, Arc<WatchDocument>>, machine: Option<&str>, name: &str) -> bool {
+fn doc_ready(
+    docs: &BTreeMap<DocKey, Arc<WatchDocument>>,
+    machine: Option<&str>,
+    name: &str,
+) -> bool {
     docs.get(&DocKey {
         machine: machine.map(str::to_owned),
         name: name.to_owned(),
@@ -216,6 +233,25 @@ impl ProjectCache {
         endpoint_document_in(&mut self.own, &mut self.remote_own, view, machine)
     }
 
+    /// Whether `address` belongs to a temporarily disconnected remote machine
+    /// whose last non-empty terminal snapshot is still retained in this cache.
+    pub(crate) fn has_retained_terminal(&self, view: &View, address: &str) -> bool {
+        let Some(machine) = machine_of(address) else {
+            return false;
+        };
+        if !remote_machine_disconnected(view, machine) {
+            return false;
+        }
+        self.endpoints
+            .get(&Some(machine.to_owned()))
+            .is_some_and(|entry| {
+                entry
+                    .terms
+                    .iter()
+                    .any(|t| t.address == address && t.state != "finished")
+            })
+    }
+
     /// Build `Projection` with per-endpoint reuse without recording `last`
     /// — provisional focus-fallback reads warm endpoint entries without
     /// marking the publish already installed when `fallback == focused`.
@@ -225,15 +261,27 @@ impl ProjectCache {
         selected: Option<&str>,
         opts: ReadOptions,
     ) -> Projection {
+        if let (Some(old_core), Some(new_core)) = (
+            self.last.as_ref().and_then(|l| l.core_id.as_deref()),
+            presentation_core_id(view),
+        ) && old_core != new_core
+        {
+            self.endpoints.clear();
+            self.remote_own.clear();
+        }
         let own_cache = &mut self.own;
         let remote_cache = &mut self.remote_own;
         let endpoints = &mut self.endpoints;
-        let doc_for = |machine: Option<&str>| {
-            endpoint_document_in(own_cache, remote_cache, view, machine)
-        };
-        let projection = project_with(view, selected, doc_for, |machine, terms, selected_here, own| {
-            endpoint(endpoints, view, own, machine, terms, selected_here, opts)
-        });
+        let doc_for =
+            |machine: Option<&str>| endpoint_document_in(own_cache, remote_cache, view, machine);
+        let projection = project_with(
+            view,
+            selected,
+            doc_for,
+            |machine, terms, selected_here, own| {
+                endpoint(endpoints, view, own, machine, terms, selected_here, opts)
+            },
+        );
         // Drop entries for machines that left `machine.list` and whose
         // terminals are gone — `None` (local) always stays.
         let remotes: BTreeSet<&str> = view
@@ -381,6 +429,28 @@ fn endpoint(
     opts: ReadOptions,
 ) -> EndpointSnapshot {
     let key = machine.map(str::to_owned);
+    let retained_storage: Vec<Terminal>;
+    let retained_refs: Vec<&Terminal>;
+    let terms: &[&Terminal] = if terms.is_empty()
+        && let Some(m) = machine
+        && remote_machine_disconnected(view, m)
+        && let Some(prev) = endpoints.get(&key)
+    {
+        retained_storage = prev
+            .terms
+            .iter()
+            .filter(|t| super::projected(t, &own.closed) && t.state != "finished")
+            .cloned()
+            .collect();
+        if retained_storage.is_empty() {
+            terms
+        } else {
+            retained_refs = retained_storage.iter().collect();
+            &retained_refs
+        }
+    } else {
+        terms
+    };
     let app = app_doc_of(view, machine);
     // Local gets the global selection — narrow it to this endpoint's own
     // terminals so focusing between remote panes keeps Local's entry.
@@ -388,11 +458,12 @@ fn endpoint(
         None => {
             selected.filter(|a| machine_of(a).is_none() && terms.iter().any(|t| t.address == *a))
         }
-        Some(_) => selected,
+        Some(_) => selected.filter(|a| terms.iter().any(|t| t.address == *a)),
     };
     if let Some(entry) = endpoints.get(&key) {
-        let same_terms =
-            Arc::ptr_eq(&entry.inventory, &view.inventory) || terms_equal(&entry.terms, terms);
+        let same_terms = (entry.terms.len() == terms.len()
+            && Arc::ptr_eq(&entry.inventory, &view.inventory))
+            || terms_equal(&entry.terms, terms);
         // Display-only edits keep the structure: the same `Space`s drive
         // a fresh snapshot built from the current terminals.
         let same_spaces =

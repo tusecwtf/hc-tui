@@ -107,16 +107,22 @@ async fn serve(
 }
 
 /// Accept `n` attaches, serve each on channel 7, and index them by
-/// `(terminal, observe)` — attach accept order is unspecified.
+/// `terminal` — attach accept order is unspecified, and each tiled terminal
+/// opens at most one persistent `observe: false` session.
 async fn serve_all(
     requests: &mut mpsc::Receiver<(testcore::FakeCore, AttachParams)>,
     app: &App,
     n: usize,
-) -> std::collections::HashMap<(String, bool), testcore::FakeCore> {
+) -> std::collections::HashMap<String, testcore::FakeCore> {
     let mut cores = std::collections::HashMap::new();
     for _ in 0..n {
         let (core, params) = serve(requests, app, 7).await;
-        cores.insert((params.terminal, params.observe), core);
+        assert!(!params.observe);
+        assert!(
+            cores.insert(params.terminal.clone(), core).is_none(),
+            "duplicate attach for {}",
+            params.terminal
+        );
     }
     cores
 }
@@ -151,7 +157,7 @@ async fn the_focused_pane_never_opens_a_duplicate_observer() {
         seen.push((params.terminal.clone(), params.observe));
     }
     seen.sort();
-    assert_eq!(seen, [("t1".to_string(), false), ("t2".to_string(), true)]);
+    assert_eq!(seen, [("t1".to_string(), false), ("t2".to_string(), false)]);
     assert!(
         timeout(std::time::Duration::from_millis(50), requests.recv())
             .await
@@ -162,23 +168,24 @@ async fn the_focused_pane_never_opens_a_duplicate_observer() {
     assert!(app.observers.contains_key("t2"));
 }
 
-/// A focus switch keeps the destination's painted observer on screen
-/// until the active wire finishes its first paint — then the duplicate
-/// closes instead of feeding a second VT forever.
+/// A focus switch between split panes promotes the destination's standby
+/// session in place and demotes the outgoing active session in place —
+/// zero new `terminal.attach` calls, zero screen replays, and continuous
+/// display without any blank gap.
 #[tokio::test]
-async fn the_stale_observer_closes_once_the_focused_wire_paints() {
+async fn focus_switch_promotes_and_demotes_split_panes_in_place_without_reattach() {
     let mut app = two_pane_app();
     let (accepted, mut requests) = mpsc::channel(16);
     app.open_attach = attach_opens(accepted);
     app.pane = pane::Pane::new(app.pane_tx.clone(), app.open_attach.clone());
-    app.observers.clear(); // drop the fixture's pending-opener observers
+    app.observers.clear();
     app.focused = Some("t2".into());
     app.refresh_projection();
     app.sync_target();
     app.sync_observers();
     let mut cores = serve_all(&mut requests, &app, 2).await;
     cores
-        .get_mut(&("t2".to_string(), false))
+        .get_mut("t2")
         .unwrap()
         .send_stream(7, Kind::Data, b"\x1b[?9001lt2 live")
         .await;
@@ -190,9 +197,9 @@ async fn the_stale_observer_closes_once_the_focused_wire_paints() {
     .await
     .unwrap();
     cores
-        .get_mut(&("t1".to_string(), true))
+        .get_mut("t1")
         .unwrap()
-        .send_stream(7, Kind::Data, b"\x1b[?9001lt1 observed")
+        .send_stream(7, Kind::Data, b"\x1b[?9001lt1 standby")
         .await;
     timeout(testcore::DEADLINE, async {
         while !app.observers["t1"].has_fresh_paint() {
@@ -201,57 +208,47 @@ async fn the_stale_observer_closes_once_the_focused_wire_paints() {
     })
     .await
     .unwrap();
+    let t1_gen = app.observers["t1"].generation();
+    let t2_gen = app.pane.generation();
 
-    // Focus t2 -> t1: the painted observer t1 stays up while t1's
-    // active wire attaches — never a blank pane.
+    // Focus t2 -> t1 -> t2: both transitions promote/demote in place with
+    // zero new `terminal.attach` opens.
     app.focused = Some("t1".into());
     app.refresh_projection();
     app.sync_target();
     app.sync_observers();
-    assert!(app.observers.contains_key("t1"), "must not flash blank");
-    let shown = app.displayed_pane("t1").unwrap();
-    assert!(
-        !std::ptr::eq(shown, &app.pane),
-        "the unpainted active wire must not displace the painted observer"
-    );
-
-    // The switch also opens t1's active wire and a fresh observer for
-    // the just-unfocused t2.
-    let mut switched = serve_all(&mut requests, &app, 2).await;
-    switched
-        .get_mut(&("t1".to_string(), false))
-        .unwrap()
-        .send_stream(7, Kind::Data, b"\x1b[?9001lt1 live")
-        .await;
-    timeout(testcore::DEADLINE, async {
-        while !app.pane.has_fresh_paint() {
-            drive(&mut app).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(app.pane.target(), Some("t1"));
+    assert_eq!(app.pane.generation(), t1_gen);
+    assert!(app.pane.has_fresh_paint());
     assert!(!app.observers.contains_key("t1"));
+    assert_eq!(app.observers["t2"].generation(), t2_gen);
+    assert!(
+        timeout(std::time::Duration::from_millis(40), requests.recv())
+            .await
+            .is_err(),
+        "focus switch must not open any new terminal.attach"
+    );
     let shown = app.displayed_pane("t1").unwrap();
     assert!(std::ptr::eq(shown, &app.pane));
 }
 
-/// Unfocusing a pane whose wire is down hands its retained screen to a
-/// fresh observer — the visible pane keeps its last paint, cursor and
-/// palette state while the observe attach opens.
+/// Unfocusing a pane whose wire is down demotes it in place into the
+/// standby cache — the visible pane keeps its last paint, cursor and
+/// palette state without flashing blank.
 #[tokio::test]
 async fn unfocusing_hands_the_retained_screen_to_a_fresh_observer() {
     let mut app = two_pane_app();
     let (accepted, mut requests) = mpsc::channel(16);
     app.open_attach = attach_opens(accepted);
     app.pane = pane::Pane::new(app.pane_tx.clone(), app.open_attach.clone());
-    app.observers.clear(); // drop the fixture's pending-opener observers
+    app.observers.clear();
     app.focused = Some("t1".into());
     app.refresh_projection();
     app.sync_target();
     app.sync_observers();
     let mut cores = serve_all(&mut requests, &app, 2).await;
     cores
-        .get_mut(&("t1".to_string(), false))
+        .get_mut("t1")
         .unwrap()
         .send_stream(7, Kind::Data, b"\x1b[?9001lpainted t1")
         .await;
@@ -271,14 +268,14 @@ async fn unfocusing_hands_the_retained_screen_to_a_fresh_observer() {
     );
     assert!(app.pane.vt_ref().is_some());
 
-    // Switch to t2: the handoff seeds a fresh t1 observer with that screen.
+    // Switch to t2: t1 demotes into `observers` keeping that screen intact.
     app.focused = Some("t2".into());
     app.refresh_projection();
     app.sync_target();
     assert_eq!(app.pane.target(), Some("t2"));
     assert!(
         app.observers["t1"].vt_ref().is_some(),
-        "the unfocused pane's last screen must hand over, not flash blank"
+        "the unfocused pane's last screen must stay retained, not flash blank"
     );
     let text: String = app
         .observers
@@ -297,10 +294,10 @@ async fn unfocusing_hands_the_retained_screen_to_a_fresh_observer() {
     assert!(app.observers["t1"].vt_ref().is_some());
 }
 
-/// The focused pane's silent size lease stays even though its duplicate
-/// observer is gone — the retain rule follows the active target too.
+/// Tiled panes hold geometry directly on their single `Active`/`Standby`
+/// sessions without opening duplicate `Role::SizeLease` connections.
 #[tokio::test]
-async fn the_focused_panes_size_lease_survives_without_an_observer() {
+async fn tiled_panes_hold_geometry_without_duplicate_size_leases() {
     let mut app = two_pane_app();
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     app.focused = Some("t1".into());
@@ -311,8 +308,9 @@ async fn the_focused_panes_size_lease_survives_without_an_observer() {
         app.sched.mark_dirty(Instant::now());
         app.maybe_draw(&mut term, Instant::now()).unwrap();
     }
-    assert!(app.size_leases.contains_key("t1"));
-    assert!(app.size_leases.contains_key("t2"));
+    assert!(app.size_leases.is_empty());
+    assert_ne!(app.pane.allocated_size(), (80, 24));
+    assert_ne!(app.observers["t2"].allocated_size(), (80, 24));
 }
 
 /// A large (>256 KiB) cold history replay on the focused pane keeps a stale
@@ -341,7 +339,7 @@ async fn cold_history_replay_keeps_stale_observer_displayed_until_marker() {
     app.sync_observers();
 
     let mut cores = serve_all(&mut requests, &app, 2).await;
-    let active_core = cores.get_mut(&("t1".to_string(), false)).unwrap();
+    let active_core = cores.get_mut("t1").unwrap();
     // Drain Opened events until t1's active attach is Live.
     timeout(testcore::DEADLINE, async {
         while app.pane.status_label(Instant::now()).contains("attaching") {

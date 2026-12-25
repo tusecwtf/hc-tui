@@ -183,7 +183,7 @@ async fn cached_observer_shutdown_shares_one_deadline() {
 }
 
 #[tokio::test]
-async fn size_leases_stay_as_long_as_their_observer_is_cached() {
+async fn standby_sessions_keep_wire_and_size_as_long_as_cached() {
     let mut app = app_with_spaces(&[("t1", "work"), ("t2", "work"), ("t3", "other")]);
     app.open_attach = Arc::new(|_| Box::pin(std::future::pending()));
     app.pane = pane::Pane::new(app.pane_tx.clone(), app.open_attach.clone());
@@ -192,56 +192,50 @@ async fn size_leases_stay_as_long_as_their_observer_is_cached() {
     let mut draw = |app: &mut App, focus: &str, tick: u64| {
         app.focused = Some(focus.into());
         app.refresh_projection();
+        app.sync_target();
         app.sync_observers();
         let now = now + std::time::Duration::from_secs(tick);
         app.sched.mark_dirty(now);
         app.maybe_draw(&mut term, now).unwrap();
     };
     draw(&mut app, "t1", 0);
-    assert_eq!(app.size_leases.len(), 2);
-    let first = app.size_leases["t1"].generation();
-    let second = app.size_leases["t2"].generation();
+    assert!(
+        app.size_leases.is_empty(),
+        "tiled panes must not open duplicate SizeLease connections"
+    );
+    let first = app.pane.generation();
+    let second = app.observers["t2"].generation();
     draw(&mut app, "t2", 1);
-    assert_eq!(app.size_leases["t1"].generation(), first);
-    assert_eq!(app.size_leases["t2"].generation(), second);
-    // Off the tab the program keeps its size, so coming back resizes nothing.
+    assert_eq!(app.observers["t1"].generation(), first);
+    assert_eq!(app.pane.generation(), second);
+    // Off the tab the program keeps its persistent standby session, so coming
+    // back neither reconnects nor resizes.
     draw(&mut app, "t3", 2);
-    let leases = |app: &App| {
-        app.size_leases
-            .keys()
-            .map(String::to_owned)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(leases(&app), ["t1", "t2", "t3"]);
-    assert_eq!(app.size_leases["t1"].generation(), first);
-    assert_eq!(app.observers.len(), 3);
+    assert_eq!(app.observers["t1"].generation(), first);
+    assert_eq!(app.observers["t2"].generation(), second);
+    assert_eq!(app.pane.target(), Some("t3"));
 
-    // Once the pane falls out of the cache, its lease goes too.
+    // Once the pane falls out of the cache, its standby session goes too.
     app.observer_mru.retain(|id| id != "t1");
     app.observers.remove("t1");
     draw(&mut app, "t3", 3);
-    assert_eq!(leases(&app), ["t2", "t3"]);
+    assert!(!app.observers.contains_key("t1"));
+    assert!(app.observers.contains_key("t2"));
 }
 
-/// The real loop's order on a tab switch: `focus_pane` retargets the pane
-/// at once, the frame draws, and only then `sync_observers` opens the
-/// observer for the tab just left. The focused terminal had already
-/// dropped its own observer once its wire painted. On that first frame
-/// the old terminal is not shown, has no observer and is no longer the
-/// target, yet it is still in the observer LRU: its lease must hold, or
-/// the core falls back to the headless size and the program redraws on
-/// every switch.
+/// On a tab switch `focus_pane` retargets at once and demotes the outgoing
+/// pane directly into `app.observers` before the first frame draws, so the
+/// tab just left never loses its session or drops to headless size between
+/// `focus_pane` and `sync_observers`.
 #[tokio::test]
-async fn leaving_a_tab_keeps_the_lease_through_the_first_frame() {
+async fn leaving_a_tab_keeps_the_standby_session_through_the_first_frame() {
     let mut app = app_with_spaces(&[("t1", "work"), ("t3", "other")]);
     app.open_attach = Arc::new(|_| Box::pin(std::future::pending()));
     app.pane = pane::Pane::new(app.pane_tx.clone(), app.open_attach.clone());
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     app.focus_pane("t1".into());
     app.sync_observers();
-    // No core acknowledges layout writes here; settle them by hand.
     app.pending_actions = 0;
-    // After the focus change: it marks the frame dirty at the real now.
     let now = Instant::now();
     let draw = |app: &mut App, term: &mut Terminal<TestBackend>, tick: u64| {
         let now = now + std::time::Duration::from_secs(tick);
@@ -249,21 +243,21 @@ async fn leaving_a_tab_keeps_the_lease_through_the_first_frame() {
         app.maybe_draw(term, now).unwrap();
     };
     draw(&mut app, &mut term, 0);
-    let lease = app.size_leases["t1"].generation();
-    // What `pane_event` does once the focused wire has a fresh paint.
-    app.observers.remove("t1");
+    let t1_gen = app.pane.generation();
+    let t1_alloc = app.pane.allocated_size();
 
     app.focus_pane("t3".into());
     draw(&mut app, &mut term, 1);
     assert_eq!(
-        app.size_leases.get("t1").map(|l| l.generation()),
-        Some(lease),
-        "the lease of the tab just left must survive the switch's first frame"
+        app.observers.get("t1").map(pane::Pane::generation),
+        Some(t1_gen),
+        "the session of the tab just left must survive the switch's first frame"
     );
+    assert_eq!(app.observers["t1"].allocated_size(), t1_alloc);
 
     app.sync_observers();
     draw(&mut app, &mut term, 2);
-    assert_eq!(app.size_leases["t1"].generation(), lease);
+    assert_eq!(app.observers["t1"].generation(), t1_gen);
 }
 
 /// While the cached observer repaints for a new size, the attach that just
@@ -287,11 +281,10 @@ async fn a_repainting_observer_stays_on_screen_until_something_has_painted() {
     assert!(app.displayed_pane_mut("t1").unwrap().vt().is_some());
 }
 
-/// A switch writes the layout, so the newly shown pane is drawn while that
-/// write is in flight. A lease opened then has no size yet, attaches at the
-/// default 80x24 and, as the newest typing viewer, resizes the program.
+/// While a layout mutation is in flight (`pending_actions > 0`), tiled
+/// geometry waits to settle before allocating new dimensions onto panes.
 #[tokio::test]
-async fn a_new_size_lease_waits_until_the_layout_write_settles() {
+async fn tiled_geometry_waits_until_the_layout_write_settles() {
     let mut app = app_with_spaces(&[("t1", "work"), ("t2", "other")]);
     app.open_attach = Arc::new(|_| Box::pin(std::future::pending()));
     app.pane = pane::Pane::new(app.pane_tx.clone(), app.open_attach.clone());
@@ -304,22 +297,26 @@ async fn a_new_size_lease_waits_until_the_layout_write_settles() {
     };
     app.focused = Some("t1".into());
     app.refresh_projection();
-    app.sync_observers();
+    app.pane.want(Some(Spec {
+        terminal: "t1".into(),
+        role: Role::Active,
+    }));
 
     app.pending_actions = 1;
     draw(&mut app, &mut term, 0);
-    assert!(
-        !app.size_leases.contains_key("t1"),
-        "no lease may open before its size is known"
+    assert_eq!(
+        app.pane.allocated_size(),
+        (80, 24),
+        "no geometry update may land while a layout write is in flight"
     );
 
     app.pending_actions = 0;
     draw(&mut app, &mut term, 1);
-    assert_ne!(app.size_leases["t1"].allocated_size(), (80, 24));
+    assert_ne!(app.pane.allocated_size(), (80, 24));
 }
 
 #[tokio::test]
-async fn zoomed_tab_keeps_covered_pane_lease_at_its_last_allocation() {
+async fn zoomed_tab_keeps_covered_pane_standby_session_at_its_last_allocation() {
     let mut app = app_with_spaces(&[("t1", "work"), ("t2", "work")]);
     app.open_attach = Arc::new(|_| Box::pin(std::future::pending()));
     app.pane = pane::Pane::new(app.pane_tx.clone(), app.open_attach.clone());
@@ -357,9 +354,8 @@ async fn zoomed_tab_keeps_covered_pane_lease_at_its_last_allocation() {
         1,
     );
     draw(&mut app, &mut term, 0);
-    assert_eq!(app.size_leases.len(), 2);
-    let held = app.size_leases["t1"].allocated_size();
-    let zoomed_split = app.size_leases["t2"].allocated_size();
+    let held = app.pane.allocated_size();
+    let zoomed_split = app.observers["t2"].allocated_size();
 
     app.focused = Some("t2".into());
     doc(
@@ -370,9 +366,9 @@ async fn zoomed_tab_keeps_covered_pane_lease_at_its_last_allocation() {
     term.backend_mut().resize(80, 30);
     draw(&mut app, &mut term, 1);
 
-    assert!(app.size_leases.contains_key("t1"));
-    assert_eq!(app.size_leases["t1"].allocated_size(), held);
-    assert_ne!(app.size_leases["t2"].allocated_size(), zoomed_split);
+    assert!(app.observers.contains_key("t1"));
+    assert_eq!(app.observers["t1"].allocated_size(), held);
+    assert_ne!(app.pane.allocated_size(), zoomed_split);
 }
 
 #[tokio::test]

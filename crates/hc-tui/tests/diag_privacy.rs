@@ -72,7 +72,7 @@ async fn a_snapshot_of_a_run_with_fixture_secrets_holds_none_of_them() {
         let _session = loopcore::Session::connect(
             &mut subs,
             &mut attaches,
-            4,
+            2,
             json!({
                 "seq": 1,
                 "terminals": [
@@ -101,7 +101,7 @@ async fn a_snapshot_of_a_run_with_fixture_secrets_holds_none_of_them() {
     let panes: Vec<u64> = probe.panes.iter().map(|p| p.load(Relaxed)).collect();
     assert_eq!(
         panes,
-        vec![1, 1, 2, 0],
+        vec![1, 1, 0, 0],
         "the fixtures never reached the loop"
     );
 

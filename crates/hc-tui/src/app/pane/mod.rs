@@ -5,7 +5,10 @@
 //!
 //! Wire truths this encodes (see the attach docs in `hc-proto` and
 //! `docs/runtime.md`):
-//! - `observe` is fixed at attach time; a role change is a fresh attach.
+//! - `observe` is fixed at attach time; tiled panes attach once with
+//!   `observe: false` (`Role::Standby` <-> `Role::Active`) so focus switches
+//!   promote and demote in place without reattaching, while read-only previews
+//!   use `Role::Observe` (`observe: true`).
 //! - `resumed` marks passive attaches (wire recovery, shared-focus follows,
 //!   or `size_claim = "on-input"`) so they don't stamp fresh ownership
 //!   activity; a claiming local switch is `resumed: false`. Warm VT reuse
@@ -35,6 +38,7 @@ mod render_cache;
 mod repaint;
 mod resize_burst;
 mod resize_echo;
+mod role_transition;
 mod sizing;
 mod staging;
 mod tasks;
@@ -129,6 +133,10 @@ pub struct Pane {
     focus_changed_disconnected: bool,
     allocation_changed_disconnected: bool,
     incarnation: Option<(u64, Option<u32>)>,
+    /// Incarnation whose PTY size this pane owned prior to a transient wire
+    /// drop, so passive recovery keeps size authority when no foreign viewer
+    /// resized the terminal while disconnected.
+    owned_incarnation: Option<(u64, Option<u32>)>,
     inventory_incarnation: Option<(u64, Option<u32>)>,
     /// The target's grid in the latest inventory, which can trail the grid
     /// an attach reply reports.
@@ -168,6 +176,12 @@ pub struct Pane {
     /// `[advanced] attach_history_lines` — the scrollback a cold attach
     /// asks the core to replay. A warm attach asks for the screen only.
     attach_history: u64,
+    /// One-shot override for the next cold attach (`Some(0)` for Phase-1
+    /// fast-boot remote cold open).
+    next_attach_history: Option<u64>,
+    /// Marks a Phase-2 background full-history standby hydrator paired with a
+    /// `history: 0` Phase-1 remote active wire.
+    history_backfill: bool,
     /// `terminal.kitty_graphics` — whether the VT this pane builds stores
     /// images. Off, programs see a terminal without image support.
     kitty_graphics: bool,
@@ -222,6 +236,7 @@ impl Pane {
             focus_changed_disconnected: false,
             allocation_changed_disconnected: false,
             incarnation: None,
+            owned_incarnation: None,
             inventory_incarnation: None,
             inventory_grid: None,
             view_generation: None,
@@ -235,6 +250,8 @@ impl Pane {
             pacing: pacing::Pacing::default(),
             scrollback_bytes: crate::config::DEFAULT_SCROLLBACK_LIMIT_BYTES,
             attach_history: crate::config::DEFAULT_ATTACH_HISTORY_LINES,
+            next_attach_history: None,
+            history_backfill: false,
             kitty_graphics: false,
             sync_output: sync_output::SyncOutput::default(),
             resize_burst: resize_burst::ResizeBurst::default(),
@@ -293,6 +310,35 @@ impl Pane {
     /// asks the core for.
     pub(crate) fn set_attach_history(&mut self, lines: u64) {
         self.attach_history = lines;
+    }
+
+    /// Overrides `history` for the next cold `spawn` only (e.g. `Some(0)` for
+    /// 1-RTT Phase-1 remote cold open).
+    pub(crate) fn set_next_attach_history(&mut self, lines: Option<u64>) {
+        self.next_attach_history = lines;
+    }
+
+    /// Marks or clears Phase-2 background scrollback hydration status.
+    pub(crate) fn set_history_backfill(&mut self, enabled: bool) {
+        self.history_backfill = enabled;
+    }
+
+    pub(crate) fn is_history_backfill(&self) -> bool {
+        self.history_backfill
+    }
+
+    pub(crate) fn is_backfill_alive(&self) -> bool {
+        self.history_backfill && matches!(self.state, State::Opening { .. } | State::Live(_))
+    }
+
+    /// Gracefully retires an active or standby wire (`CLOSE` detach) when a
+    /// background full-history backfill wire seamlessly takes its place.
+    pub(crate) fn retire_for_replacement(&mut self) {
+        self.history_backfill = false;
+        self.next_attach_history = None;
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.teardown(true);
     }
 
     /// Whether this pane's VT stores images, for tests.

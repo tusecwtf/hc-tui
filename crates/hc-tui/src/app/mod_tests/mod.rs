@@ -99,6 +99,8 @@ mod waiting;
 mod waiting_layers;
 mod waiting_working;
 mod waiting_working_alerts;
+mod weak_network_resilience;
+mod weak_network_sessions;
 mod worker_fixture;
 mod worker_keep;
 mod worker_popup;

@@ -339,7 +339,7 @@ async fn off_tab_observer_output_and_closed_replies_do_not_trigger_redraws() {
         let mut session = loopcore::Session::connect(
             &mut subs,
             &mut attaches,
-            4,
+            2,
             serde_json::json!({
                 "seq": 1,
                 "terminals": [
@@ -354,7 +354,7 @@ async fn off_tab_observer_output_and_closed_replies_do_not_trigger_redraws() {
         assert!(baseline > 0, "the initial frame never drew");
         // Paint t2 once while it still shares the focused tab — a real
         // visible change, proving the wire works end to end.
-        let t2 = session.wire("t2", true);
+        let t2 = session.wire("t2", false);
         session.send_data(t2, b"\x1b[?9001lt2 line 1\r\n").await;
         let painted = loopcore::settled_draws(&counters).await;
         assert!(painted > baseline, "visible t2 output did not draw");

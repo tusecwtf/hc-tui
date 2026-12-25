@@ -21,7 +21,7 @@ pub(crate) const OFF_TAB_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 /// Replacement paint after `Output::Resize` bypasses pacing this long
 /// or until the `?9001` marker lands — a paced buffer must never stall
 /// the pane's bounded repaint wait.
-const REPAINT_BYPASS: Duration = Duration::from_millis(250);
+const REPAINT_BYPASS: Duration = Duration::from_millis(2500);
 
 /// The `?9001h/l` marker is 8 bytes: 7 trailing bytes of context
 /// bridge a marker split across DATA chunk boundaries.
@@ -38,7 +38,7 @@ const SIZE_LEASE_CREDIT_STEP: usize = hc_proto::frame::INITIAL_CREDIT as usize /
 /// each pass; `tx` carries the effective flag — off-tab AND painted —
 /// to the attach actor's forward loop.
 pub(super) struct Pacing {
-    off_tab: bool,
+    pub(super) off_tab: bool,
     tx: tokio::sync::watch::Sender<bool>,
 }
 

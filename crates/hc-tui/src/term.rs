@@ -53,6 +53,9 @@ pub struct TermGuard {
     /// `>4;2m`), `None` when the env probe said no — restore then
     /// skips `>4;0m` the way the reference does.
     modify_other_keys: Option<&'static str>,
+    /// Set when the host window/PTY closed (`SIGHUP` / `CTRL_CLOSE_EVENT`)
+    /// so `Drop` skips writing escape sequences into a dead stdout fd.
+    host_gone: bool,
     #[cfg(windows)]
     windows_modes: Option<WindowsConsoleModes>,
 }
@@ -211,7 +214,8 @@ impl WindowsConsoleModes {
             let mut mode = 0u32;
             if unsafe { GetConsoleMode(stdout_handle, &mut mode) } != 0 {
                 stdout_mode = Some(mode);
-                let desired = mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
+                let desired =
+                    mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
                 let _ = unsafe { SetConsoleMode(stdout_handle, desired) };
             }
         }
@@ -227,8 +231,10 @@ impl WindowsConsoleModes {
         use windows_sys::Win32::System::Console::{ENABLE_MOUSE_INPUT, SetConsoleMode};
         if let Some(mode) = self.stdin_mode.take() {
             let _ = unsafe { SetConsoleMode(self.stdin_handle, mode) };
-            WINDOWS_MOUSE_CAPTURE_ENABLED
-                .store((mode & ENABLE_MOUSE_INPUT) != 0, std::sync::atomic::Ordering::Release);
+            WINDOWS_MOUSE_CAPTURE_ENABLED.store(
+                (mode & ENABLE_MOUSE_INPUT) != 0,
+                std::sync::atomic::Ordering::Release,
+            );
         }
         if let Some(mode) = self.stdout_mode.take() {
             let _ = unsafe { SetConsoleMode(self.stdout_handle, mode) };
@@ -281,7 +287,9 @@ pub(crate) enum WindowsConsoleWriter {
 impl WindowsConsoleWriter {
     pub(crate) fn new() -> Self {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE};
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
+        };
         let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
         if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
             let mut mode = 0u32;
@@ -467,6 +475,7 @@ impl TermGuard {
                 erase,
                 scheme_reports: cfg!(not(windows)),
                 modify_other_keys: mok,
+                host_gone: false,
                 #[cfg(windows)]
                 windows_modes,
             }),
@@ -510,6 +519,12 @@ impl TermGuard {
     pub fn erase_byte(&self) -> Option<u8> {
         self.erase
     }
+
+    /// Marks the outer terminal window as already closed so `Drop` skips
+    /// writing escape sequences to stdout.
+    pub fn set_host_gone(&mut self) {
+        self.host_gone = true;
+    }
 }
 
 /// The host terminal's VERASE — must read the termios before raw
@@ -549,32 +564,36 @@ fn host_modify_other_keys_mode() -> Option<&'static str> {
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
-        // Restore the outer cursor first: visibility and the user's
-        // own shape, whatever the inner program asked for.
-        let _ = execute!(self.out, Show, SetCursorStyle::DefaultUserShape);
-        if self.modify_other_keys.is_some() {
-            let _ = self.out.write_all(MODIFY_OTHER_KEYS_OFF.as_bytes());
+        if !self.host_gone {
+            // Restore the outer cursor first: visibility and the user's
+            // own shape, whatever the inner program asked for.
+            let _ = execute!(self.out, Show, SetCursorStyle::DefaultUserShape);
+            if self.modify_other_keys.is_some() {
+                let _ = self.out.write_all(MODIFY_OTHER_KEYS_OFF.as_bytes());
+            }
+            #[cfg(not(windows))]
+            if self.keyboard {
+                let _ = execute!(self.out, PopKeyboardEnhancementFlags);
+            }
+            let _ = execute!(self.out, EnableLineWrap);
+            #[cfg(not(windows))]
+            {
+                let _ = execute!(self.out, DisableBracketedPaste, DisableFocusChange);
+                let _ = execute!(self.out, DisableMouseCapture);
+                let _ = crate::terminal_modes::clear_host_mouse_reporting(&mut self.out);
+            }
+            if self.scheme_reports {
+                let _ = self.out.write_all(SCHEME_REPORT_OFF.as_bytes());
+            }
+            let _ = execute!(self.out, LeaveAlternateScreen);
         }
-        #[cfg(not(windows))]
-        if self.keyboard {
-            let _ = execute!(self.out, PopKeyboardEnhancementFlags);
-        }
-        let _ = execute!(self.out, EnableLineWrap);
-        #[cfg(not(windows))]
-        {
-            let _ = execute!(self.out, DisableBracketedPaste, DisableFocusChange);
-            let _ = execute!(self.out, DisableMouseCapture);
-            let _ = crate::terminal_modes::clear_host_mouse_reporting(&mut self.out);
-        }
-        if self.scheme_reports {
-            let _ = self.out.write_all(SCHEME_REPORT_OFF.as_bytes());
-        }
-        let _ = execute!(self.out, LeaveAlternateScreen);
         #[cfg(windows)]
         if let Some(mut modes) = self.windows_modes.take() {
             modes.restore();
         }
         let _ = disable_raw_mode();
-        let _ = self.out.flush();
+        if !self.host_gone {
+            let _ = self.out.flush();
+        }
     }
 }

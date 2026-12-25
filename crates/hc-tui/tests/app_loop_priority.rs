@@ -164,7 +164,7 @@ async fn key_and_ui_events_precede_queued_host_replies_and_data_bursts() {
         loopcore::Session::connect(
             &mut subs,
             &mut attaches,
-            4,
+            2,
             serde_json::json!({
                 "seq": 1,
                 "terminals": [
@@ -193,7 +193,7 @@ async fn key_and_ui_events_precede_queued_host_replies_and_data_bursts() {
         .send_data(session.active_wire("t1"), b"\x1b[?9001lt1 ready\r\n")
         .await;
     settle(&mut run_fut, 4).await;
-    let t2_observe = session.wire("t2", true);
+    let t2_observe = session.wire("t2", false);
     for round in 0..12 {
         let start = writes.lock().unwrap().len();
         session.send_data(t2_observe, b"\x07").await;
@@ -277,7 +277,7 @@ async fn tracked_mouse_burst_skips_redraws_preserves_every_report_and_keeps_pane
         loopcore::Session::connect(
             &mut subs,
             &mut attaches,
-            2,
+            1,
             serde_json::json!({
                 "seq": 1,
                 "terminals": [loopcore::terminal_json("t1", "one", 1)],
