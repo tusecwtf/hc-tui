@@ -326,6 +326,7 @@ impl Pane {
             // A Down retry pending becomes Gone so the banner reflects
             // the authoritative reason.
             (State::Down { .. }, Some(reason)) => {
+                self.lazy_suspended = false;
                 self.discard_pending_incarnation();
                 self.state = State::Gone {
                     spec,

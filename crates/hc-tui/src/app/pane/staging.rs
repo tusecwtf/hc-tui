@@ -100,8 +100,10 @@ impl Pane {
         self.flush_pending();
         // Sustainably noisy off-tab remote standbys suspend lazily so
         // background output cannot saturate SSH mux bandwidth.
+        // Never suspend while this pane holds core size ownership.
         if role == Role::Standby
             && self.has_fresh_paint()
+            && matches!(&self.state, State::Live(live) if !live.size_owned)
             && self.pacing.note_off_tab_remote_bytes(bytes.len(), now)
             && let State::Live(live) = &self.state
         {

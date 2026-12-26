@@ -268,10 +268,13 @@ async fn noisy_off_tab_remote_standby_suspends_and_wakes_on_return() {
     });
     let (ev_tx, mut ev_rx) = mpsc::channel(64);
     let mut pane = Pane::new(ev_tx, open);
-    pane.want(Some(Spec {
-        terminal: "host-a/t9".into(),
-        role: Role::Standby,
-    }));
+    pane.want_with_intent(
+        Some(Spec {
+            terminal: "host-a/t9".into(),
+            role: Role::Standby,
+        }),
+        OpenIntent::PASSIVE,
+    );
     let (mut core, _) = timeout(T, reqs.recv()).await.unwrap().unwrap();
     core.serve_attach(testcore::attach_result(
         CH,
@@ -308,4 +311,64 @@ async fn noisy_off_tab_remote_standby_suspends_and_wakes_on_return() {
     assert!(matches!(pane.state, State::Opening { .. }));
     let (_core2, reopen) = timeout(T, reqs.recv()).await.unwrap().unwrap();
     assert!(reopen.resumed);
+}
+
+#[tokio::test]
+async fn owned_off_tab_remote_standby_never_lazy_suspends_and_gone_clears_suspend() {
+    let (accepted, mut reqs) = mpsc::channel(4);
+    let open: OpenAttach = Arc::new(move |params| {
+        let accepted = accepted.clone();
+        Box::pin(async move {
+            let (core, read, write) = testcore::pair(64 * 1024);
+            accepted.send((core, params.clone())).await.unwrap();
+            Attach::open(read, write, None, &params).await
+        })
+    });
+    let (ev_tx, mut ev_rx) = mpsc::channel(64);
+    let mut pane = Pane::new(ev_tx, open);
+    pane.want(Some(Spec {
+        terminal: "host-a/t10".into(),
+        role: Role::Standby,
+    }));
+    let (mut core, _) = timeout(T, reqs.recv()).await.unwrap().unwrap();
+    core.serve_attach(testcore::attach_result(
+        CH,
+        testcore::minimal_terminal(),
+        true,
+    ))
+    .await;
+    let t0 = Instant::now();
+    core.send_stream(CH, Kind::Data, b"ready\x1b[?9001l").await;
+    while !pane.has_fresh_paint() {
+        let ev = timeout(T, ev_rx.recv()).await.unwrap().unwrap();
+        pane.on_event(ev, t0);
+    }
+    pane.set_off_tab(true);
+    pane.pacing.off_tab_since = Some(t0);
+    pane.pacing.off_tab_remote_bytes = OFF_TAB_REMOTE_SUSPEND_BYTES;
+    pane.on_data(&[b'z'; 64], t0 + OFF_TAB_REMOTE_SUSPEND_AFTER);
+    assert!(!pane.lazy_suspended);
+    assert!(matches!(pane.state, State::Live(_)));
+
+    // Transport drop on a size-owned standby retries normally instead of lazy suspending.
+    pane.arm_down(
+        Spec {
+            terminal: "host-a/t10".into(),
+            role: Role::Standby,
+        },
+        "drop".into(),
+        0,
+        t0,
+    );
+    assert!(!pane.lazy_suspended);
+    assert!(matches!(pane.state, State::Down { .. }));
+
+    // Down (lazy_suspended) -> Gone clears lazy_suspended and never spawns on revisit.
+    pane.lazy_suspended = true;
+    pane.on_view(&hc_proto::watch::View::default());
+    assert!(matches!(pane.state, State::Gone { .. }));
+    assert!(!pane.lazy_suspended);
+    assert!(pane.promote_to_active((80, 24), OpenIntent::LOCAL, Some(true)));
+    assert!(matches!(pane.state, State::Gone { .. }));
+    assert!(reqs.try_recv().is_err());
 }

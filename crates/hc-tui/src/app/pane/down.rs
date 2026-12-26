@@ -71,13 +71,15 @@ impl Pane {
     /// Off-tab remote `Standby` panes defer recovery until revisited so a
     /// transport drop cannot trigger a `64 × history` reconnect storm.
     pub(super) fn arm_down(&mut self, spec: Spec, reason: String, attempts: u32, now: Instant) {
+        let size_owned = matches!(&self.state, State::Live(live) if live.size_owned)
+            || (self.owned_incarnation.is_some() && self.owned_incarnation == self.incarnation);
         if matches!(self.state, State::Live(_)) {
             self.discard_pending_incarnation();
         }
         // The wire is gone: it may have missed bytes, so its VT is no
         // longer current and no attach may continue it.
         self.wire_lost();
-        if self.pacing.off_tab && self.pacing.remote && spec.role == Role::Standby {
+        if !size_owned && self.pacing.off_tab && self.pacing.remote && spec.role == Role::Standby {
             self.lazy_suspended = true;
             self.state = State::Down {
                 spec,

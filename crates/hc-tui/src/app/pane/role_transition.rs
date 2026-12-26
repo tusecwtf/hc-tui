@@ -170,7 +170,7 @@ impl Pane {
                     self.focus_changed_disconnected = outer_focus.is_some();
                 }
             }
-            State::Down { spec, .. } | State::Gone { spec, .. } => {
+            State::Down { spec, .. } => {
                 spec.role = Role::Active;
                 self.allocation_changed_disconnected |= intent.size == SizeIntent::Claim;
                 if self.lazy_suspended {
@@ -178,6 +178,11 @@ impl Pane {
                     let spec = spec.clone();
                     self.spawn(spec, intent, 0);
                 }
+            }
+            State::Gone { spec, .. } => {
+                spec.role = Role::Active;
+                self.lazy_suspended = false;
+                self.allocation_changed_disconnected |= intent.size == SizeIntent::Claim;
             }
             State::Idle => return false,
         }
