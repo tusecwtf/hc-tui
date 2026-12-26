@@ -286,29 +286,23 @@ impl Pane {
                         .and_then(|old| {
                             crate::app::viewport_anchor::capture_anchor(old, self.incarnation, 0)
                         })
+                        .filter(|anchor| {
+                            matches!(
+                                anchor,
+                                crate::app::viewport_anchor::ViewportAnchor::Pinned { .. }
+                            )
+                        })
                         .or_else(|| self.saved_anchor.clone());
                     self.initial = initial;
                     self.render_cache = None;
+                    self.tracked_anchor = None;
                     self.vt = Some(vt);
                     self.vt_current = true;
-                    self.tracked_anchor = None;
-                    if let Some(anchor) = carry_anchor
-                        && matches!(
-                            anchor,
-                            crate::app::viewport_anchor::ViewportAnchor::Pinned { .. }
-                        )
-                        && crate::app::viewport_anchor::matches_incarnation(
-                            &anchor,
-                            self.incarnation,
-                        )
-                        && let Some(vt) = self.vt.as_mut()
+                    if let Some(
+                        anchor @ crate::app::viewport_anchor::ViewportAnchor::Pinned { .. },
+                    ) = carry_anchor
                     {
-                        let _ = crate::app::viewport_anchor::restore_anchor(vt, &anchor);
-                        self.tracked_anchor = vt
-                            .scrollbar()
-                            .filter(|b| b.total > b.len && b.offset + b.len < b.total)
-                            .and_then(|bar| vt.track_screen_point(0, bar.offset as u32).ok());
-                        self.saved_anchor = Some(anchor);
+                        self.apply_viewport_anchor(&anchor);
                     }
                 }
                 Some(Staging::Warm { bytes, .. }) => {

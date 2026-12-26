@@ -419,3 +419,6 @@ async fn dragging_over_the_sidebar_clamps_and_keeps_the_gesture() {
         "clamped single-cell selection copies \"h\"",
     );
 }
+
+#[path = "local_viewport.rs"]
+mod local_viewport;

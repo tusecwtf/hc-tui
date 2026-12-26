@@ -54,6 +54,10 @@ impl Pane {
         }
         if self.incarnation.is_some_and(|old| old != incarnation) {
             self.discard_pending_incarnation();
+            self.clear_viewport_anchor();
+            self.vt = None;
+            self.render_cache = None;
+            self.initial = None;
             self.owned_incarnation = None;
         }
         self.incarnation = Some(incarnation);

@@ -419,15 +419,7 @@ impl Pane {
     /// then draw the oldest lines while the tail keeps scrolling.
     /// A key into a fresh popup lands exactly there.
     pub(crate) fn reset_scroll(&mut self) -> bool {
-        self.mark_viewport_tail();
-        if self.spec().is_some_and(|spec| spec.role == Role::Active)
-            && let Some(vt) = self.vt.as_mut()
-        {
-            let before = vt.scrollbar();
-            vt.scroll_to_bottom();
-            return vt.scrollbar() != before;
-        }
-        false
+        self.spec().is_some_and(|spec| spec.role == Role::Active) && self.follow_live_tail()
     }
 
     pub(super) fn push_pending(&mut self, item: Pending) -> bool {

@@ -303,6 +303,7 @@ async fn escape_and_an_outside_press_close_the_menu() {
     let mut app = app_with_spaces(&[("t1", "work")]);
     pending(&mut app);
     app.hit_map.panes.push(PaneHit {
+        origin: (0, 0),
         rect: Rect::new(0, 0, 20, 10),
         inner_rect: Rect::new(0, 0, 20, 10),
         scrollbar_rect: None,
@@ -332,6 +333,7 @@ async fn the_passthrough_toggle_round_trips_through_the_menu() {
     app.focused = Some("t1".into());
     app.refresh_projection();
     app.hit_map.panes.push(PaneHit {
+        origin: (0, 0),
         rect: Rect::new(0, 0, 20, 10),
         inner_rect: Rect::new(0, 0, 20, 10),
         scrollbar_rect: None,

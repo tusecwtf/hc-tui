@@ -30,8 +30,10 @@ mod draw_terminal;
 #[path = "draw_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+use draw_terminal::draw_terminal_counted;
 pub(in crate::app) use draw_terminal::{draw_terminal, mark_wide_tail_slots};
-use draw_terminal::{draw_terminal_counted, mark_wide_tail_slots_skipping};
+use draw_terminal::{draw_terminal_region, mark_wide_tail_slots_skipping};
 
 /// What the frame wants the outer cursor to look like: a real
 /// position inside `inner` (suppressed for overlays/observe) and the
@@ -230,13 +232,16 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
     let mut graphics_frame = Vec::new();
     let mut occlusion = crate::kitty_graphics::Occlusion::default();
     for info in &pane_infos {
-        let Some((content, track, scroll)) = app
-            .displayed_pane(&info.id)
-            .map(|pane| inner_for(pane, info, scrollbars))
-        else {
+        let Some((content, track, viewport)) = app.displayed_pane_mut(&info.id).map(|pane| {
+            let tile = crate::chrome::panes::pane_inner_rect(info.rect, info.borders);
+            pane.sync_viewport_pin(tile.height);
+            inner_for(pane, info, scrollbars)
+        }) else {
             continue;
         };
+        let scroll = viewport.scroll;
         let hit = crate::chrome::render::PaneHit {
+            origin: viewport.origin,
             rect: info.rect,
             inner_rect: content,
             scrollbar_rect: track,
@@ -252,7 +257,7 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
             continue;
         };
         let (wish, cells_read, used_cache) =
-            draw_terminal_counted(pane, content, buf, now, suppressed);
+            draw_terminal_region(pane, content, buf, now, suppressed, hit.origin);
         probe.cells_painted.fetch_add(cells_read, Ordering::Relaxed);
         if show_images && let Some(vt) = pane.vt_ref() {
             crate::kitty_graphics::collect(
@@ -261,6 +266,7 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
                 content,
                 vt,
                 pane.cached_virtual_placeholders(),
+                hit.origin,
             );
         }
         if used_cache {
@@ -278,12 +284,18 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
             .filter(|h| h.pane_id == info.id && !h.spans.is_empty())
         {
             for &(ry, c0, c1) in &hover.spans {
-                if ry >= content.height {
+                let Some(row) = ry
+                    .checked_sub(hit.origin.1)
+                    .filter(|&row| row < content.height)
+                else {
                     continue;
-                }
-                let y = content.y + ry;
-                let end = c1.min(content.width.saturating_sub(1));
-                for cx in c0..=end {
+                };
+                let Some(end) = c1.checked_sub(hit.origin.0) else {
+                    continue;
+                };
+                let y = content.y + row;
+                let end = end.min(content.width.saturating_sub(1));
+                for cx in c0.saturating_sub(hit.origin.0)..=end {
                     let x = content.x + cx;
                     if let Some(cell) = buf.cell_mut((x, y)) {
                         cell.modifier |= Modifier::UNDERLINED;

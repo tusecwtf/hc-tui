@@ -213,6 +213,7 @@ impl Pane {
             && matches!(self.state, State::Live(_) | State::Opening { .. })
         {
             self.teardown(false);
+            self.clear_viewport_anchor();
             self.vt = None;
             self.vt_current = false;
             self.render_cache = None;

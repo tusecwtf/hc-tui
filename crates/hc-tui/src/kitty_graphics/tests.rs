@@ -436,7 +436,7 @@ fn anonymous_and_explicit_placements_of_one_image_all_reach_the_host() {
     vt.feed(b"\x1b[5;1H\x1b_Ga=p,i=7,c=4,r=2,q=2\x1b\\");
     vt.feed(b"\x1b[9;1H\x1b_Ga=p,i=7,p=1,c=4,r=2,q=2\x1b\\");
     let mut frame = Vec::new();
-    super::collect(&mut frame, "p1", AREA, &vt, &[]);
+    super::collect(&mut frame, "p1", AREA, &vt, &[], (0, 0));
     assert_eq!(frame.len(), 3);
     assert!(
         frame.iter().any(|w| w.duplicate > 0),

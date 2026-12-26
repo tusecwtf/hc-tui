@@ -36,6 +36,17 @@ pub(super) fn draw_terminal_counted(
     now: Instant,
     suppressed: bool,
 ) -> (CursorWish, u64, bool) {
+    draw_terminal_region(pane, inner, buf, now, suppressed, (0, 0))
+}
+
+pub(super) fn draw_terminal_region(
+    pane: &mut super::super::pane::Pane,
+    inner: Rect,
+    buf: &mut Buffer,
+    now: Instant,
+    suppressed: bool,
+    origin: (u16, u16),
+) -> (CursorWish, u64, bool) {
     let no_cursor = CursorWish {
         pos: None,
         anchor: None,
@@ -62,7 +73,12 @@ pub(super) fn draw_terminal_counted(
     let Ok(grid) = vt.size() else {
         return (no_cursor, 0, false);
     };
-    let view = Rect::new(0, 0, inner.width.min(grid.0), inner.height.min(grid.1));
+    let view = Rect::new(
+        origin.0,
+        origin.1,
+        inner.width.min(grid.0.saturating_sub(origin.0)),
+        inner.height.min(grid.1.saturating_sub(origin.1)),
+    );
     let source = cache
         .as_ref()
         .filter(|c| c.vt_id == vt.id() && c.paint == paint && c.covers(view, grid))
@@ -125,7 +141,11 @@ pub(super) fn draw_terminal_counted(
     let (settled_pos, settled_vis) = if suppressed {
         (None, false)
     } else {
-        pane.settle_cursor(frame.cursor.position, frame.cursor.visible, now)
+        let position = frame.cursor.position.and_then(|(x, y)| {
+            let pos = (x.checked_sub(origin.0)?, y.checked_sub(origin.1)?);
+            (pos.0 < view.width && pos.1 < view.height).then_some(pos)
+        });
+        pane.settle_cursor(position, frame.cursor.visible, now)
     };
     let pos = if !suppressed && settled_vis {
         settled_pos.filter(|(cx, cy)| *cx < inner.width && *cy < inner.height)

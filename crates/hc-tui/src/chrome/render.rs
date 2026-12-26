@@ -42,11 +42,24 @@ pub(crate) enum ClientMobileTarget {
 
 #[derive(Clone)]
 pub(crate) struct PaneHit {
+    /// Offset from the active VT viewport to the first drawn cell.
+    pub origin: (u16, u16),
     pub rect: Rect,
     pub inner_rect: Rect,
     pub scrollbar_rect: Option<Rect>,
     pub scroll: Option<ScrollMetrics>,
     pub pane_id: String,
+}
+
+impl PaneHit {
+    pub(crate) fn vt_cell(&self, col: u16, row: u16) -> (u16, u16) {
+        (
+            col.saturating_sub(self.inner_rect.x)
+                .saturating_add(self.origin.0),
+            row.saturating_sub(self.inner_rect.y)
+                .saturating_add(self.origin.1),
+        )
+    }
 }
 
 #[derive(Clone)]

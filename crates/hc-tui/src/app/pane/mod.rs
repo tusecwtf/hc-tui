@@ -43,11 +43,13 @@ mod role_transition;
 mod sizing;
 mod staging;
 mod tasks;
+mod viewport;
 mod warm_images;
 
 pub(crate) use render_cache::PaneRenderCache;
 #[allow(unused_imports)]
 pub use tasks::attach_task;
+pub(crate) use viewport::Viewport;
 
 use std::collections::VecDeque;
 use std::sync::Arc;

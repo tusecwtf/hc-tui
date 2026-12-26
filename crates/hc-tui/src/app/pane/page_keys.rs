@@ -71,12 +71,10 @@ impl Pane {
             hc_vt::Key::PageDown => 1,
             _ => return false,
         };
-        let Some(vt) = self.vt.as_mut() else {
+        let Some(metrics) = self.viewport(self.allocated.1).scroll else {
             return false;
         };
-        let rows = vt.size().map(|(_, rows)| rows).unwrap_or(1).max(1) as isize;
-        vt.scroll_delta(direction * rows);
-        self.record_viewport_anchor();
+        self.scroll_view_by(direction * metrics.viewport_rows as isize, self.allocated.1);
         true
     }
 }

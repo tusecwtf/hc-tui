@@ -84,8 +84,15 @@ pub(crate) fn collect(
     area: Rect,
     vt: &hc_vt::Vt,
     virtual_rows: &[Vec<VirtualPlaceholderCell>],
+    origin: (u16, u16),
 ) {
     let mut placements = vt.kitty_placements().unwrap_or_default();
+    // Direct placements use VT coordinates. Placeholder rows already came
+    // from the projected cell region, so they need no further translation.
+    for p in &mut placements {
+        p.col = p.col.saturating_sub(i32::from(origin.0));
+        p.row = p.row.saturating_sub(i32::from(origin.1));
+    }
     virtual_placeholders::collect_virtual_placements(&mut placements, vt, area, virtual_rows);
     if placements.is_empty() {
         return;

@@ -97,20 +97,15 @@ impl App {
         let cursor = self
             .displayed_pane_mut(&pane_id)
             .and_then(|pane| pane.vt())
-            .and_then(|vt| vt.frame(0).ok())
-            .and_then(|frame| {
-                let cursor = frame.cursor;
-                (cursor.visible
-                    && cursor.position.is_some_and(|(x, y)| {
-                        x < hit.inner_rect.width && y < hit.inner_rect.height
-                    }))
-                .then(|| {
-                    let (x, y) = cursor.position.unwrap_or_default();
-                    PaneTextPoint {
-                        row: viewport_top.saturating_add(u32::from(y)),
+            .and_then(|vt| vt.viewport_frame(0, 0, false, |_| true).ok())
+            .and_then(|(frame, _)| {
+                let (x, y) = frame.cursor.position?;
+                let row = y.checked_sub(hit.origin.1)?;
+                (frame.cursor.visible && x < hit.inner_rect.width && row < hit.inner_rect.height)
+                    .then_some(PaneTextPoint {
+                        row: viewport_top.saturating_add(u32::from(row)),
                         col: x,
-                    }
-                })
+                    })
             })
             .unwrap_or(PaneTextPoint {
                 row: viewport_top

@@ -20,6 +20,7 @@ fn source_mouse_bytes_cover_formats_gestures_modifiers_and_wheels() {
     ] {
         let fixture: serde_json::Value = serde_json::from_str(text).unwrap();
         let hit = PaneHit {
+            origin: (0, 0),
             rect: ratatui::layout::Rect::new(26, 1, 94, 39),
             inner_rect: ratatui::layout::Rect::new(26, 1, 93, 39),
             scrollbar_rect: None,

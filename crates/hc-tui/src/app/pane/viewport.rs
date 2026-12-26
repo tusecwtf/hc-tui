@@ -1,0 +1,125 @@
+//! A tile is a window into the program's grid. The VT always parses at
+//! the program width and height, even when this display is smaller.
+use super::*;
+use crate::app::viewport_anchor;
+use crate::chrome::scroll::ScrollMetrics;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Viewport {
+    /// The first displayed cell in VT viewport coordinates.
+    pub origin: (u16, u16),
+    /// Selection, copy mode and scrollbars use absolute screen-buffer rows.
+    pub scroll: Option<ScrollMetrics>,
+}
+
+impl Pane {
+    /// A short viewer can scroll through the lower part of the active grid
+    /// before it reaches Ghostty's scrollback. Only the live tail follows
+    /// the program cursor. Explicit pins always take precedence.
+    pub(crate) fn viewport(&self, height: u16) -> Viewport {
+        let Some(vt) = self.vt_ref() else {
+            return Viewport::default();
+        };
+        let Some(bar) = vt.scrollbar() else {
+            return Viewport::default();
+        };
+        let native_max = bar.total.saturating_sub(bar.len);
+        let rows = bar.len.min(u64::from(height.max(1)));
+        let extra = bar.len.saturating_sub(rows);
+        let top = if extra == 0 || bar.offset < native_max {
+            0
+        } else if let Some((_, row)) = self
+            .tracked_anchor
+            .as_ref()
+            .and_then(hc_vt::TrackedRow::screen_point)
+        {
+            u64::from(row).saturating_sub(bar.offset).min(extra)
+        } else {
+            let y = vt.active_cursor().map_or(0, |(_, y)| u64::from(y));
+            (y + 1).saturating_sub(rows).min(extra)
+        };
+        let maximum = bar.total.saturating_sub(rows);
+        Viewport {
+            origin: (0, top as u16),
+            scroll: Some(ScrollMetrics {
+                offset_from_bottom: maximum.saturating_sub(bar.offset + top) as usize,
+                max_offset_from_bottom: maximum as usize,
+                viewport_rows: rows as usize,
+            }),
+        }
+    }
+
+    /// A line pinned inside the active grid can move into history while the
+    /// program runs. Transfer the pin to Ghostty once it is reachable there.
+    pub(crate) fn sync_viewport_pin(&mut self, height: u16) {
+        if let Some((_, row)) = self
+            .tracked_anchor
+            .as_ref()
+            .and_then(hc_vt::TrackedRow::screen_point)
+            && let Some(vt) = self.vt.as_mut()
+            && let Some(bar) = vt.scrollbar()
+            && bar.len > u64::from(height)
+            && bar.offset == bar.total.saturating_sub(bar.len)
+            && u64::from(row) < bar.offset
+        {
+            vt.scroll_to_row(row as usize);
+        }
+    }
+
+    pub(crate) fn follow_live_tail(&mut self) -> bool {
+        let height = self.allocated.1;
+        let before = self.viewport(height).scroll;
+        self.mark_viewport_tail();
+        if let Some(vt) = self.vt.as_mut() {
+            vt.scroll_to_bottom();
+        }
+        self.viewport(height).scroll != before
+    }
+
+    pub(crate) fn scroll_view_by(&mut self, delta: isize, height: u16) -> bool {
+        let Some(before) = self.viewport(height).scroll else {
+            return false;
+        };
+        let next = before
+            .offset_from_bottom
+            .saturating_add_signed(delta.saturating_neg())
+            .min(before.max_offset_from_bottom);
+        if next == before.offset_from_bottom {
+            return false;
+        }
+        self.scroll_view_to(next, height);
+        self.viewport(height).scroll != Some(before)
+    }
+
+    pub(crate) fn scroll_view_to(&mut self, offset: usize, height: u16) {
+        let Some(vt) = self.vt.as_mut() else {
+            return;
+        };
+        let Some(bar) = vt.scrollbar() else {
+            return;
+        };
+        let rows = (bar.len as usize).min(usize::from(height.max(1)));
+        let maximum = (bar.total as usize).saturating_sub(rows);
+        let target = maximum.saturating_sub(offset);
+        if offset == 0 || maximum == 0 {
+            vt.scroll_to_bottom();
+            self.mark_viewport_tail();
+        } else if target < bar.total.saturating_sub(bar.len) as usize {
+            vt.scroll_to_row(target);
+            self.record_viewport_anchor();
+        } else {
+            // The native viewport is already at the bottom. Keep the
+            // requested row stable as new output pushes it into history.
+            vt.scroll_to_bottom();
+            self.tracked_anchor = vt.track_screen_point(0, target as u32).ok();
+            self.saved_anchor = viewport_anchor::capture_row_anchor(
+                vt,
+                target,
+                bar.total as usize,
+                rows,
+                self.incarnation,
+                anchor::now_epoch_ms(),
+            );
+        }
+    }
+}

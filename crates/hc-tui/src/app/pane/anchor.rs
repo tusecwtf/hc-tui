@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::*;
 use crate::app::viewport_anchor::{self, ViewportAnchor};
 
-fn now_epoch_ms() -> u64 {
+pub(super) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
@@ -79,6 +79,19 @@ impl Pane {
             self.saved_anchor = Some(anchor.clone());
             return false;
         };
+        // A short local view can pin a row inside the active native grid,
+        // even with no native scrollback. Ghostty alone cannot express it.
+        let height = self.allocated.1.max(1);
+        if matches!(anchor, ViewportAnchor::Pinned { .. })
+            && let Some(bar) = vt.scrollbar()
+            && bar.len > u64::from(height)
+            && let Some(row) = viewport_anchor::resolve_anchor_row(vt, anchor)
+        {
+            let maximum = (bar.total as usize).saturating_sub(usize::from(height));
+            self.scroll_view_to(maximum.saturating_sub(row), height);
+            self.saved_anchor = Some(anchor.clone());
+            return true;
+        }
         let applied = viewport_anchor::restore_anchor(vt, anchor);
         if applied {
             self.render_cache = None;

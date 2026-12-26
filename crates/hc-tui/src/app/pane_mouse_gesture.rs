@@ -200,12 +200,8 @@ impl App {
                 .displayed_pane(&hit.pane_id)
                 .and_then(|p| p.vt_ref())
                 .and_then(|vt| {
-                    self.resolve_pane_link_at(
-                        &hit.pane_id,
-                        vt,
-                        mouse.col.saturating_sub(hit.inner_rect.x),
-                        mouse.row.saturating_sub(hit.inner_rect.y),
-                    )
+                    let (col, row) = hit.vt_cell(mouse.col, mouse.row);
+                    self.resolve_pane_link_at(&hit.pane_id, vt, col, row)
                 })
         {
             match link {
@@ -221,12 +217,8 @@ impl App {
                 .displayed_pane(&hit.pane_id)
                 .and_then(|p| p.vt_ref())
                 .and_then(|vt| {
-                    self.resolve_pane_link_at(
-                        &hit.pane_id,
-                        vt,
-                        mouse.col.saturating_sub(hit.inner_rect.x),
-                        mouse.row.saturating_sub(hit.inner_rect.y),
-                    )
+                    let (col, row) = hit.vt_cell(mouse.col, mouse.row);
+                    self.resolve_pane_link_at(&hit.pane_id, vt, col, row)
                 })
         {
             match link {
@@ -339,12 +331,8 @@ impl App {
                     };
                     if delta != 0
                         && let Some(pane) = self.displayed_pane_mut(&hit.pane_id)
-                        && let Some(vt) = pane.vt()
                     {
-                        let before = vt.scrollbar();
-                        vt.scroll_delta(delta);
-                        changed |= vt.scrollbar() != before;
-                        pane.record_viewport_anchor();
+                        changed |= pane.scroll_view_by(delta, hit.inner_rect.height);
                         if changed {
                             self.note_viewport_local_interaction(
                                 &hit.pane_id,
@@ -391,12 +379,8 @@ impl App {
                     };
                     if delta != 0
                         && let Some(pane) = self.displayed_pane_mut(&hit.pane_id)
-                        && let Some(vt) = pane.vt()
                     {
-                        let before = vt.scrollbar();
-                        vt.scroll_delta(delta);
-                        changed |= vt.scrollbar() != before;
-                        pane.record_viewport_anchor();
+                        changed |= pane.scroll_view_by(delta, hit.inner_rect.height);
                         if changed {
                             self.note_viewport_local_interaction(
                                 &hit.pane_id,

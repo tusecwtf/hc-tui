@@ -260,12 +260,9 @@ impl App {
             .find(|hit| hit.inner_rect.contains(Position::new(mouse.col, mouse.row)))
             .and_then(|hit| {
                 let vt = self.displayed_pane(&hit.pane_id)?.vt_ref()?;
-                let (resolved, spans) = self.resolve_pane_link_spans_at(
-                    &hit.pane_id,
-                    vt,
-                    mouse.col.saturating_sub(hit.inner_rect.x),
-                    mouse.row.saturating_sub(hit.inner_rect.y),
-                )?;
+                let (col, row) = hit.vt_cell(mouse.col, mouse.row);
+                let (resolved, spans) =
+                    self.resolve_pane_link_spans_at(&hit.pane_id, vt, col, row)?;
                 Some(match resolved {
                     ResolvedLink::Web(url) => LinkHover {
                         pane_id: hit.pane_id.clone(),

@@ -103,27 +103,20 @@ pub(super) fn inner_for(
     pane: &pane::Pane,
     info: &PaneInfo,
     scrollbars: bool,
-) -> (
-    Rect,
-    Option<Rect>,
-    Option<crate::chrome::scroll::ScrollMetrics>,
-) {
+) -> (Rect, Option<Rect>, pane::Viewport) {
     let inner = crate::chrome::panes::pane_inner_rect(info.rect, info.borders);
-    let scroll = pane.vt_ref().and_then(|vt| vt.scrollbar()).map(|state| {
-        let maximum = state.total.saturating_sub(state.len) as usize;
-        crate::chrome::scroll::ScrollMetrics {
-            offset_from_bottom: maximum.saturating_sub(state.offset as usize),
-            max_offset_from_bottom: maximum,
-            viewport_rows: state.len as usize,
-        }
-    });
+    let viewport = pane.viewport(inner.height);
     let alternate = pane
         .vt_ref()
         .and_then(|vt| vt.alt_screen().ok())
         .unwrap_or(false);
-    let (inner, track) =
-        crate::chrome::panes::stable_scrollbar_gutter(inner, scrollbars, alternate, scroll);
-    (inner, track, scroll)
+    let (inner, track) = crate::chrome::panes::stable_scrollbar_gutter(
+        inner,
+        scrollbars,
+        alternate,
+        viewport.scroll,
+    );
+    (inner, track, viewport)
 }
 
 pub(crate) fn pane_inner(app: &mut App, cols: u16, rows: u16) -> Rect {

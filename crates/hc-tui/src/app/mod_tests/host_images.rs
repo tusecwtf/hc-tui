@@ -23,6 +23,7 @@ fn app_with_host_image() -> (App, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
         ratatui::layout::Rect::new(0, 0, 80, 24),
         &vt,
         &[],
+        (0, 0),
     );
     app.graphics
         .encode(&frame, &mut |want| vt.kitty_image(want.image.id));

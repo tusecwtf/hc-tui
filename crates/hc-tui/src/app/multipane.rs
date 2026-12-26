@@ -88,13 +88,7 @@ impl App {
             let Some(pane) = self.displayed_pane_mut(&id) else {
                 return false;
             };
-            pane.mark_viewport_tail();
-            let Some(vt) = pane.vt() else {
-                return false;
-            };
-            let before = vt.scrollbar();
-            vt.scroll_to_bottom();
-            vt.scrollbar() != before
+            pane.follow_live_tail()
         };
         self.note_viewport_local_interaction(&id, scrolled, Instant::now());
         scrolled

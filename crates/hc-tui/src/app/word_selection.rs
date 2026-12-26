@@ -266,6 +266,7 @@ mod tests {
         app.observers.insert("t1".into(), pane);
         app.focused = Some("t1".into());
         let hit = PaneHit {
+            origin: (0, 0),
             rect: Rect::new(0, 0, 12, 6),
             inner_rect: Rect::new(0, 0, 12, 6),
             scrollbar_rect: None,

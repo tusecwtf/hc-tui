@@ -956,6 +956,7 @@ impl App {
         let popup_terminal = popup.terminal.clone();
         let scroll = popup.pane.vt_ref().and_then(vt_scroll_metrics);
         self.hit_map.popup = Some(crate::chrome::render::PaneHit {
+            origin: (0, 0),
             rect: geometry.outer,
             inner_rect: if persistent { surface } else { inner },
             scrollbar_rect: None,
