@@ -53,14 +53,67 @@ impl App {
             resolved
         };
 
-        #[cfg(target_os = "macos")]
-        let launcher = "open";
-        #[cfg(not(target_os = "macos"))]
-        let launcher = "xdg-open";
-
-        let argv = vec![launcher.to_owned(), target_path];
-        if let Err(err) = (self.open_external)(&argv) {
-            self.show_notice("Open browser failed", &err);
+        #[cfg(windows)]
+        {
+            if let Err(err) = open_path_shell_execute(&target_path) {
+                self.show_notice("Open browser failed", &err);
+            }
+            return;
         }
+        #[cfg(not(windows))]
+        {
+            #[cfg(target_os = "macos")]
+            let launcher = "open";
+            #[cfg(not(target_os = "macos"))]
+            let launcher = "xdg-open";
+
+            let argv = vec![launcher.to_owned(), target_path];
+            if let Err(err) = (self.open_external)(&argv) {
+                self.show_notice("Open browser failed", &err);
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn encode_shell_execute_target(path: &str) -> Result<Vec<u16>, String> {
+    if path.is_empty() || path.contains('\0') {
+        return Err("unsupported HTML preview path".to_owned());
+    }
+    Ok(path.encode_utf16().chain(std::iter::once(0)).collect())
+}
+
+#[cfg(windows)]
+fn open_path_shell_execute(path: &str) -> Result<(), String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let target = encode_shell_execute_target(path)?;
+    let status = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            1, // SW_SHOWNORMAL
+        )
+    } as isize;
+    if status <= 32 {
+        return Err(format!("ShellExecuteW failed ({status})"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_shell_execute_target;
+
+    #[test]
+    fn encodes_valid_preview_path_and_rejects_empty_or_nul() {
+        let wide = encode_shell_execute_target("C:\\Users\\alice\\preview.html").unwrap();
+        assert_eq!(wide.last(), Some(&0));
+        assert!(encode_shell_execute_target("").is_err());
+        assert!(encode_shell_execute_target("bad\0path.html").is_err());
     }
 }
