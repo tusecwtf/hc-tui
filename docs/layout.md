@@ -7,13 +7,16 @@ Floating terminals retain their space/tab membership and are tiled in the TUI.
 Raw length-prefixed identities keep display truncation and punctuation out of
 identity. Remote addresses and document keys retain their machine qualification.
 
-Only the connected core's `hc-tui` document is written. Schema 1 stores terminal
-address trees, focus/previous focus, zoom, tab names/order, active tabs, closed
-incarnations and adoption agreements. Unknown document/tab fields survive
-writes; unsupported schemas and unknown tree fields block mutations. Inventory
-and foreign structure remain authoritative for membership. Missing members join
-saved trees, stale/cross-tab members are pruned for display, and closed records
-suppress the matching inventory incarnation.
+Each machine's owning core stores its own `hc-tui` document: `hc-tui` writes the
+connected core's document for local terminals and syncs remote terminals to
+their owner machine's `hc-tui` document, translating between viewer-scoped
+(`<len>:<machine>/<local>`) and owner-local (`0:/<local>`) layout keys. Schema 1
+stores terminal address trees, focus/previous focus, zoom, tab names/order,
+active tabs, closed incarnations and adoption agreements. Unknown document/tab
+fields survive writes; unsupported schemas and unknown tree fields block
+mutations. Inventory and foreign structure remain authoritative for membership.
+Missing members join saved trees, stale/cross-tab members are pruned for
+display, and closed records suppress the matching inventory incarnation.
 
 Each edit reads the latest document and uses versioned `doc.set`. Explicit CAS
 conflicts reread and reapply the intention, up to eight attempts. Concurrent
@@ -25,6 +28,22 @@ the remaining topology must still match before the drag writes. Live terminals
 and failed lookups that do not confirm absence are kept. A confirmed write is
 retained over older watcher publications and fenced to the core ID.
 Shared focus follows subsequent document publications without echo writes.
+
+**Cross-client viewport sync (`hc-tui-viewport`, hc-tui only).** With
+`[ui] viewport_sync = true` (default), each machine's `hc-tui-viewport` document
+(`schema: 1`, `entries` keyed by local terminal ID, capped at the 64 newest
+entries) stores width-independent `ViewportAnchor` values: either `Tail` or
+`Pinned` (`center_ratio`, 64-bit FNV-1a `logical_line_hash`,
+`logical_line_prefix`, `char_offset_in_line`, `neighbor_hashes`, `incarnation`,
+and `updated_ms`). Local scroll, page, and copy-mode changes debounce for
+500 ms and merge via 1-RTT cached CAS (retrying once on conflict, keeping the
+newer `updated_ms`); alternate-screen panes and unchanged live tails skip
+redundant writes. Other viewers ignore mismatched incarnations and passively
+reposition without claiming PTY size ownership or emitting `RESIZE`. Local
+interaction latches the pane against remote overwrites until the viewer returns
+to live tail and remains idle for 5 seconds (`VIEWPORT_LATCH_IDLE_RELEASE`),
+allowing a newer remote `Pinned` anchor to release the latch. Cross-client
+`workspace_order` synchronization is pending and not yet implemented.
 
 **External focus requests (hc-tui only).** A program in the session can move
 focus by writing a `schema: 1` request with a new, non-empty string `id` to the
@@ -76,11 +95,13 @@ agreed by CAS before promotion. Concurrent clients reuse that agreement;
 old layout keys redirect to the adopted identities. Names and existing label
 fields are preserved. The foreign `herdr-app` document is never rewritten by
 default; when `[experimental] register_herdr_app_terminals = true` (hc-tui only,
-default `false`), newly created workspaces and single-terminal tabs are also
-surgically registered in the target machine's `herdr-app` document via CAS
-`doc.set`, preserving all unknown fields and leaving splits, renames, and
-temporary panes untouched.
-Placement and method/schema compatibility are checked before spawning.
+default `false`), `hc-tui` runs background surgical CAS `doc.set` reconciliation
+(with 1 s–60 s failure backoff and 1-RTT cached CAS) across pre-existing and
+live spaces, tabs, splits (preserving `row`/`col` orientation and relative
+weights), custom renames, and closed terminals while preserving unknown fields.
+For auto-adopted spaces whose `custom_label` is `false`, legacy automatically
+populated names self-heal back to `""` so `herdr-app` follows the live folder
+name. Placement and method/schema compatibility are checked before spawning.
 
 The [default workspace](parity.md) of an empty core is created by one client.
 It first writes a `default_workspace` claim to the document by CAS, then lists
