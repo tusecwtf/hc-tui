@@ -286,6 +286,7 @@ impl App {
             return;
         }
         let mut pane = self.new_pane();
+        pane.set_kitty_graphics(self.host_graphics_enabled());
         let area = self.popup_geometry_area(false);
         if let Some(geometry) = resolve_popup_geometry(pending.width, pending.height, area) {
             popup_fit(&mut pane, geometry);
@@ -887,9 +888,11 @@ impl App {
                 dim_backdrop(buf, &self.shell.palette, backdrop, None);
             }
         }
-        // Popup terminals never draw images, so the frame is a plain
-        // cover — no content scope (`cover_popup_start`) applies.
-        crate::chrome::popup_frame::cover_popup(
+        // Derived from herdr src/client/shell/graphics.rs (Apache-2.0).
+        // Match `Visibility::Popup`: start a content scope so the popup's own
+        // Kitty graphics ignore earlier covers (while later overlays still crop
+        // them) and replace main-pane placements with the popup's placements.
+        crate::chrome::popup_frame::cover_popup_start(
             occlusion,
             geometry.outer,
             geometry_area,
@@ -929,9 +932,11 @@ impl App {
                 .style(Style::default().bg(ov_bg))
                 .title(title)
         };
+        let show_images = self.host_graphics_enabled();
         let Some(popup) = self.popup.as_mut() else {
             return;
         };
+        popup.pane.set_kitty_graphics(show_images);
         let inner = block.inner(geometry.frame);
         block.render(geometry.frame, buf);
         // The attach's cells are `terminal_cols` wide — one column
@@ -955,6 +960,25 @@ impl App {
         }
         let popup_terminal = popup.terminal.clone();
         let scroll = popup.pane.vt_ref().and_then(vt_scroll_metrics);
+        let popup_graphics = if show_images {
+            let mut wanted = Vec::new();
+            if let Some(vt) = popup.pane.vt_ref() {
+                crate::kitty_graphics::collect(
+                    &mut wanted,
+                    &popup_terminal,
+                    surface,
+                    vt,
+                    popup.pane.cached_virtual_placeholders(),
+                    (0, 0),
+                );
+            }
+            for item in &mut wanted {
+                item.overlay_content = true;
+            }
+            Some(wanted)
+        } else {
+            None
+        };
         self.hit_map.popup = Some(crate::chrome::render::PaneHit {
             origin: (0, 0),
             rect: geometry.outer,
@@ -963,6 +987,11 @@ impl App {
             scroll,
             pane_id: popup_terminal.clone(),
         });
+        if let Some(wanted) = popup_graphics
+            && !wanted.is_empty()
+        {
+            self.graphics_frame.extend(wanted);
+        }
         if persistent {
             crate::chrome::selection_highlight::render_selection_highlight(
                 self.selection.as_ref(),
@@ -1049,5 +1078,63 @@ impl App {
         if let Err(error) = self.keep_terminal(peek.terminal, created_ms) {
             self.show_notice("Keep unavailable", &error);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn popup_propagates_remote_core_and_emits_overlay_kitty_graphics() {
+        let mut app = crate::app::tests::app();
+        app.remote_core_target = Some("host-a".into());
+        app.area = (80, 24);
+        app.shell.kitty_graphics = true;
+        app.host_kitty_graphics = Some(true);
+        let mut pane = app.new_pane();
+        let mut vt = hc_vt::Vt::new(40, 12, 0);
+        vt.enable_kitty_graphics().unwrap();
+        // 1x1 RGB pixel (base64 "/wAA" = [0xff, 0x00, 0x00]).
+        vt.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=7,c=2,r=2;/wAA\x1b\\");
+        pane.install_test_vt(vt);
+        app.popup = Some(PopupState {
+            pane,
+            terminal: "t-pop".into(),
+            width: Some(PopupSize::Cells(40)),
+            height: Some(PopupSize::Cells(12)),
+            owner_tab: None,
+            persistent: false,
+            key: None,
+            created_ms: 1,
+            seen: true,
+            worker: None,
+        });
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 80, 24));
+        let mut occlusion = crate::kitty_graphics::Occlusion::default();
+        app.draw_popups(&mut buf, Instant::now(), &mut occlusion);
+        assert!(app.popup.as_ref().unwrap().pane.kitty_graphics_enabled());
+        assert_eq!(app.graphics_frame.len(), 1);
+        assert!(app.graphics_frame[0].overlay_content);
+        assert_eq!(app.graphics_frame[0].pane, "t-pop");
+        let popup_inner = app.hit_map.popup.as_ref().unwrap().inner_rect;
+        assert_eq!(app.graphics_frame[0].area.x, popup_inner.x);
+        assert_eq!(app.graphics_frame[0].area.y, popup_inner.y);
+        let mut encoded = Vec::new();
+        let mut graphics = std::mem::take(&mut app.graphics);
+        let wanted = std::mem::take(&mut app.graphics_frame);
+        graphics.encode_into(&mut encoded, &wanted, &occlusion, |want, visit| {
+            if let Some(vt) = app.displayed_pane(&want.pane).and_then(|p| p.vt_ref()) {
+                vt.with_kitty_image_bytes(want.image.id, |info, bytes| {
+                    if info == want.image {
+                        visit(info, bytes);
+                    }
+                });
+            }
+        });
+        assert!(
+            !encoded.is_empty(),
+            "popup image must ignore its own cover and emit kitty graphics"
+        );
     }
 }

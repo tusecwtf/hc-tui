@@ -380,6 +380,7 @@ impl App {
         pane.set_host_facts(self.host_facts.clone());
         pane.set_scrollback_bytes(self.shell.scrollback_limit_bytes);
         pane.set_attach_history(self.shell.attach_history_lines);
+        pane.set_remote_core(self.remote_core_target.is_some());
         pane
     }
 
@@ -388,7 +389,6 @@ impl App {
     /// the setting and a positive host probe.
     pub(crate) fn new_tiled_pane(&self) -> pane::Pane {
         let mut pane = self.new_pane();
-        pane.set_remote_core(self.remote_core_target.is_some());
         pane.set_kitty_graphics(self.host_graphics_enabled());
         pane
     }
