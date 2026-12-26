@@ -280,7 +280,13 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
         let Some(pane) = app.displayed_pane_mut(&info.id) else {
             continue;
         };
-        let sync_holding = pane.vt_ref().is_none_or(|vt| vt.mode(2026) == Ok(true));
+        let ime_state = CjkImePaneState {
+            sync_holding: pane.vt_ref().is_none_or(|vt| vt.mode(2026) == Ok(true)),
+            native_scrolled_back: pane
+                .vt_ref()
+                .and_then(|vt| vt.scrollbar())
+                .is_some_and(|bar| bar.offset + bar.len < bar.total),
+        };
         let (wish, cells_read, used_cache) =
             draw_terminal_region(pane, content, buf, now, suppressed, hit.origin);
         probe.cells_painted.fetch_add(cells_read, Ordering::Relaxed);
@@ -388,15 +394,8 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
             }
         }
         if info.is_focused {
-            cursor = apply_cjk_ime_cursor(
-                app,
-                &info.id,
-                sync_holding,
-                content,
-                scroll,
-                suppressed,
-                wish,
-            );
+            cursor =
+                apply_cjk_ime_cursor(app, &info.id, ime_state, content, scroll, suppressed, wish);
         }
         if !info.id.is_empty() {
             app.hit_map.panes.push(hit);
@@ -527,30 +526,42 @@ fn cjk_ime_reveal_applies(app: &App, pane_id: &str) -> bool {
     focused_pane_agent(app, pane_id).is_some_and(|agent| app.shell.cjk_ime_agents.contains(&agent))
 }
 
+struct CjkImePaneState {
+    sync_holding: bool,
+    native_scrolled_back: bool,
+}
+
 // Derived from herdr src/ui/tab_surface.rs (Apache-2.0).
 fn apply_cjk_ime_cursor(
     app: &App,
     pane_id: &str,
-    sync_holding: bool,
+    state: CjkImePaneState,
     content: Rect,
     scroll: Option<crate::chrome::scroll::ScrollMetrics>,
     suppressed: bool,
     mut wish: CursorWish,
 ) -> CursorWish {
-    let scrolled_back = scroll.is_some_and(|metrics| metrics.offset_from_bottom > 0);
+    if suppressed
+        || content.is_empty()
+        || state.sync_holding
+        || !cjk_ime_reveal_applies(app, pane_id)
+    {
+        return wish;
+    }
+    let fits = |&(x, y): &(u16, u16)| x < content.width && y < content.height;
+    let in_window_cursor = wish.pos.filter(fits).or(wish.anchor.filter(fits));
+    // Under hc-tui's independent viewports (`auto_claim_size = false`), a
+    // shorter viewer parked on the live cursor of a taller program grid also
+    // reports `offset_from_bottom > 0`. Only treat it as scrolled back when
+    // native history scrollback is active or the live cursor is out of view.
+    let scrolled_back = state.native_scrolled_back
+        || (scroll.is_some_and(|metrics| metrics.offset_from_bottom > 0)
+            && in_window_cursor.is_none());
     if scrolled_back {
         wish.pos = None;
         return wish;
     }
-    if suppressed || content.is_empty() || sync_holding || !cjk_ime_reveal_applies(app, pane_id) {
-        return wish;
-    }
-    let fits = |&(x, y): &(u16, u16)| x < content.width && y < content.height;
-    let pos = wish
-        .pos
-        .filter(fits)
-        .or(wish.anchor.filter(fits))
-        .unwrap_or((0, 0));
+    let pos = in_window_cursor.unwrap_or((0, 0));
     let (shape, blinking) = app.shell.cjk_ime_cursor_shape;
     CursorWish {
         pos: Some(pos),
@@ -685,6 +696,86 @@ mod cjk_ime_tests {
             true,
         );
         assert!(!cursor.visible);
+    }
+
+    #[tokio::test]
+    async fn disabled_preserves_live_cursor_on_shorter_viewport_over_taller_grid() {
+        let mut app = crate::app::tests::app();
+        app.shell.reveal_hidden_cursor_for_cjk_ime = false;
+        let wish = CursorWish {
+            pos: Some((3, 1)),
+            anchor: Some((3, 1)),
+            shape: CursorShape::Bar,
+            blinking: true,
+        };
+        let scroll = Some(crate::chrome::scroll::ScrollMetrics {
+            offset_from_bottom: 19,
+            max_offset_from_bottom: 19,
+            viewport_rows: 23,
+        });
+        let state = CjkImePaneState {
+            sync_holding: false,
+            native_scrolled_back: false,
+        };
+        let out = apply_cjk_ime_cursor(
+            &app,
+            "t1",
+            state,
+            Rect::new(0, 0, 53, 23),
+            scroll,
+            false,
+            wish,
+        );
+        assert_eq!(out.pos, Some((3, 1)));
+        assert_eq!(out.anchor, Some((3, 1)));
+        assert_eq!(out.shape, CursorShape::Bar);
+        assert!(out.blinking);
+
+        // When enabled, a live hidden cursor still inside a taller grid's
+        // viewport reveals, while an out-of-window cursor suppresses.
+        app.shell.reveal_hidden_cursor_for_cjk_ime = true;
+        app.shell.cjk_ime_cursor_shape = (CursorShape::Block, false);
+        let hidden_in_view = CursorWish {
+            pos: None,
+            anchor: Some((3, 1)),
+            shape: CursorShape::Default,
+            blinking: true,
+        };
+        let revealed = apply_cjk_ime_cursor(
+            &app,
+            "t1",
+            CjkImePaneState {
+                sync_holding: false,
+                native_scrolled_back: false,
+            },
+            Rect::new(0, 0, 53, 23),
+            scroll,
+            false,
+            hidden_in_view,
+        );
+        assert_eq!(revealed.pos, Some((3, 1)));
+        assert_eq!(revealed.shape, CursorShape::Block);
+        assert!(!revealed.blinking);
+
+        let hidden_out_of_view = CursorWish {
+            pos: None,
+            anchor: None,
+            shape: CursorShape::Default,
+            blinking: true,
+        };
+        let suppressed = apply_cjk_ime_cursor(
+            &app,
+            "t1",
+            CjkImePaneState {
+                sync_holding: false,
+                native_scrolled_back: false,
+            },
+            Rect::new(0, 0, 53, 23),
+            scroll,
+            false,
+            hidden_out_of_view,
+        );
+        assert_eq!(suppressed.pos, None);
     }
 
     #[tokio::test]
