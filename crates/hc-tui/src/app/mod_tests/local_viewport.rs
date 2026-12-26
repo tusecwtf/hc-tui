@@ -206,3 +206,22 @@ async fn copy_mode_can_pan_across_a_wider_program_grid_and_restore_the_live_care
     app.exit_copy_mode(false);
     assert!(visible(&mut app).last().unwrap().ends_with("word"));
 }
+
+#[tokio::test]
+async fn explicit_bottom_reaches_output_below_a_parked_program_cursor() {
+    let mut app = tall();
+    app.pane.vt().unwrap().feed(b"\x1b[H");
+    assert!(visible(&mut app)[0].starts_with("line-00"));
+    app.pane_scroll_to_offset("t1", 1);
+    assert_eq!(visible(&mut app).last().unwrap(), "line-38");
+    app.pane_scroll_to_offset("t1", 0);
+    assert_eq!(visible(&mut app).last().unwrap(), "line-39");
+    assert_eq!(pane_hit(&app, "t1").scroll.unwrap().offset_from_bottom, 0);
+    app.reset_displayed_scroll();
+    assert!(visible(&mut app)[0].starts_with("line-00"));
+    app.enter_copy_mode();
+    app.move_copy_history(false);
+    let _ = visible(&mut app);
+    assert_eq!(app.copy_mode.as_ref().unwrap().cursor.row, 39);
+    assert_eq!(pane_hit(&app, "t1").scroll.unwrap().offset_from_bottom, 0);
+}

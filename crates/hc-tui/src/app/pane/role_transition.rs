@@ -115,13 +115,17 @@ impl Pane {
             return false;
         }
         self.outer_focus = outer_focus;
+        // This wire now answers queries, including those in a final
+        // local batch received moments before selection.
+        if let State::Live(live) = &mut self.state {
+            live.spec.role = Role::Active;
+        }
         self.reveal_pending();
         self.pacing.off_tab = false;
         let changed = self.allocated != alloc;
         self.allocated = alloc;
         match &mut self.state {
             State::Live(live) => {
-                live.spec.role = Role::Active;
                 if intent.size == SizeIntent::Claim {
                     let was_owned = live.size_owned;
                     live.size_owned = true;

@@ -168,6 +168,7 @@ impl App {
                 let ok = promoted.promote_to_active(alloc, intent, self.outer_focused);
                 debug_assert!(ok);
                 self.pane = promoted;
+                self.finish_pane_activation();
             } else {
                 self.pane.want(None);
                 if desired.is_some() {
@@ -191,6 +192,38 @@ impl App {
         // when the copy pane is focused again — the reference's
         // `apply_active_snapshot` arm.
         self.sync_copy_focus();
+    }
+
+    /// Input has priority over pane events. A switch and paste can thus
+    /// share a turn with a mode change already in the local FIFO. Consume
+    /// only through the selected wire's published position, never awaiting
+    /// the network or chasing newly arriving output.
+    fn finish_pane_activation(&mut self) {
+        let mut remaining = self.pane.queued_output();
+        if remaining == 0 {
+            return;
+        }
+        let route = self.pane.generation();
+        let now = Instant::now();
+        let mut dirty = false;
+        for _ in 0..self.pane_rx.len() {
+            let Ok(event) = self.pane_rx.try_recv() else {
+                break;
+            };
+            if matches!(&event, PaneEv::Out { generation, .. } if *generation == route) {
+                remaining -= 1;
+            }
+            dirty |= self.pane_event(event, now);
+            if remaining == 0 || self.pane.generation() != route {
+                break;
+            }
+        }
+        self.pane.reveal_pending();
+        self.drain_bells();
+        dirty |= self.drain_clipboard_writes();
+        if dirty {
+            self.sched.mark_dirty(now);
+        }
     }
 
     fn deliver_lease_release(

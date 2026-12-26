@@ -15,6 +15,7 @@ All notable changes to hc-tui are documented here. The format follows
 
 ### Fixed
 
+- Switching and immediately pasting now honors mode changes already delivered for the target pane. Explicit scrolling can reach the bottom of a tall grid even when the program parks its cursor at the top.
 - Passive viewing keeps local font metrics and in-band geometry reports out of the program's input. Taking control advertises the most recently measured cell size.
 - Returning to a background pane consumes its pending local output before drawing when no preceding event is outstanding. Background panes flush at most 100 ms after small updates arrive.
 - A small local pane now follows the live cursor and can scroll through a wider or taller program grid without resizing the application. Selection, links, inline images and copy mode follow that viewport.

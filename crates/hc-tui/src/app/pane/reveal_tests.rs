@@ -112,3 +112,27 @@ async fn reveal_drains_side_effects_once_and_does_not_replay_a_previous_generati
     assert_eq!(pane.pending_bells, 1);
     assert!(pane.take_clipboard_writes().is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn buffered_query_released_at_activation_receives_one_reply() {
+    let (mut pane, mut rx, mut accept) = rig();
+    pane.want_with_intent(Some(spec(Role::Standby)), OpenIntent::PASSIVE);
+    let mut core = serve(&mut accept, true).await;
+    step_until_live(&mut pane, &mut rx).await;
+    paint(&mut pane, &mut rx, &mut core, b"abc").await;
+    pane.set_off_tab(true);
+    core.send_stream(CH, Kind::Data, b"\x1b[6n").await;
+    wait_for_batch(&pane, 4).await;
+    assert!(pane.promote_to_active((80, 24), OpenIntent::PASSIVE, None));
+    assert_eq!(
+        read_kind(&mut core, CH, Kind::AutomaticInput).await.payload,
+        b"\x1b[1;4R"
+    );
+    no_kind(
+        &mut core,
+        CH,
+        &[Kind::AutomaticInput, Kind::Data, Kind::Resize],
+        40,
+    )
+    .await;
+}

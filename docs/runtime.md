@@ -70,8 +70,9 @@ and sends `FOCUS(false)` when needed. Up to 64 off-tab standby panes stay live
 in the LRU. Off-tab panes group DATA on a shared 100 ms clock, flushing
 earlier at 64 KiB. No clock runs for an empty queue. Becoming visible consumes
 the pending local batch before drawing when earlier events have landed.
-Otherwise the reader flushes behind those events, preserving the order of
-control frames, output and credit. A wire recovery after transport/stream loss, a changed terminal incarnation, or a
+On focus, the client first processes any earlier output already queued
+for that terminal. This preserves the order of control frames and output
+before encoding the first key or paste. A wire recovery after transport/stream loss, a changed terminal incarnation, or a
 revisit after LRU eviction falls back to a cold attach with
 `attach_history_lines`. A standby pane evicted past the LRU drops its attach
 immediately — receiving zero background feeds while evicted.
@@ -102,7 +103,8 @@ A small local viewport follows the program cursor. A wide program keeps its
 native column positions, so cursor-addressed output stays aligned. Copy mode
 can pan to either edge and search the full line. You can scroll through a tall
 program grid one row at a time, then continue into history. A scrolled view
-stays on its pinned line as output arrives. Copy mode, selection, links and
+stays on its pinned line as output arrives. Scrolling to the last row also
+works when a program leaves its cursor above that row. Copy mode, selection, links and
 image placement use the same local window into the program grid.
 
 When the program grid differs from the pane, **Fit** appears in the tab

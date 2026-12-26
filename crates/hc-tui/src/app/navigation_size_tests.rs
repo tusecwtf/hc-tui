@@ -163,3 +163,24 @@ async fn hidden_tab_bar_keeps_fit_in_the_focused_panes_menu() {
     );
     assert_no_claiming_or_focus_frames(&mut right, 30).await;
 }
+
+#[tokio::test]
+async fn switching_before_a_queued_mode_change_uses_that_mode_for_the_very_first_paste() {
+    let (mut app, _term, _left, mut right) = split().await;
+    drain_events(&mut app).await;
+    assert!(app.pane_rx.is_empty());
+    right.send_stream(CH, Kind::Data, b"\x1b[?2004h").await;
+    // Wait for the attach task to enqueue output but keep it in the UI
+    // queue. The local navigation and paste arrive in the same input turn.
+    let deadline = Instant::now() + testcore::DEADLINE;
+    while app.pane_rx.is_empty() {
+        assert!(Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+    app.focus_pane("t2".into());
+    app.pane.paste(b"hello");
+    assert_eq!(
+        read_kind(&mut right, Kind::Data).await.payload,
+        b"\x1b[200~hello\x1b[201~"
+    );
+}

@@ -128,7 +128,14 @@ impl Pane {
         let rows = (bar.len as usize).min(usize::from(height.max(1)));
         let maximum = (bar.total as usize).saturating_sub(rows);
         let target = maximum.saturating_sub(offset);
-        if offset == 0 || maximum == 0 {
+        // Explicit End / Copy G must be able to reach the last row even
+        // when a cursor-addressed program parks its caret at the top.
+        // Real input resumes cursor following through follow_live_tail().
+        let bottom_is_live = rows == bar.len as usize
+            || vt
+                .active_cursor()
+                .is_ok_and(|(_, y)| u64::from(y) + 1 == bar.len);
+        if maximum == 0 || (offset == 0 && bottom_is_live) {
             vt.scroll_to_bottom();
             self.mark_viewport_tail();
         } else if target < bar.total.saturating_sub(bar.len) as usize {

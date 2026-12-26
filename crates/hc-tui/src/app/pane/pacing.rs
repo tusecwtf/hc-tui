@@ -90,7 +90,6 @@ struct Batch {
 pub(super) struct Reader {
     paced: tokio::sync::watch::Receiver<bool>,
     batch: Arc<Mutex<Batch>>,
-    sent: u64,
 }
 
 impl Reader {
@@ -98,14 +97,12 @@ impl Reader {
         Self {
             paced,
             batch: Arc::default(),
-            sent: 0,
         }
     }
 
     fn append(&self, data: Vec<u8>) -> usize {
         let mut batch = self.batch.lock().unwrap_or_else(|e| e.into_inner());
         if batch.bytes.is_empty() {
-            batch.after = self.sent;
             batch.bytes = data;
         } else {
             batch.bytes.extend_from_slice(&data);
@@ -119,17 +116,30 @@ impl Reader {
     }
 
     async fn send(&mut self, ev: &mpsc::Sender<PaneEv>, generation: u64, out: Output) -> bool {
-        self.sent += 1;
-        ev.send(PaneEv::Out { generation, out }).await.is_ok()
+        let Ok(permit) = ev.reserve().await else {
+            return false;
+        };
+        // Publish the sequence and enqueue under the same lock. A view
+        // taking the batch can only see events already accepted by the UI.
+        let mut batch = self.batch.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(batch.bytes.is_empty());
+        batch.after += 1;
+        permit.send(PaneEv::Out { generation, out });
+        true
     }
 }
 
 impl Pane {
+    /// Number of events from this generation already in the local UI FIFO.
+    pub(crate) fn queued_output(&self) -> u64 {
+        let batch = self.pacing.batch.lock().unwrap_or_else(|e| e.into_inner());
+        batch.after.saturating_sub(self.pacing.received)
+    }
+
     /// Run before the first foreground draw and before encoding input.
     /// Taking ownership of the Vec also transfers its one credit obligation.
-    pub(super) fn reveal_pending(&mut self) {
-        if self.pacing.off_tab
-            && self.has_fresh_paint()
+    pub(crate) fn reveal_pending(&mut self) {
+        if self.has_fresh_paint()
             && let Some(bytes) = self.pacing.take_ready()
         {
             self.on_data(&bytes, Instant::now());
