@@ -28,9 +28,42 @@ impl App {
         );
         if invalid("ui") {
             next = previous.clone();
-        } else if let Some(diagnostic) = loaded.config.invalid_sidebar_bounds_diagnostic() {
-            diagnostics.push(format!("{diagnostic}; keeping previous [ui] settings"));
-            next = previous.clone();
+        } else {
+            if let Some(diagnostic) = loaded.config.invalid_sidebar_bounds_diagnostic() {
+                diagnostics.push(format!("{diagnostic}; keeping previous [ui] settings"));
+                next = previous.clone();
+            }
+            diagnostics.extend(crate::config::tab_bar::tab_bar_right_diagnostics(
+                &loaded.config.ui.tab_bar_right,
+            ));
+            diagnostics.extend(loaded.config.invalid_file_link_opener_diagnostic());
+            diagnostics.extend(crate::config::window_title::window_title_diagnostics(
+                &loaded.config.ui.window_title,
+            ));
+            diagnostics.extend(
+                loaded
+                    .config
+                    .ui
+                    .sound
+                    .diagnostics_for_config(&previous.local_config_path),
+            );
+            diagnostics.extend(
+                loaded
+                    .config
+                    .unsupported_right_click_passthrough_diagnostic(),
+            );
+        }
+        if invalid("worktrees") {
+            next.worktree_directory = previous.worktree_directory.clone();
+        } else {
+            next.worktree_directory = loaded.config.worktrees.directory.clone();
+        }
+        if invalid("advanced") {
+            next.attach_history_lines = previous.attach_history_lines;
+            next.scrollback_limit_bytes = previous.scrollback_limit_bytes;
+        } else {
+            next.attach_history_lines = loaded.config.advanced.attach_history();
+            next.scrollback_limit_bytes = loaded.config.advanced.scrollback_limit_bytes;
         }
         // Inline images come from `[terminal]` (or the older `[experimental]`
         // key). An invalid section keeps the running value, and neither an
@@ -62,6 +95,9 @@ impl App {
         if invalid("keys") {
             next.remote_image_paste_key = previous.remote_image_paste_key;
         } else {
+            if let Some(diagnostic) = loaded.config.remote_image_paste_key().err() {
+                diagnostics.push(diagnostic);
+            }
             match loaded.config.live_keybinds_with_diagnostics() {
                 Ok((keybinds, notices)) => {
                     next.keybinds = keybinds;
@@ -126,6 +162,7 @@ impl App {
         self.shell_state.reveal_focused_tab = true;
         self.shell_state.reveal_focused_workspace = true;
         self.last_window_title = None;
+        self.tab_cmd_cache.clear();
         self.focus_visible_worker_parent();
         self.refresh_projection();
         self.popup_resize();
@@ -144,6 +181,90 @@ impl App {
         self.pane.set_kitty_graphics(enabled);
         for observer in self.observers.values_mut() {
             observer.set_kitty_graphics(enabled);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn reload_preserves_advanced_and_worktrees_guards_invalid_sections_and_clears_tab_cache()
+    {
+        let dir = crate::test_support::TestDir::new("hctui-reload-parity");
+        let cfg = dir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+[advanced]
+scrollback_limit_bytes = 2500000
+attach_history_lines = 1234
+
+[worktrees]
+directory = "/home/user/wt"
+"#,
+        )
+        .unwrap();
+        let mut app = crate::app::tests::app();
+        app.shell.local_config_path = cfg.clone();
+        app.tab_cmd_cache.insert(
+            "echo hi".into(),
+            crate::app::tab_status::TabCommandCache::default(),
+        );
+
+        app.reload_config();
+        assert_eq!(app.shell.scrollback_limit_bytes, 2_500_000);
+        assert_eq!(app.shell.attach_history_lines, 1234);
+        assert_eq!(app.shell.worktree_directory, "/home/user/wt");
+        assert!(app.tab_cmd_cache.is_empty());
+        assert_eq!(app.shell.startup_config_diagnostic, None);
+
+        std::fs::write(
+            &cfg,
+            r#"
+[advanced]
+scrollback_limit_bytes = "oops"
+
+[worktrees]
+directory = 42
+
+[ui]
+window_title = "{bad_token}"
+file_link_action = "external"
+
+[ui.sound]
+done_path = "missing.mp3"
+
+[keys]
+remote_image_paste = "not-a-key"
+"#,
+        )
+        .unwrap();
+        app.reload_config();
+        assert_eq!(app.shell.scrollback_limit_bytes, 2_500_000);
+        assert_eq!(app.shell.attach_history_lines, 1234);
+        assert_eq!(app.shell.worktree_directory, "/home/user/wt");
+        assert!(app.shell.startup_config_diagnostic.is_some());
+    }
+
+    #[tokio::test]
+    async fn reload_emits_ui_and_keys_diagnostics_matching_load() {
+        let dir = crate::test_support::TestDir::new("hctui-reload-diags");
+        let cfg = dir.join("config.toml");
+        for snippet in [
+            "[[ui.tab_bar_right]]\ntype = \"datetime\"\nformat = \"\"\n",
+            "[ui]\nwindow_title = \"{unknown}\"\n",
+            "[ui]\nfile_link_action = \"external\"\n",
+            "[keys]\nremote_image_paste = \"invalid+key\"\n",
+            "[ui.sound]\npath = \"missing.mp3\"\n",
+        ] {
+            std::fs::write(&cfg, snippet).unwrap();
+            let mut app = crate::app::tests::app();
+            app.shell.local_config_path = cfg.clone();
+            app.reload_config();
+            assert!(
+                app.shell.startup_config_diagnostic.is_some(),
+                "missing diagnostic on reload for:\n{snippet}"
+            );
         }
     }
 }
