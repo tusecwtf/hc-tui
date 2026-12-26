@@ -307,12 +307,12 @@ async fn horizontal_pan_scrolls_wide_grid_without_claiming_and_resets_on_fit_or_
         mouse(MouseEventKind::ScrollLeft, area.x + 1, area.y + 1),
         80,
     );
-    assert_eq!(app.pane.horizontal_pan_offset(), Some(0));
+    assert_eq!(app.pane.horizontal_pan_offset(), None);
     app.on_input(
         mouse(MouseEventKind::ScrollLeft, area.x + 1, area.y + 1),
         80,
     );
-    assert_eq!(app.pane.horizontal_pan_offset(), Some(0));
+    assert_eq!(app.pane.horizontal_pan_offset(), None);
 
     // Clamp at right edge.
     for _ in 0..30 {
@@ -376,4 +376,114 @@ async fn size_badge_appears_beside_fit_on_wide_bar_and_hides_on_narrow_bar() {
     draw_now(&mut app, &mut term);
     assert!(app.size_badge_rect.is_empty());
     assert!(!app.take_control_hit.is_empty());
+}
+
+#[tokio::test]
+async fn horizontal_wheel_and_alt_scroll_pan_mouse_reporting_wide_pane() {
+    let (mut app, mut term, mut left, mut right) = split().await;
+    app.focus_pane("t2".into());
+    term.backend_mut().resize(80, 24);
+    draw_now(&mut app, &mut term);
+    let area = app
+        .hit_map
+        .panes
+        .iter()
+        .find(|p| p.pane_id == "t2")
+        .unwrap()
+        .inner_rect;
+    assert!(area.width < 110);
+    let max_pan = 110 - area.width;
+
+    // Horizontal wheel bypasses mouse reporting on a wide pane.
+    app.on_input(
+        mouse(MouseEventKind::ScrollRight, area.x + 1, area.y + 1),
+        80,
+    );
+    assert_eq!(app.pane.horizontal_pan_offset(), Some(6.min(max_pan)));
+
+    // Alt+ScrollDown/Up also bypass mouse reporting on a wide pane.
+    let alt_scroll = |kind| {
+        UiEvent::Mouse(MouseInput {
+            kind,
+            col: area.x + 1,
+            row: area.y + 1,
+            mods: Mods::ALT,
+            sgr_position: None,
+        })
+    };
+    app.on_input(alt_scroll(MouseEventKind::ScrollDown), 80);
+    assert_eq!(app.pane.horizontal_pan_offset(), Some(12.min(max_pan)));
+    app.on_input(alt_scroll(MouseEventKind::ScrollUp), 80);
+    assert_eq!(app.pane.horizontal_pan_offset(), Some(6.min(max_pan)));
+    app.on_input(
+        mouse(MouseEventKind::ScrollLeft, area.x + 1, area.y + 1),
+        80,
+    );
+    assert_eq!(app.pane.horizontal_pan_offset(), None);
+    assert_no_claiming_or_focus_frames(&mut left, 30).await;
+    assert_no_claiming_or_focus_frames(&mut right, 30).await;
+
+    // Switching terminal clears any stale horizontal_pan.
+    assert!(app.pane.pan_horizontal_by(6, area.width));
+    assert!(app.pane.horizontal_pan_offset().is_some());
+    app.pane.want(Some(crate::app::pane::Spec {
+        terminal: "t1".into(),
+        role: crate::app::pane::Role::Active,
+    }));
+    assert_eq!(app.pane.horizontal_pan_offset(), None);
+}
+
+#[tokio::test]
+async fn fit_badge_shows_with_auto_claim_size_clamps_pan_and_fills_mobile_header() {
+    let (mut app, mut term, _left, _right) = split().await;
+    app.shell.auto_claim_size = true;
+    term.backend_mut().resize(120, 24);
+    draw_now(&mut app, &mut term);
+    assert!(
+        !app.take_control_hit.is_empty(),
+        "Fit button must show on mismatch even when auto_claim_size = true"
+    );
+    assert!(!app.size_badge_rect.is_empty());
+
+    // Clamped +pan uses first_column(pane_width, None) rather than raw offset.
+    let area = app
+        .hit_map
+        .panes
+        .iter()
+        .find(|p| p.pane_id == "t1")
+        .unwrap()
+        .inner_rect;
+    assert!(app.pane.pan_horizontal_by(999, area.width));
+    let expected_pan = app.pane.first_column(app.pane.allocated_size().0, None);
+    draw_now(&mut app, &mut term);
+    let badge_rect = app.size_badge_rect;
+    let buf = term.backend().buffer();
+    let badge = (badge_rect.x..badge_rect.right())
+        .map(|x| buf[(x, badge_rect.y)].symbol())
+        .collect::<String>();
+    if expected_pan > 0 {
+        assert_eq!(badge.trim(), format!("100×30 +{expected_pan}"));
+    } else {
+        assert_eq!(badge.trim(), "100×30");
+    }
+
+    // Mobile 2-row header fills both rows of the 5-col reserved Fit area.
+    app.shell.auto_claim_size = false;
+    term.backend_mut().resize(40, 24);
+    draw_now(&mut app, &mut term);
+    let hit = app.take_control_hit;
+    assert!(!hit.is_empty());
+    assert_eq!(hit.height, 2);
+    let buf = term.backend().buffer();
+    assert_eq!(buf[(hit.x, hit.y + 1)].bg, app.shell.palette.surface1);
+    let row0 = (hit.x..hit.right())
+        .map(|x| buf[(x, hit.y)].symbol())
+        .collect::<String>();
+    assert_eq!(row0.trim(), "Fit");
+
+    // Non-claiming event translates by hit.origin when mouse_would_resize() is false.
+    let mut pane_vt = hc_vt::Vt::new(100, 30, 1024);
+    pane_vt.feed(b"\x1b[?1000;1006h");
+    app.pane.install_vt(pane_vt);
+    assert!(app.pane.mouse_would_resize());
 }

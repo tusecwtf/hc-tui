@@ -256,8 +256,20 @@ impl App {
                     | MouseEventKind::ScrollLeft
                     | MouseEventKind::ScrollRight
             );
+            let local_horizontal_pan = matches!(
+                mouse.kind,
+                MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+            ) || (matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ) && is_alt_scroll(mouse));
+            let local_horizontal_pan = local_horizontal_pan
+                && self
+                    .displayed_pane(&hit.pane_id)
+                    .is_some_and(|p| p.can_pan_horizontal(hit.inner_rect.width));
             let child_wheel = wheel
                 && !is_shift_scroll(mouse)
+                && !local_horizontal_pan
                 && (reporting
                     || self.pane.vt_ref().is_some_and(|vt| {
                         vt.alt_screen() == Ok(true) && vt.mode(1007) == Ok(true)
@@ -349,9 +361,14 @@ impl App {
                     MouseEventKind::ScrollDown if is_alt_scroll(mouse) => HORIZONTAL_PAN_COLS,
                     _ => 0,
                 };
+                let horizontal_pan_bypass = horizontal_delta != 0
+                    && self
+                        .displayed_pane(&hit.pane_id)
+                        .is_some_and(|p| p.can_pan_horizontal(hit.inner_rect.width));
                 // Shift+wheel forces local scrollback on the primary screen,
                 // matching Shift+drag selection when a program leaves mouse
-                // tracking enabled outside the alternate screen.
+                // tracking enabled outside the alternate screen. Horizontal
+                // wheel / Alt+Scroll similarly pan locally on wide grids.
                 if is_shift_scroll(mouse) && primary_screen {
                     let delta = match mouse.kind {
                         MouseEventKind::ScrollUp => -(self.shell.mouse_scroll_lines as isize),
@@ -370,16 +387,12 @@ impl App {
                             );
                         }
                     }
-                } else if reporting {
-                    changed |= self.send_pane_mouse(&hit, mouse);
-                } else if horizontal_delta != 0
-                    && self
-                        .displayed_pane(&hit.pane_id)
-                        .is_some_and(|p| p.can_pan_horizontal(hit.inner_rect.width))
-                {
+                } else if horizontal_pan_bypass {
                     if let Some(pane) = self.displayed_pane_mut(&hit.pane_id) {
                         changed |= pane.pan_horizontal_by(horizontal_delta, hit.inner_rect.width);
                     }
+                } else if reporting {
+                    changed |= self.send_pane_mouse(&hit, mouse);
                 } else if self
                     .displayed_pane(&hit.pane_id)
                     .and_then(|p| p.vt_ref())

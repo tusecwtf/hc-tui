@@ -119,11 +119,11 @@ impl App {
                 input.position = MousePosition::Pixels { x, y };
             }
         }
-        // A claiming press is sent after RESIZE in the new pane grid.
-        // A release never resizes. If another client resized mid-gesture,
-        // translate it into the (possibly cropped) program grid still live.
+        // A claiming press that sends RESIZE lands in the new pane grid.
+        // Non-claiming events (releases, passive reads, or presses before a
+        // pending resize settles) translate into the live cropped program grid.
         if hit.origin != (0, 0)
-            && (input.action == MouseAction::Release || !self.pane.pointer_would_claim())
+            && (input.action == MouseAction::Release || !self.pane.mouse_would_resize())
         {
             match &mut input.position {
                 MousePosition::Cell { column, row } => {

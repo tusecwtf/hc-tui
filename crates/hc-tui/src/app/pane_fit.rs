@@ -14,8 +14,7 @@ const WIDTH: u16 = LABEL.len() as u16;
 
 impl App {
     pub(super) fn can_fit_pane(&self, id: &str) -> bool {
-        !self.shell.auto_claim_size
-            && self.pane.target() == Some(id)
+        self.pane.target() == Some(id)
             && self.pane.has_fresh_paint()
             && !self.pane.has_vt_error()
             && self.pane.has_size_mismatch()
@@ -23,12 +22,13 @@ impl App {
 
     fn fit_size_badge_text(&self) -> Option<String> {
         let (cols, rows) = self.pane.program_grid()?;
-        Some(
-            match self.pane.horizontal_pan_offset().filter(|&pan| pan > 0) {
-                Some(pan) => format!(" {cols}×{rows} +{pan} "),
-                None => format!(" {cols}×{rows} "),
-            },
-        )
+        let pane_width = self.pane.allocated_size().0;
+        let pan = self.pane.first_column(pane_width, None);
+        Some(if pan > 0 {
+            format!(" {cols}×{rows} +{pan} ")
+        } else {
+            format!(" {cols}×{rows} ")
+        })
     }
 
     /// Reserve space only in existing chrome. The original layout still
@@ -65,8 +65,9 @@ impl App {
             && layout.mobile_header.width >= WIDTH + MOBILE_BUTTON_WIDTH + 1 + MOBILE_STATUS_MIN
         {
             let bar = &mut layout.mobile_header;
-            // Keep the mobile workspace switcher on the right edge.
-            self.take_control_hit = Rect::new(bar.x, bar.y, WIDTH, 1);
+            // Keep the mobile workspace switcher on the right edge and cover
+            // both rows of a 2-row mobile header so row 1 has no hole.
+            self.take_control_hit = Rect::new(bar.x, bar.y, WIDTH, bar.height);
             bar.x += WIDTH;
             bar.width -= WIDTH;
         }
@@ -93,6 +94,11 @@ impl App {
                 .fg(p.accent)
                 .bg(p.surface1)
                 .add_modifier(Modifier::BOLD);
+            for y in area.y..area.bottom() {
+                for x in area.x..area.right() {
+                    buf[(x, y)].set_symbol(" ").set_style(style);
+                }
+            }
             buf.set_string(area.x, area.y, LABEL, style);
         }
     }

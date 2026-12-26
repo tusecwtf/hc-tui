@@ -137,6 +137,7 @@ impl Pane {
             self.vt = None;
             self.vt_current = false;
             self.render_cache = None;
+            self.horizontal_pan = None;
             self.clear_viewport_anchor();
             self.incarnation = None;
             self.owned_incarnation = None;
@@ -394,6 +395,14 @@ impl Pane {
             | self.settle_resize_notice(now)
             | settle_due
             | (expired && self.reconcile_checkpoint(now))
+    }
+
+    /// Mirrors `pending_queue::flush_pending`'s resize guard: `true` only when
+    /// a claiming mouse event will actually emit `RESIZE` ahead of its bytes.
+    pub(crate) fn mouse_would_resize(&self) -> bool {
+        matches!(&self.state, State::Live(live)
+            if live.registered_grid != self.allocated
+                || (!live.size_owned && live.core_grid != self.allocated))
     }
 
     /// The retained screen, if any — the draw layer clips/pads it.
