@@ -71,6 +71,56 @@ jobs:
       # shasum-based sha256 fallback on a host without sha256sum.
       - run: sh scripts/test-install.sh
 
+  windows-cross:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Ensure llvm-dlltool is available
+        run: |
+          if [ ! -x /usr/bin/llvm-dlltool ]; then
+            if command -v llvm-dlltool >/dev/null 2>&1; then
+              sudo ln -sf "$(command -v llvm-dlltool)" /usr/bin/llvm-dlltool
+            else
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends llvm
+              if [ ! -x /usr/bin/llvm-dlltool ] && command -v llvm-dlltool >/dev/null 2>&1; then
+                sudo ln -sf "$(command -v llvm-dlltool)" /usr/bin/llvm-dlltool
+              fi
+            fi
+          fi
+          /usr/bin/llvm-dlltool --version
+      - uses: actions/cache@v4
+        id: zig-cache
+        with:
+          path: ${{ runner.temp }}/hc-tui-zig-0.16.0
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/install-zig.sh') }}
+      - name: Install Zig 0.16.0
+        if: steps.zig-cache.outputs.cache-hit != 'true'
+        run: tools/install-zig.sh "${{ runner.temp }}/hc-tui-zig-0.16.0"
+      - name: Add Zig to PATH
+        run: echo "${{ runner.temp }}/hc-tui-zig-0.16.0" >> "$GITHUB_PATH"
+      - name: Check Zig version
+        run: test "$(zig version)" = "0.16.0"
+      - uses: ./.github/actions/zig-deps
+        with:
+          zig-target: x86_64-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Windows target
+        env:
+          ZIG: ${{ runner.temp }}/hc-tui-zig-0.16.0/zig
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: ${{ github.workspace }}/tools/zig-cc-win-gnu.sh
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_AR: ${{ github.workspace }}/tools/zig-ar-win-gnu.sh
+          RUSTFLAGS: -D warnings
+        run: |
+          export PATH="$PWD/tools/bin:${{ runner.temp }}/hc-tui-zig-0.16.0:$PATH"
+          cargo check --target x86_64-pc-windows-gnu --tests
+
   integration:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -101,4 +151,10 @@ jobs:
           ZIG=$PWD/target/test-core/zig/zig
           HC_TUI_TEST_CORE=$PWD/target/test-core/herdr-core
           cargo test -p hc-tui --test real_core_branch --
+          --ignored --test-threads=1
+      - run: >
+          LC_ALL=C
+          ZIG=$PWD/target/test-core/zig/zig
+          HC_TUI_TEST_CORE=$PWD/target/test-core/herdr-core
+          cargo test -p hc-tui --test three_client_stress --
           --ignored --test-threads=1
