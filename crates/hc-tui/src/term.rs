@@ -863,7 +863,7 @@ fn host_erase_byte() -> Option<u8> {
 /// anything else gets no modifyOtherKeys — it would double-encode keys
 /// kitty already reports. On Windows, never emit modifyOtherKeys while
 /// `ENABLE_VIRTUAL_TERMINAL_INPUT` is off.
-fn host_modify_other_keys_mode() -> Option<&'static str> {
+pub(crate) fn host_modify_other_keys_mode() -> Option<&'static str> {
     #[cfg(windows)]
     let alacritty_window_id = std::env::var_os("ALACRITTY_WINDOW_ID").is_some();
     #[cfg(not(windows))]
@@ -977,6 +977,18 @@ mod tests {
             "ALACRITTY_WINDOW_ID must not enable modifyOtherKeys off Windows"
         );
         assert_eq!(
+            host_modify_other_keys_mode_for_env(
+                false,
+                false,
+                false,
+                Some("Alacritty"),
+                false,
+                true
+            ),
+            None,
+            "Unix Alacritty must not enable modifyOtherKeys"
+        );
+        assert_eq!(
             host_modify_other_keys_mode_for_env(true, false, true, Some("WezTerm"), true, true),
             None,
             "Windows must never emit modifyOtherKeys while VT input is off"
@@ -988,6 +1000,18 @@ mod tests {
         assert_eq!(
             host_modify_other_keys_mode_for_env(false, false, true, None, false, false),
             Some("\x1b[>4;2m")
+        );
+        assert_eq!(
+            host_modify_other_keys_mode_for_env(false, false, false, None, true, false),
+            Some("\x1b[>4;1m")
+        );
+        assert_eq!(
+            host_modify_other_keys_mode_for_env(false, false, false, Some("WezTerm"), false, false),
+            Some("\x1b[>4;1m")
+        );
+        assert_eq!(
+            host_modify_other_keys_mode_for_env(false, false, false, None, false, false),
+            None
         );
     }
 
