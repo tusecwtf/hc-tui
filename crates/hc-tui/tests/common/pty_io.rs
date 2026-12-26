@@ -44,13 +44,13 @@ unsafe fn clear_stdio_cloexec() {
 // Apple's openpty takes `*mut winsize`; the `&mut` is required there and
 // harmless on Linux where it coerces to `*const`.
 #[allow(clippy::unnecessary_mut_passed)]
-fn openpty(cols: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
+fn openpty_with_px(cols: u16, rows: u16, cell_px: (u16, u16)) -> io::Result<(OwnedFd, OwnedFd)> {
     unsafe {
         let mut ws = libc::winsize {
             ws_col: cols,
             ws_row: rows,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
+            ws_xpixel: cols.saturating_mul(cell_px.0),
+            ws_ypixel: rows.saturating_mul(cell_px.1),
         };
         let (mut master, mut slave) = (-1, -1);
         if libc::openpty(
@@ -185,6 +185,7 @@ struct IoState {
 pub struct PtyIo {
     master: OwnedFd,
     slave: Option<OwnedFd>,
+    #[allow(dead_code)]
     initial_modes: libc::termios,
     state: Mutex<IoState>,
 }
@@ -192,8 +193,21 @@ pub struct PtyIo {
 impl PtyIo {
     /// Opens a `cols`x`rows` PTY with `FD_CLOEXEC`, captures initial termios,
     /// and spawns `command` attached via `login_tty` in its own session.
+    #[allow(dead_code)]
     pub fn spawn(cols: u16, rows: u16, command: &mut Command) -> io::Result<(Self, Child)> {
-        let (master, slave) = openpty(cols, rows)?;
+        Self::spawn_with_cell_px(cols, rows, (0, 0), command)
+    }
+
+    /// Opens a `cols`x`rows` PTY advertising pixel dimensions derived from
+    /// `cell_px` (`ws_xpixel = cols * cell_w`, `ws_ypixel = rows * cell_h`).
+    #[allow(dead_code)]
+    pub fn spawn_with_cell_px(
+        cols: u16,
+        rows: u16,
+        cell_px: (u16, u16),
+        command: &mut Command,
+    ) -> io::Result<(Self, Child)> {
+        let (master, slave) = openpty_with_px(cols, rows, cell_px)?;
         let initial_modes = tcgetattr(slave.as_raw_fd())?;
         // `try_clone()` duplicates via F_DUPFD_CLOEXEC so sibling threads
         // calling fork+exec before this spawn completes never inherit slave fds.
@@ -221,6 +235,21 @@ impl PtyIo {
             },
             child,
         ))
+    }
+
+    /// Resizes the PTY via `TIOCSWINSZ`, updating pixel dimensions from `cell_px`.
+    #[allow(dead_code)]
+    pub fn resize_with_cell_px(&self, cols: u16, rows: u16, cell_px: (u16, u16)) -> io::Result<()> {
+        let ws = libc::winsize {
+            ws_col: cols,
+            ws_row: rows,
+            ws_xpixel: cols.saturating_mul(cell_px.0),
+            ws_ypixel: rows.saturating_mul(cell_px.1),
+        };
+        if unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &ws) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Drains any buffered backlog and all currently readable master bytes.
@@ -323,6 +352,7 @@ impl PtyIo {
     /// Runs one non-blocking detach poll: flushes queued replies, drains master
     /// output into `on_bytes`, and checks `child.try_wait()`. When exited,
     /// performs one final master drain pass before returning `Some(status)`.
+    #[allow(dead_code)]
     pub fn poll_exit_draining(
         &self,
         child: &mut Child,
@@ -338,6 +368,7 @@ impl PtyIo {
     }
 
     /// Asserts that `slave` terminal flags match initial modes captured at spawn.
+    #[allow(dead_code)]
     pub fn assert_modes_restored(&self) {
         let slave = self.slave.as_ref().expect("slave fd must still be open");
         let modes = match tcgetattr(slave.as_raw_fd()) {
