@@ -736,9 +736,10 @@ static PANIC_RESTORE_STDOUT_MODE: std::sync::atomic::AtomicU32 =
 
 /// Records whether Kitty graphics are active on the host terminal so a panic
 /// teardown emits delete-all before leaving the alternate screen.
-#[allow(dead_code)]
 pub(crate) fn set_panic_restore_graphics(active: bool) {
-    PANIC_RESTORE_GRAPHICS.store(active, std::sync::atomic::Ordering::Release);
+    if PANIC_RESTORE_GRAPHICS.load(std::sync::atomic::Ordering::Acquire) != active {
+        PANIC_RESTORE_GRAPHICS.store(active, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Installs a one-time process panic hook that restores the host terminal

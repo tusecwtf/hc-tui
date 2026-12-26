@@ -101,12 +101,14 @@ impl App {
             });
         }
         self.graphics = graphics;
+        crate::term::set_panic_restore_graphics(self.graphics.has_active_images());
         commands
     }
 
     /// Frees the images this client uploaded to the host terminal.
     pub(super) fn release_host_images(&mut self) {
         let images = self.graphics.release_all();
+        crate::term::set_panic_restore_graphics(false);
         if !images.is_empty() {
             let _ = (self.host_control)(&images);
         }
@@ -449,6 +451,7 @@ impl App {
         if host_gone {
             // Drop host-side image bookkeeping without writing into a dead PTY.
             let _ = self.graphics.release_all();
+            crate::term::set_panic_restore_graphics(false);
         } else {
             // The host keeps uploaded images after this client leaves its
             // alternate screen: free them while the terminal is still ours.

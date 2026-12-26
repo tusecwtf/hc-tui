@@ -249,6 +249,11 @@ impl HostGraphics {
         out
     }
 
+    /// Returns `true` when at least one image asset is resident on the host terminal.
+    pub(crate) fn has_active_images(&self) -> bool {
+        !self.assets.is_empty()
+    }
+
     #[cfg(test)]
     pub(super) fn counts(&self) -> (usize, usize, usize) {
         (self.assets.len(), self.offscreen.len(), self.sources.len())

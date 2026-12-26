@@ -33,7 +33,9 @@ fn app_with_host_image() -> (App, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
 #[tokio::test]
 async fn leaving_frees_the_images_the_host_still_holds() {
     let (mut app, sent) = app_with_host_image();
+    assert!(app.graphics.has_active_images());
     app.release_host_images();
+    assert!(!app.graphics.has_active_images());
     let sent = String::from_utf8(sent.lock().unwrap().clone()).unwrap();
     assert_eq!(sent, "\x1b_Ga=d,d=I,i=10000,q=2;\x1b\\");
     // A second call has nothing left to free.
@@ -52,7 +54,44 @@ async fn an_app_dropped_without_a_clean_exit_still_frees_the_images() {
 #[tokio::test]
 async fn a_cleared_host_screen_frees_old_images_before_drawing_new_ones() {
     let (mut app, _sent) = app_with_host_image();
+    assert!(app.graphics.has_active_images());
     let commands = String::from_utf8(app.frame_graphics(true)).unwrap();
     assert_eq!(commands, "\x1b_Ga=d,d=I,i=10000,q=2;\x1b\\");
+    assert!(!app.graphics.has_active_images());
     assert!(app.frame_graphics(true).is_empty(), "freed only once");
+}
+
+#[tokio::test]
+async fn frame_graphics_tracks_active_images_for_upload_and_clear() {
+    let mut app = app();
+    assert!(!app.graphics.has_active_images());
+    app.shell.kitty_graphics = true;
+    app.host_kitty_graphics = Some(true);
+    let mut vt = hc_vt::Vt::new(80, 24, 0);
+    vt.enable_kitty_graphics().unwrap();
+    vt.feed(b"\x1b_Ga=T,f=32,s=2,v=2,i=7,c=4,r=2,q=2;/wAA/wD/AP8AAP///////w==\x1b\\");
+    crate::kitty_graphics::collect(
+        &mut app.graphics_frame,
+        "p1",
+        ratatui::layout::Rect::new(0, 0, 80, 24),
+        &vt,
+        &[],
+        (0, 0),
+    );
+    app.focused = Some("p1".into());
+    app.pane.want(Some(crate::app::pane::Spec {
+        terminal: "p1".into(),
+        role: crate::app::pane::Role::Active,
+    }));
+    app.pane.install_vt(vt);
+
+    let upload_cmds = String::from_utf8(app.frame_graphics(false)).unwrap();
+    assert!(upload_cmds.contains("\x1b_Ga=t"), "{upload_cmds:?}");
+    assert!(app.graphics.has_active_images());
+
+    // Disabling host graphics deletes all uploaded images and clears active state.
+    app.shell.kitty_graphics = false;
+    let clear_cmds = String::from_utf8(app.frame_graphics(false)).unwrap();
+    assert!(clear_cmds.contains("\x1b_Ga=d,d=I,i=10000,q=2;\x1b\\"));
+    assert!(!app.graphics.has_active_images());
 }
