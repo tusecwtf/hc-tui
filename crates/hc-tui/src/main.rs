@@ -34,6 +34,7 @@ fn main() -> ExitCode {
 /// Runs the client. A restart execs the installed binary only after the
 /// runtime is gone and `run_options` has restored the terminal.
 fn run_client(options: &Options) -> ExitCode {
+    hc_tui::term::install_panic_hook();
     let outcome = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

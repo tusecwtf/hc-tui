@@ -133,22 +133,55 @@ impl App {
             let claimed = self
                 .floats
                 .get(&key)
-                .map(|entry| entry.terminal.clone())
+                .map(|entry| (entry.terminal.clone(), entry.created_ms))
                 .or_else(|| {
                     self.popup.as_ref().and_then(|popup| {
-                        (popup.key.as_ref() == Some(&key)).then(|| popup.terminal.clone())
+                        (popup.key.as_ref() == Some(&key))
+                            .then(|| (popup.terminal.clone(), popup.created_ms))
                     })
                 });
             match claimed {
-                Some(existing) if existing == terminal => {}
-                // A different terminal already claims the key — this
-                // record is the duplicate.
-                Some(_) => self.submit_action(Action::Kill {
-                    terminal,
-                    created_ms,
-                    allow_gone: true,
-                }),
+                Some((existing, _)) if existing == terminal => {}
+                // Deterministic tie-breaker across racing clients: keep the
+                // older `(created_ms, terminal_id)` record and kill only the
+                // newer duplicate so both clients converge on one survivor.
+                Some((existing, existing_created_ms)) => {
+                    if (existing_created_ms, existing.as_str()) <= (created_ms, terminal.as_str()) {
+                        self.submit_action(Action::Kill {
+                            terminal,
+                            created_ms,
+                            allow_gone: true,
+                        });
+                    } else {
+                        self.submit_action(Action::Kill {
+                            terminal: existing.clone(),
+                            created_ms: existing_created_ms,
+                            allow_gone: true,
+                        });
+                        if self.floats.contains_key(&key) {
+                            self.size_leases.remove(&existing);
+                            let (width, height) =
+                                resolve_float_size(&self.live, &key.command, None, None);
+                            self.hide_float_passive(
+                                key,
+                                FloatEntry {
+                                    terminal,
+                                    width,
+                                    height,
+                                    restore: false,
+                                    created_ms,
+                                    seen: true,
+                                    owned_size: false,
+                                    kill_sent: false,
+                                },
+                            );
+                        }
+                    }
+                }
                 None => {
+                    // Preserve single-client restart adoption sizing (#75); once
+                    // another viewer claims the float, `floats_resize` sees
+                    // `is_passive_size().is_some()` and backs off without fighting.
                     let (width, height) = resolve_float_size(&self.live, &key.command, None, None);
                     self.hide_float(
                         key,
@@ -159,6 +192,7 @@ impl App {
                             restore: false,
                             created_ms,
                             seen: true,
+                            owned_size: true,
                             kill_sent: false,
                         },
                     );

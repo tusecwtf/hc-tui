@@ -95,6 +95,7 @@ mod tiled_geometry;
 pub(crate) mod update_flow;
 mod update_modal;
 mod view_sync;
+pub(crate) mod viewport_anchor;
 mod waiting;
 mod waiting_wire;
 mod wake;
@@ -481,8 +482,13 @@ pub struct App {
     /// Host-mode control writes (keyboard pop/push), injected by cli —
     /// headless tests get the no-op default.
     host_control: HostControlSink,
-    /// Optional native OS clipboard text write sink (used on Windows alongside OSC 52).
+    /// Optional native OS clipboard text write sink.
     host_clipboard_write: HostClipboardWriteSink,
+    /// Prefer OSC 52 over local OS clipboard tools (true over SSH/WSL/VS Code).
+    prefer_osc52: bool,
+    /// Optional cross-trigger callback probing the shared attach transport
+    /// when the watcher detects a sibling link drop.
+    attach_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Pane-bound forwarded presses — the reference's `InputLeaseTable`
     /// scoped to one local source and one attach. A routed press keeps
     /// a lease: repeats keep routing, releases close it, and a detach
@@ -565,6 +571,7 @@ pub struct App {
     herdr_app_sync_tx: Option<mpsc::Sender<herdr_app_sync::SyncWork>>,
     herdr_app_sync_task: Option<tokio::task::JoinHandle<()>>,
     herdr_app_synced: Arc<std::sync::Mutex<herdr_app_sync::SyncedMap>>,
+    herdr_app_backoff: Arc<std::sync::Mutex<herdr_app_sync::BackoffState>>,
     outer_focused: Option<bool>,
     probe: Arc<Probe>,
 }

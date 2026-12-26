@@ -278,6 +278,7 @@ impl App {
                         restore: true,
                         created_ms,
                         seen: false,
+                        owned_size: true,
                         kill_sent: false,
                     },
                 );

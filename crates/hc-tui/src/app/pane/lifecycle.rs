@@ -12,10 +12,13 @@ impl Pane {
     pub(super) fn spawn(&mut self, spec: Spec, intent: OpenIntent, attempts: u32) {
         // A fresh attach starts a fresh wire: any held synchronized frame
         // belonged to the previous wire and must never paint here.
+        let is_remote = self.remote_core || spec.terminal.contains('/');
+        self.pacing.remote = is_remote;
+        self.lazy_suspended = false;
         self.sync_output.clear();
-        self.sync_output.set_remote(spec.terminal.contains('/'));
+        self.sync_output.set_remote(is_remote);
         self.resize_burst.clear();
-        self.resize_burst.set_remote(spec.terminal.contains('/'));
+        self.resize_burst.set_remote(is_remote);
         // A screen handed over in this tick is installed first: the
         // retained paint stays on screen while the attach opens, and it
         // decides whether this open may ask for the screen alone.
@@ -44,6 +47,23 @@ impl Pane {
             self.discard_pending_incarnation();
         }
         let (cols, rows) = self.allocated;
+        let fast_recovery = intent.wire == WireOpen::Recovery
+            && spec.role == Role::Active
+            && is_remote
+            && !self.await_warm
+            && self.next_attach_history.is_none()
+            && self.attach_history > 0;
+        let history = if spec.role == Role::SizeLease || self.await_warm {
+            self.next_attach_history = None;
+            0
+        } else if fast_recovery {
+            self.needs_recovery_backfill = true;
+            0
+        } else {
+            self.next_attach_history
+                .take()
+                .unwrap_or(self.attach_history)
+        };
         let params = AttachParams {
             terminal: spec.terminal.clone(),
             observe: spec.role == Role::Observe,
@@ -54,14 +74,7 @@ impl Pane {
             // serialized scrollback on its attach is pure waste. A warm
             // attach already holds the scrollback it needs: it asks for
             // the screen only.
-            history: if spec.role == Role::SizeLease || self.await_warm {
-                self.next_attach_history = None;
-                0
-            } else {
-                self.next_attach_history
-                    .take()
-                    .unwrap_or(self.attach_history)
-            },
+            history,
             cols,
             rows,
             display: if spec.role != Role::Observe {
@@ -80,7 +93,7 @@ impl Pane {
         self.sync_pacing();
         let requested_history = params.history;
         let task = tokio::spawn(tasks::attach_task_paced(
-            open, params, spec.role, generation, ev, paced,
+            open, params, spec.role, generation, ev, paced, is_remote,
         ));
         self.state = State::Opening {
             generation,
@@ -415,6 +428,7 @@ impl Pane {
     /// then draw the oldest lines while the tail keeps scrolling.
     /// A key into a fresh popup lands exactly there.
     pub(crate) fn reset_scroll(&mut self) -> bool {
+        self.mark_viewport_tail();
         if self.spec().is_some_and(|spec| spec.role == Role::Active)
             && let Some(vt) = self.vt.as_mut()
         {

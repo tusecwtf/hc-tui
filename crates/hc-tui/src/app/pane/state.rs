@@ -224,6 +224,12 @@ pub(super) struct Live {
     pub(super) pending_reply: VecDeque<Vec<u8>>,
     /// Coalesces `WriterProgress` wakes so at most one is in flight on `ev`.
     pub(super) writer_progress: Arc<std::sync::atomic::AtomicBool>,
+    /// When this attach entered `Live` (used to reset retry backoff only
+    /// after surviving `STABLE_CONNECTION_PERIOD`).
+    pub(super) live_since: Instant,
+    /// Backoff attempt count carried from `Opening` so rapid connect-drop
+    /// flaps keep escalating instead of resetting to 250ms.
+    pub(super) prior_attempts: u32,
     /// A VT failure worth surfacing (never fatal).
     pub(super) vt_broken: Option<String>,
 }

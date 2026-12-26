@@ -96,7 +96,7 @@ fn two_tab_app(with_popup: bool) -> (App, FloatKey) {
     let key = FloatKey {
         owner: app.focused_owner_key().expect("a focused tab"), command: "alt+f".into(), };
     app.hide_float(key.clone(), FloatEntry { terminal: "t8".into(), width: Some(PopupSize::Percent(80)),
-            height: Some(PopupSize::Percent(80)), restore: true, created_ms: 8, seen: false, kill_sent: false, });
+            height: Some(PopupSize::Percent(80)), restore: true, created_ms: 8, seen: false, owned_size: true, kill_sent: false, });
     app.focused = Some("t3".into());
     app.refresh_projection();
     if with_popup {

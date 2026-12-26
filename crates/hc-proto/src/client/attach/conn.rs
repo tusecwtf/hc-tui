@@ -26,10 +26,17 @@ use crate::method;
 use crate::terminal::{AttachParams, AttachResult};
 use crate::transport::{self, Guard, ReadHalf, WriteHalf};
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
+
+/// Send a lightweight liveness probe on real attach transports after this much
+/// inbound silence (detecting 5G blackholes far faster than OpenSSH 60s).
+const ATTACH_LIVENESS_IDLE: Duration = Duration::from_secs(15);
+/// Timeout for the channel-0 liveness probe before declaring the wire dead.
+const ATTACH_LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One live shared connection: the negotiated `hello` every attach
 /// shares, the channel-0 control wire, the channel table and the two
@@ -47,6 +54,9 @@ pub(super) struct Conn {
     pub(super) attach_calls: Arc<AttachCalls>,
     /// Wakes the shared writer for any channel's work.
     work: Arc<Notify>,
+    /// Monotonic millis (relative to `epoch`) of the last received frame.
+    last_rx_ms: Arc<AtomicU64>,
+    epoch: Instant,
     /// Live claims — opens in flight plus installed attaches. The last
     /// one's `leave` shuts the connection down.
     count: Mutex<usize>,
@@ -154,6 +164,7 @@ impl Conn {
         guard: Option<Guard>,
         hello: HelloResult,
     ) -> Arc<Conn> {
+        let has_guard = guard.is_some();
         let (ctrl, ctrl_rx) = mpsc::channel(CTRL_QUEUE);
         let conn = Arc::new(Conn {
             hello: Arc::new(hello),
@@ -166,6 +177,8 @@ impl Conn {
             channels: Arc::new(Mutex::new(Channels::default())),
             attach_calls: Arc::new(AttachCalls::default()),
             work: Arc::new(Notify::new()),
+            last_rx_ms: Arc::new(AtomicU64::new(0)),
+            epoch: Instant::now(),
             count: Mutex::new(0),
             dead: AtomicBool::new(false),
             guard: Mutex::new(guard),
@@ -184,6 +197,8 @@ impl Conn {
             wire: Arc::clone(&conn.wire),
             channels: Arc::clone(&conn.channels),
             attach_calls: Arc::clone(&conn.attach_calls),
+            last_rx_ms: Arc::clone(&conn.last_rx_ms),
+            epoch: conn.epoch,
         };
         let reader_task = tokio::spawn(mux::read_loop(reader, cells, on_end(&conn)));
         let writer_end = {
@@ -201,8 +216,59 @@ impl Conn {
             Arc::clone(&conn.work),
             writer_end,
         ));
-        *lock(&conn.tasks) = vec![reader_task, writer_task];
+        let mut tasks = vec![reader_task, writer_task];
+        // Only run proactive channel-0 liveness probes on real transports
+        // (scripted in-memory mock tests may not serve `machine.list`).
+        if has_guard
+            && Capabilities::new(&conn.hello).is_ok_and(|c| c.has_method(method::MACHINE_LIST))
+        {
+            let weak = Arc::downgrade(&conn);
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(ATTACH_LIVENESS_IDLE).await;
+                    let Some(conn) = weak.upgrade() else {
+                        return;
+                    };
+                    if conn.dead() {
+                        return;
+                    }
+                    let has_claims = *lock(&conn.count) > 0;
+                    let idle_ms = (conn.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64)
+                        .saturating_sub(conn.last_rx_ms.load(Ordering::Acquire));
+                    if has_claims && Duration::from_millis(idle_ms) >= ATTACH_LIVENESS_IDLE {
+                        conn.probe_liveness_now();
+                    }
+                }
+            }));
+        }
+        *lock(&conn.tasks) = tasks;
         conn
+    }
+
+    /// Triggers a single non-overlapping channel-0 liveness probe. A timeout
+    /// tears down the dead connection so panes reconnect without waiting for
+    /// OpenSSH `ServerAlive` (60s).
+    pub(super) fn probe_liveness_now(self: &Arc<Self>) {
+        if self.dead()
+            || !Capabilities::new(&self.hello).is_ok_and(|c| c.has_method(method::MACHINE_LIST))
+            || self.wire.probing.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let conn = Arc::clone(self);
+        tokio::spawn(async move {
+            let res = call::wire_call(
+                &conn.wire,
+                method::MACHINE_LIST,
+                None,
+                ATTACH_LIVENESS_TIMEOUT,
+            )
+            .await;
+            conn.wire.probing.store(false, Ordering::SeqCst);
+            if matches!(res, Err(CallError::Timeout)) {
+                conn.died(Some("attach wire liveness timeout".into()), true);
+            }
+        });
     }
 
     /// Whether the connection is dead — latched at `died`'s start.

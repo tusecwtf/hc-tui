@@ -25,7 +25,9 @@
 //!   keys/paste queue only for the attach generation they were typed
 //!   under, and encode only under the fresh post-paint VT.
 
+mod anchor;
 mod close;
+mod cursor_settle;
 mod down;
 mod held;
 mod notices;
@@ -125,6 +127,12 @@ pub struct Pane {
     /// The surface `vt` last painted into — moves with the VT so a
     /// retained screen keeps its warm cache across pane handoffs.
     render_cache: Option<render_cache::PaneRenderCache>,
+    /// Width-independent viewport anchor preserved across foreign resizes,
+    /// cold reconnects, and two-phase backfill swaps.
+    saved_anchor: Option<crate::app::viewport_anchor::ViewportAnchor>,
+    /// Live Ghostty tracked pin pointing at the viewport top row when scrolled
+    /// into history.
+    tracked_anchor: Option<hc_vt::TrackedRow>,
     /// The core grid the retained VT renders, when known.
     vt_grid: (u16, u16),
     /// Allocated inner size as last reported by the layout.
@@ -170,6 +178,14 @@ pub struct Pane {
     pub(crate) pending_clipboard: Vec<Vec<u8>>,
     /// Off-tab pacing; the watched flag is `off_tab && fresh paint`.
     pacing: pacing::Pacing,
+    /// True when this pane belongs to a remote `--remote` core session.
+    remote_core: bool,
+    /// True when an off-tab remote `Standby` pane paused recovery after a
+    /// transport drop to avoid a `64 × history` cold-attach thundering herd.
+    lazy_suspended: bool,
+    /// Set when a remote `Active` wire recovers with `history: 0` fast boot
+    /// so `App` pairs it with a Phase-2 background full-history hydrator.
+    needs_recovery_backfill: bool,
     /// `[advanced] scrollback_limit_bytes` — the VT budget for every role
     /// that builds one. Set once by the app at construction.
     scrollback_bytes: usize,
@@ -192,6 +208,8 @@ pub struct Pane {
     /// Offscreen coalescer for unbracketed remote post-resize redraws (e.g.
     /// Windows ConPTY `ResizePseudoConsole` repaints without `?2026h/l`).
     resize_burst: resize_burst::ResizeBurst,
+    /// Cursor position settling for Windows ConPTY unbracketed redraws.
+    cursor_settle: cursor_settle::CursorPositionSettleState,
     /// Attach attempts made (probe).
     pub attaches: u64,
 }
@@ -230,6 +248,8 @@ impl Pane {
             await_warm: false,
             warm_expect: None,
             render_cache: None,
+            saved_anchor: None,
+            tracked_anchor: None,
             vt_grid: (80, 24),
             allocated: (80, 24),
             outer_focus: None,
@@ -248,6 +268,9 @@ impl Pane {
             pending_bells: 0,
             pending_clipboard: Vec::new(),
             pacing: pacing::Pacing::default(),
+            remote_core: false,
+            lazy_suspended: false,
+            needs_recovery_backfill: false,
             scrollback_bytes: crate::config::DEFAULT_SCROLLBACK_LIMIT_BYTES,
             attach_history: crate::config::DEFAULT_ATTACH_HISTORY_LINES,
             next_attach_history: None,
@@ -255,8 +278,21 @@ impl Pane {
             kitty_graphics: false,
             sync_output: sync_output::SyncOutput::default(),
             resize_burst: resize_burst::ResizeBurst::default(),
+            cursor_settle: cursor_settle::CursorPositionSettleState::default(),
             attaches: 0,
         }
+    }
+
+    /// Marks whether this pane targets a `--remote` core session so off-tab
+    /// standby pacing and lazy recovery apply even to unprefixed addresses.
+    pub(crate) fn set_remote_core(&mut self, remote: bool) {
+        self.remote_core = remote;
+        self.pacing.remote = remote || self.target().is_some_and(|t| t.contains('/'));
+        self.sync_pacing();
+    }
+
+    pub(crate) fn take_recovery_backfill_request(&mut self) -> bool {
+        std::mem::take(&mut self.needs_recovery_backfill)
     }
 
     /// `[advanced] scrollback_limit_bytes`: the VT budget for this pane.

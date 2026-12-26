@@ -305,6 +305,15 @@ fn clamp_to_pane(screen_col: u16, screen_row: u16, pane_inner: Rect) -> (u16, u1
     (clamped_row - pane_inner.y, clamped_col - pane_inner.x)
 }
 
+/// Whether clipboard copies should prefer OSC 52 over local OS clipboard
+/// tools (true over SSH, WSL, or VS Code integrated terminals; false locally).
+pub(crate) fn should_prefer_osc52() -> bool {
+    ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT", "WSL_DISTRO_NAME"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+        || std::env::var("TERM_PROGRAM").is_ok_and(|v| v.eq_ignore_ascii_case("vscode"))
+}
+
 /// OSC 52 format: `ESC ] 52 ; c ; <base64> BEL`.
 ///
 /// Some terminals still only honor BEL-terminated OSC 52 writes, so herdr

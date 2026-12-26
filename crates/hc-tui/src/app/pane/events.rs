@@ -282,7 +282,14 @@ impl Pane {
                 self.vt_grid = grid;
                 if let Some(vt) = &mut self.vt
                     && !live.paint_gate.await_paint()
-                    && let Err(e) = vt.resize(grid.0, grid.1)
+                    && let Err(e) = Self::resize_vt_preserving_anchor(
+                        vt,
+                        grid,
+                        live.size_owned,
+                        self.incarnation,
+                        &mut self.saved_anchor,
+                        &mut self.tracked_anchor,
+                    )
                 {
                     live.vt_broken = Some(format!("resize: {e}"));
                 }
@@ -305,15 +312,17 @@ impl Pane {
                     }
                 };
                 live.expect_core_repaint = false;
+                let next_attempts = down::next_backoff_attempts(live, now);
                 leave_live(live);
-                self.arm_down(spec, why, 0, now);
+                self.arm_down(spec, why, next_attempts, now);
             }
             Output::Failed(reason) => {
                 let spec = live.spec.clone();
                 let why = format!("failed: {}", crate::sidebar::clean(&reason));
                 live.expect_core_repaint = false;
+                let next_attempts = down::next_backoff_attempts(live, now);
                 leave_live(live);
-                self.arm_down(spec, why, 0, now);
+                self.arm_down(spec, why, next_attempts, now);
             }
             Output::SizeControl { cols, rows, leads } => {
                 // Ordered grid and leadership notice before subsequent DATA.
@@ -353,7 +362,14 @@ impl Pane {
                     }
                 } else if let Some(vt) = &mut self.vt
                     && vt.size() != Ok(grid)
-                    && let Err(e) = vt.resize(grid.0, grid.1)
+                    && let Err(e) = Self::resize_vt_preserving_anchor(
+                        vt,
+                        grid,
+                        leads,
+                        self.incarnation,
+                        &mut self.saved_anchor,
+                        &mut self.tracked_anchor,
+                    )
                 {
                     live.vt_broken = Some(format!("resize: {e}"));
                 }

@@ -21,6 +21,7 @@
 //! Not here: sidebar state, status detection (the core API is the only
 //! source), selection/copy UX, and win32 input translation.
 
+mod anchor;
 mod cursor;
 mod data;
 mod ffi;
@@ -35,6 +36,7 @@ mod screen_text;
 mod text;
 mod vt;
 
+pub use anchor::{ScreenLineRow, TrackedRow};
 pub use data::{
     Cell, CellColor, Colors, Cursor, CursorShape, Dirty, Frame, Rgb, Row, Underline, Wide,
 };

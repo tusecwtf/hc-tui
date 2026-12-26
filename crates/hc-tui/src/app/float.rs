@@ -45,6 +45,9 @@ pub(super) struct FloatEntry {
     pub created_ms: u64,
     /// Inventory-lag guard, same as `PopupState.seen`.
     pub seen: bool,
+    /// True when this client created or actively claimed this float; false
+    /// when discovered passively from another client's inventory labels.
+    pub owned_size: bool,
     /// The owner-gone kill already left — send the RPC once; the entry
     /// stays until the record actually leaves inventory.
     pub kill_sent: bool,
@@ -239,10 +242,15 @@ impl App {
         if let Some(geometry) = resolve_popup_geometry(width, height, self.float_area()) {
             popup_fit(&mut pane, geometry);
         }
-        pane.want(Some(Spec {
-            terminal: popup.terminal.clone(),
-            role: Role::SizeLease,
-        }));
+        // Keep persistent floats on their live `observe: false` stream via
+        // in-place `Active -> Standby` when possible (preserving VT & avoiding
+        // cold reattach on toggle); fall back to `SizeLease` otherwise.
+        if !pane.demote_to_standby() {
+            pane.want(Some(Spec {
+                terminal: popup.terminal.clone(),
+                role: Role::SizeLease,
+            }));
+        }
         pane.on_view(&self.view);
         self.size_leases.insert(popup.terminal.clone(), pane);
         self.floats.insert(
@@ -254,6 +262,7 @@ impl App {
                 restore,
                 created_ms: popup.created_ms,
                 seen: popup.seen,
+                owned_size: true,
                 kill_sent: false,
             },
         );
@@ -261,7 +270,8 @@ impl App {
     }
 
     /// Show a hidden float: the lease leaves `size_leases`, the pane
-    /// reattaches `Role::Active` at the requested geometry.
+    /// promotes in place to `Role::Active` (or attaches `Active` if it was
+    /// parked on a `SizeLease`).
     fn promote_float(&mut self, key: &FloatKey) {
         let Some(entry) = self.floats.remove(key) else {
             return;
@@ -274,13 +284,18 @@ impl App {
             .size_leases
             .remove(&entry.terminal)
             .unwrap_or_else(|| self.new_pane());
-        if let Some(geometry) = resolve_popup_geometry(width, height, self.float_area()) {
-            popup_fit(&mut pane, geometry);
+        let alloc = resolve_popup_geometry(width, height, self.float_area())
+            .map(|geometry| {
+                popup_fit(&mut pane, geometry);
+                (geometry.terminal_cols, geometry.terminal_rows)
+            })
+            .unwrap_or_else(|| pane.allocated_size());
+        if !pane.promote_to_active(alloc, pane::OpenIntent::LOCAL, self.outer_focused) {
+            pane.want(Some(Spec {
+                terminal: entry.terminal.clone(),
+                role: Role::Active,
+            }));
         }
-        pane.want(Some(Spec {
-            terminal: entry.terminal.clone(),
-            role: Role::Active,
-        }));
         pane.on_view(&self.view);
         self.popup = Some(PopupState {
             pane,
@@ -339,7 +354,28 @@ impl App {
     /// rediscovered record. The lease takes the resolved popup geometry,
     /// falling back to the record's own size only when the surface cannot
     /// fit a minimum popup.
-    pub(super) fn hide_float(&mut self, key: FloatKey, mut entry: FloatEntry) {
+    pub(super) fn hide_float(&mut self, key: FloatKey, entry: FloatEntry) {
+        self.hide_float_with_intent(key, entry, pane::SizeIntent::Claim, pane::OpenIntent::LOCAL);
+    }
+
+    /// Passively tracks a float discovered from another client's inventory
+    /// labels without stealing PTY size ownership.
+    pub(super) fn hide_float_passive(&mut self, key: FloatKey, entry: FloatEntry) {
+        self.hide_float_with_intent(
+            key,
+            entry,
+            pane::SizeIntent::Passive,
+            pane::OpenIntent::PASSIVE,
+        );
+    }
+
+    fn hide_float_with_intent(
+        &mut self,
+        key: FloatKey,
+        mut entry: FloatEntry,
+        size_intent: pane::SizeIntent,
+        open_intent: pane::OpenIntent,
+    ) {
         let (width, height) = self.float_size(&key.command, entry.width, entry.height);
         entry.width = width;
         entry.height = height;
@@ -353,11 +389,14 @@ impl App {
                     .map(|term| (term.cols, term.rows))
             })
             .unwrap_or((80, 24));
-        lease.allocated(cols.max(1), rows.max(1));
-        lease.want(Some(Spec {
-            terminal: entry.terminal.clone(),
-            role: Role::SizeLease,
-        }));
+        lease.allocate(cols.max(1), rows.max(1), size_intent);
+        lease.want_with_intent(
+            Some(Spec {
+                terminal: entry.terminal.clone(),
+                role: Role::SizeLease,
+            }),
+            open_intent,
+        );
         lease.on_view(&self.view);
         let terminal = entry.terminal.clone();
         self.drop_float(&key, Some(terminal.as_str()));
@@ -398,8 +437,10 @@ impl App {
                 resolve_float_size(&self.live, &key.command, entry.width, entry.height);
             entry.width = width;
             entry.height = height;
-            if let Some(geometry) = resolve_popup_geometry(width, height, area)
+            if entry.owned_size
+                && let Some(geometry) = resolve_popup_geometry(width, height, area)
                 && let Some(lease) = self.size_leases.get_mut(&entry.terminal)
+                && lease.is_passive_size().is_none()
             {
                 popup_fit(lease, geometry);
             }

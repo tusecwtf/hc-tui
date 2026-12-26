@@ -3,6 +3,34 @@
 //! never work — never a hot retry loop.
 use super::*;
 
+/// A live attach must survive this long before a later disconnect resets
+/// retry backoff back to `RETRY_MIN`.
+pub(super) const STABLE_CONNECTION_PERIOD: Duration = Duration::from_secs(45);
+
+fn jitter_delay(base: Duration, attempts: u32) -> Duration {
+    let nanos = base.as_nanos() as u64;
+    if nanos == 0 {
+        return base;
+    }
+    let clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mix = clock
+        .wrapping_add(u64::from(attempts).wrapping_mul(0x9e37_79b9))
+        .wrapping_mul(0x517c_c1b7_2722_0a95);
+    let factor = 80 + ((mix >> 32) % 41);
+    Duration::from_nanos(nanos.saturating_mul(factor) / 100)
+}
+
+pub(super) fn next_backoff_attempts(live: &Live, now: Instant) -> u32 {
+    if now.duration_since(live.live_since) >= STABLE_CONNECTION_PERIOD {
+        0
+    } else {
+        live.prior_attempts
+    }
+}
+
 impl Pane {
     /// The open failed: bounded backoff (carrying prior attempts) before
     /// the next try. An `unsupported` answer means the core cannot
@@ -34,11 +62,14 @@ impl Pane {
             return; // already Down/Gone — keep the recorded reason
         };
         let spec = live.spec.clone();
+        let next_attempts = next_backoff_attempts(live, now);
         leave_live(live);
-        self.arm_down(spec, "the attach stream ended".into(), 0, now);
+        self.arm_down(spec, "the attach stream ended".into(), next_attempts, now);
     }
 
-    /// Parks `spec` in `Down` with exponential backoff.
+    /// Parks `spec` in `Down` with exponential backoff and ±20% jitter.
+    /// Off-tab remote `Standby` panes defer recovery until revisited so a
+    /// transport drop cannot trigger a `64 × history` reconnect storm.
     pub(super) fn arm_down(&mut self, spec: Spec, reason: String, attempts: u32, now: Instant) {
         if matches!(self.state, State::Live(_)) {
             self.discard_pending_incarnation();
@@ -46,14 +77,25 @@ impl Pane {
         // The wire is gone: it may have missed bytes, so its VT is no
         // longer current and no attach may continue it.
         self.wire_lost();
-        let delay = RETRY_MIN
+        if self.pacing.off_tab && self.pacing.remote && spec.role == Role::Standby {
+            self.lazy_suspended = true;
+            self.state = State::Down {
+                spec,
+                reason,
+                retry_at: now + Duration::from_secs(3600 * 24 * 365),
+                attempts: attempts.saturating_add(1),
+            };
+            return;
+        }
+        let base = RETRY_MIN
             .saturating_mul(1u32 << attempts.min(10))
             .min(RETRY_MAX);
+        let delay = jitter_delay(base, attempts).min(RETRY_MAX);
         self.state = State::Down {
             spec,
             reason,
             retry_at: now + delay,
-            attempts: attempts + 1,
+            attempts: attempts.saturating_add(1),
         };
     }
 }

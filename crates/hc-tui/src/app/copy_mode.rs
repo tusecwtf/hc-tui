@@ -272,12 +272,32 @@ impl App {
             let coordinates_changed = copy_mode.geometry != geometry
                 || copy_mode.alternate_screen_active != alternate_screen_active;
             if copy_mode.content_revision != content_revision || coordinates_changed {
+                let prev_viewport_top = copy_mode
+                    .max_offset_from_bottom
+                    .saturating_sub(copy_mode.offset_from_bottom);
+                let rel_cursor_row =
+                    (copy_mode.cursor.row as usize).saturating_sub(prev_viewport_top);
                 copy_mode.content_revision = content_revision;
                 copy_mode.geometry = geometry;
                 copy_mode.alternate_screen_active = alternate_screen_active;
                 if coordinates_changed {
                     copy_mode.selection = None;
                     invalidate_selection = true;
+                    if let Some(scroll) = scroll {
+                        let new_top = scroll
+                            .max_offset_from_bottom
+                            .saturating_sub(scroll.offset_from_bottom);
+                        let max_rel = usize::from(inner_rect.height.saturating_sub(1));
+                        copy_mode.cursor.row = new_top
+                            .saturating_add(rel_cursor_row.min(max_rel))
+                            .min(u32::MAX as usize)
+                            as u32;
+                        copy_mode.cursor.col =
+                            copy_mode.cursor.col.min(inner_rect.width.saturating_sub(1));
+                        copy_mode.entry_offset_from_bottom = copy_mode
+                            .entry_offset_from_bottom
+                            .min(scroll.max_offset_from_bottom);
+                    }
                 }
                 copy_mode.search_matches.clear();
                 copy_mode.search_total = 0;

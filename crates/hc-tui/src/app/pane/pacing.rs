@@ -17,6 +17,11 @@ use super::*;
 /// next flush against the same epoch, so all their flushes land inside
 /// one `drain_pane_events` turn.
 pub(crate) const OFF_TAB_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+/// Slower shared flush grid for off-tab *remote* standby panes so background
+/// output bursts cannot starve the focused pane over 5G/Tailscale links.
+pub(crate) const OFF_TAB_REMOTE_FLUSH_INTERVAL: Duration = Duration::from_millis(2000);
+/// Credit step withheld on off-tab remote panes until flush or cap.
+const OFF_TAB_REMOTE_MAX_BUFFERED: usize = 64 * 1024;
 
 /// Replacement paint after `Output::Resize` bypasses pacing this long
 /// or until the `?9001` marker lands — a paced buffer must never stall
@@ -39,13 +44,18 @@ const SIZE_LEASE_CREDIT_STEP: usize = hc_proto::frame::INITIAL_CREDIT as usize /
 /// to the attach actor's forward loop.
 pub(super) struct Pacing {
     pub(super) off_tab: bool,
+    pub(super) remote: bool,
     tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl Default for Pacing {
     fn default() -> Self {
         let (tx, _rx) = tokio::sync::watch::channel(false);
-        Pacing { off_tab: false, tx }
+        Pacing {
+            off_tab: false,
+            remote: false,
+            tx,
+        }
     }
 }
 
@@ -58,9 +68,17 @@ impl Pacing {
 
 impl Pane {
     /// `App::sync_observers` marks observers outside the visible set;
-    /// visible observers are rendered surfaces and stay live.
+    /// visible observers are rendered surfaces and stay live. Returning to
+    /// visibility wakes a lazily suspended off-tab remote standby pane.
     pub(crate) fn set_off_tab(&mut self, off_tab: bool) {
         self.pacing.off_tab = off_tab;
+        if !off_tab && self.lazy_suspended {
+            self.lazy_suspended = false;
+            if let State::Down { spec, .. } = &self.state {
+                let spec = spec.clone();
+                self.spawn(spec, OpenIntent::RECOVERY, 0);
+            }
+        }
         self.sync_pacing();
     }
 
@@ -79,11 +97,16 @@ impl Pane {
 
 /// The next shared-grid instant after `now`: every paced observer
 /// lands on the same tick.
+#[cfg(test)]
 fn next_off_tab_tick(now: tokio::time::Instant) -> tokio::time::Instant {
+    next_grid_tick(now, OFF_TAB_FLUSH_INTERVAL)
+}
+
+fn next_grid_tick(now: tokio::time::Instant, interval: Duration) -> tokio::time::Instant {
     static EPOCH: std::sync::LazyLock<tokio::time::Instant> =
         std::sync::LazyLock::new(tokio::time::Instant::now);
     let elapsed_ms = now.saturating_duration_since(*EPOCH).as_millis() as u64;
-    let step = OFF_TAB_FLUSH_INTERVAL.as_millis() as u64;
+    let step = interval.as_millis().max(1) as u64;
     *EPOCH + Duration::from_millis(((elapsed_ms / step) + 1) * step)
 }
 
@@ -120,13 +143,30 @@ async fn send_out(ev: &mpsc::Sender<PaneEv>, generation: u64, out: Output) -> bo
 /// and drops Control exactly as before; observers pace off-tab DATA
 /// onto the shared grid while every other event keeps wire order —
 /// a resize or close flushes the buffer ahead of itself.
+#[cfg(test)]
 pub(super) async fn forward_stream(
     attach: &Arc<Attach>,
     role: Role,
     generation: u64,
     ev: &mpsc::Sender<PaneEv>,
-    mut paced: tokio::sync::watch::Receiver<bool>,
+    paced: tokio::sync::watch::Receiver<bool>,
 ) {
+    forward_stream_with_interval(attach, role, generation, ev, paced, false).await;
+}
+
+pub(super) async fn forward_stream_with_interval(
+    attach: &Arc<Attach>,
+    role: Role,
+    generation: u64,
+    ev: &mpsc::Sender<PaneEv>,
+    mut paced: tokio::sync::watch::Receiver<bool>,
+    remote: bool,
+) {
+    let flush_interval = if remote {
+        OFF_TAB_REMOTE_FLUSH_INTERVAL
+    } else {
+        OFF_TAB_FLUSH_INTERVAL
+    };
     // Buffered bytes plus their flush instant ride one state: the
     // tick flushes whatever accumulated since the arm.
     let mut buffered: Vec<u8> = Vec::new();
@@ -244,9 +284,13 @@ pub(super) async fn forward_stream(
                             }
                         } else {
                             buffered.extend_from_slice(&bytes);
-                            flush_at.get_or_insert_with(|| {
-                                next_off_tab_tick(tokio::time::Instant::now())
-                            });
+                            if remote && buffered.len() >= OFF_TAB_REMOTE_MAX_BUFFERED {
+                                flush!();
+                            } else {
+                                flush_at.get_or_insert_with(|| {
+                                    next_grid_tick(tokio::time::Instant::now(), flush_interval)
+                                });
+                            }
                             if ev.is_closed() {
                                 return;
                             }

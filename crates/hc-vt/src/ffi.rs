@@ -16,6 +16,7 @@ pub type Terminal = *mut c_void;
 pub type RenderState = *mut c_void;
 pub type RowIterator = *mut c_void;
 pub type RowCells = *mut c_void;
+pub type TrackedGridRef = *mut c_void;
 pub type KeyEncoder = *mut c_void;
 pub type KeyEvent = *mut c_void;
 /// `GhosttyRow` — an opaque packed row handle from a grid ref.
@@ -130,6 +131,7 @@ pub const CELL_STYLE: i32 = 2;
 pub const CELL_GRAPHEMES_LEN: i32 = 3;
 pub const CELL_BG_COLOR: i32 = 5;
 pub const CELL_FG_COLOR: i32 = 6;
+pub const CELL_HAS_STYLING: i32 = 8;
 pub const CELL_GRAPHEMES_UTF8: i32 = 9;
 
 // Packed cell fields (GhosttyCellData).
@@ -424,6 +426,19 @@ unsafe extern "C" {
     pub fn ghostty_terminal_vt_write(t: Terminal, data: *const u8, len: usize);
     pub fn ghostty_terminal_scroll_viewport(t: Terminal, behavior: ScrollViewport);
     pub fn ghostty_terminal_grid_ref(t: Terminal, point: Point, out: *mut GridRef) -> i32;
+    pub fn ghostty_terminal_grid_ref_track(
+        t: Terminal,
+        point: Point,
+        out: *mut TrackedGridRef,
+    ) -> i32;
+    pub fn ghostty_tracked_grid_ref_free(ref_: TrackedGridRef);
+    pub fn ghostty_tracked_grid_ref_has_value(ref_: TrackedGridRef) -> bool;
+    pub fn ghostty_tracked_grid_ref_point(
+        ref_: TrackedGridRef,
+        tag: i32,
+        out_point: *mut PointCoordinate,
+    ) -> i32;
+    pub fn ghostty_tracked_grid_ref_set(ref_: TrackedGridRef, t: Terminal, point: Point) -> i32;
     pub fn ghostty_grid_ref_cell(ref_: *const GridRef, out_cell: *mut u64) -> i32;
     pub fn ghostty_grid_ref_row(ref_: *const GridRef, out_row: *mut Row) -> i32;
     pub fn ghostty_grid_ref_graphemes(
@@ -475,12 +490,20 @@ unsafe extern "C" {
     ) -> i32;
     pub fn ghostty_render_state_row_iterator_free(it: RowIterator);
     pub fn ghostty_render_state_row_iterator_next(it: RowIterator) -> bool;
+    pub fn ghostty_render_state_row_iterator_next_dirty(it: RowIterator, out_y: *mut u16) -> bool;
     pub fn ghostty_render_state_row_get(it: RowIterator, data: i32, out: *mut c_void) -> i32;
 
     pub fn ghostty_render_state_row_cells_new(alloc: *const c_void, out: *mut RowCells) -> i32;
     pub fn ghostty_render_state_row_cells_free(c: RowCells);
     pub fn ghostty_render_state_row_cells_next(c: RowCells) -> bool;
     pub fn ghostty_render_state_row_cells_get(c: RowCells, data: i32, out: *mut c_void) -> i32;
+    pub fn ghostty_render_state_row_cells_get_multi(
+        c: RowCells,
+        count: usize,
+        keys: *const i32,
+        values: *mut *mut c_void,
+        out_written: *mut usize,
+    ) -> i32;
 
     pub fn ghostty_cell_get(cell: u64, data: i32, out: *mut c_void) -> i32;
 

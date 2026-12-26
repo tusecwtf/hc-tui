@@ -11,15 +11,96 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_ATTEMPTS: usize = 8;
 const MAX_DOC_BYTES: usize = 1024 * 1024;
+
+/// Hashable split-tree descriptor preserving `row`/`col` orientation and
+/// relative weights when syncing tabs into `doc("herdr-app")`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LayoutSpec {
+    Leaf(String),
+    Split {
+        /// `false` = side-by-side (`"row"`), `true` = stacked (`"col"`).
+        vertical: bool,
+        /// Basis points `[1000, 9000]` representing the first child's ratio.
+        first_bps: u32,
+        first: Box<LayoutSpec>,
+        second: Box<LayoutSpec>,
+    },
+}
+
+impl LayoutSpec {
+    pub fn from_tree(tree: &crate::structure::Tree) -> Self {
+        match tree {
+            crate::structure::Tree::Pane { terminal } => {
+                let local = terminal.rsplit('/').next().unwrap_or(terminal);
+                Self::Leaf(local.to_owned())
+            }
+            crate::structure::Tree::Split {
+                vertical,
+                ratio,
+                first,
+                second,
+            } => {
+                let clamped = if ratio.is_finite() {
+                    ratio.clamp(0.1, 0.9)
+                } else {
+                    0.5
+                };
+                Self::Split {
+                    vertical: *vertical,
+                    first_bps: (clamped * 10_000.0).round() as u32,
+                    first: Box::new(Self::from_tree(first)),
+                    second: Box::new(Self::from_tree(second)),
+                }
+            }
+        }
+    }
+
+    fn to_json(&self, weight: f64, keep: &BTreeSet<String>) -> Option<Value> {
+        match self {
+            Self::Leaf(term) => keep
+                .contains(term)
+                .then(|| block_node_weighted(term, weight)),
+            Self::Split {
+                vertical,
+                first_bps,
+                first,
+                second,
+            } => {
+                let r1 = (*first_bps as f64 / 10_000.0).clamp(0.1, 0.9);
+                let r2 = 1.0 - r1;
+                let left = first.to_json(r1, keep);
+                let right = second.to_json(r2, keep);
+                match (left, right) {
+                    (Some(a), Some(b)) => Some(json!({
+                        "type": if *vertical { "col" } else { "row" },
+                        "size": { "weight": weight },
+                        "children": [a, b],
+                    })),
+                    (Some(a), None) => Some(reweight(a, weight)),
+                    (None, Some(b)) => Some(reweight(b, weight)),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+}
+
+fn reweight(mut node: Value, weight: f64) -> Value {
+    if let Some(obj) = node.as_object_mut() {
+        obj.insert("size".into(), json!({ "weight": weight }));
+    }
+    node
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DesiredTab {
     pub raw_tab: String,
     pub custom_name: Option<String>,
     pub local_terminals: Vec<String>,
+    pub layout: Option<LayoutSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -38,27 +119,43 @@ pub struct SyncPlan {
     pub live_local_terminals: BTreeSet<String>,
 }
 
-pub(crate) async fn sync_on_core(client: &Client, plan: SyncPlan) -> Result<(), String> {
+pub(crate) async fn sync_on_core(
+    client: &Client,
+    plan: SyncPlan,
+    initial_doc: Option<(Value, u64)>,
+) -> Result<(), String> {
     if client.explain_unavailable("doc.get").is_some()
         || client.explain_unavailable("doc.set").is_some()
     {
         return Ok(());
     }
-    tokio::time::timeout(SYNC_TIMEOUT, sync_inner(client, &plan))
+    tokio::time::timeout(SYNC_TIMEOUT, sync_inner(client, &plan, initial_doc))
         .await
         .map_err(|_| "herdr-app sync timed out".to_owned())?
 }
 
-async fn sync_inner(client: &Client, plan: &SyncPlan) -> Result<(), String> {
+async fn sync_inner(
+    client: &Client,
+    plan: &SyncPlan,
+    mut initial_doc: Option<(Value, u64)>,
+) -> Result<(), String> {
     for _ in 0..MAX_ATTEMPTS {
-        let current = client
-            .doc_get(DocGetParams {
-                name: "herdr-app".into(),
-                on: plan.machine.clone(),
-            })
-            .await
-            .map_err(|e| format!("herdr-app read failed: {e}"))?;
-        let Some(next) = reconcile_document(&current.value, current.version, plan)? else {
+        let (value, version) = match initial_doc.take() {
+            // Attempt 0 reuses the watcher's cached `(value, version)` for a
+            // 1-RTT CAS write; conflicts fall back to a fresh `doc.get`.
+            Some(cached) => cached,
+            None => {
+                let current = client
+                    .doc_get(DocGetParams {
+                        name: "herdr-app".into(),
+                        on: plan.machine.clone(),
+                    })
+                    .await
+                    .map_err(|e| format!("herdr-app read failed: {e}"))?;
+                (current.value, current.version)
+            }
+        };
+        let Some(next) = reconcile_document(&value, version, plan)? else {
             return Ok(());
         };
         if serde_json::to_vec(&next).map_err(|e| e.to_string())?.len() > MAX_DOC_BYTES {
@@ -69,7 +166,7 @@ async fn sync_inner(client: &Client, plan: &SyncPlan) -> Result<(), String> {
                 name: "herdr-app".into(),
                 on: plan.machine.clone(),
                 value: next,
-                version: current.version,
+                version,
             })
             .await
         {
@@ -223,28 +320,36 @@ pub(crate) fn reconcile_document(
                     }
                 }
             } else {
-                let fresh_terms: Vec<&String> = d_tab
+                let fresh_terms: BTreeSet<String> = d_tab
                     .local_terminals
                     .iter()
                     .filter(|term| !term.is_empty() && !existing_terms.contains(term.as_str()))
+                    .cloned()
                     .collect();
                 if fresh_terms.is_empty() {
                     continue;
                 }
-                let children: Vec<Value> = fresh_terms
-                    .iter()
-                    .map(|term| {
-                        existing_terms.insert((*term).clone());
-                        block_node(term)
-                    })
-                    .collect();
+                let root = d_tab
+                    .layout
+                    .as_ref()
+                    .and_then(|spec| spec.to_json(1.0, &fresh_terms))
+                    .unwrap_or_else(|| {
+                        let children: Vec<Value> = d_tab
+                            .local_terminals
+                            .iter()
+                            .filter(|term| fresh_terms.contains(term.as_str()))
+                            .map(|term| block_node(term))
+                            .collect();
+                        json!({
+                            "type": "row",
+                            "children": children,
+                        })
+                    });
+                existing_terms.extend(fresh_terms);
                 tabs.push(json!({
                     "id": d_tab.raw_tab,
                     "name": d_tab.custom_name.clone().unwrap_or_default(),
-                    "root": {
-                        "type": "row",
-                        "children": children,
-                    }
+                    "root": root,
                 }));
                 changed = true;
             }
@@ -255,10 +360,14 @@ pub(crate) fn reconcile_document(
 }
 
 fn block_node(terminal: &str) -> Value {
+    block_node_weighted(terminal, 1.0)
+}
+
+fn block_node_weighted(terminal: &str, weight: f64) -> Value {
     json!({
         "type": "block",
         "content": { "terminal": terminal },
-        "size": { "weight": 1.0 }
+        "size": { "weight": weight }
     })
 }
 

@@ -107,14 +107,26 @@ pub(super) fn draw_terminal_counted(
         surface.vt_id = vt.id();
         surface.paint = paint;
         surface.colors = frame.colors.clone();
-        surface.hyperlinks = vt
-            .viewport_hyperlinks(inner.width, inner.height)
-            .unwrap_or_default();
+        surface.hyperlink_rows.clear();
+        surface
+            .hyperlink_rows
+            .resize_with(usize::from(inner.height), Vec::new);
+        for ry in 0..inner.height {
+            surface.hyperlink_rows[usize::from(ry)] = vt
+                .viewport_row_hyperlinks(ry, inner.width)
+                .unwrap_or_default();
+        }
+        surface.rebuild_hyperlinks();
     } else if !frame.rows.is_empty() {
         let surface = cache.as_mut().expect("cache hit without a cache");
         if surface.virtual_placeholder_rows.len() != usize::from(inner.height) {
             surface
                 .virtual_placeholder_rows
+                .resize_with(usize::from(inner.height), Vec::new);
+        }
+        if surface.hyperlink_rows.len() != usize::from(inner.height) {
+            surface
+                .hyperlink_rows
                 .resize_with(usize::from(inner.height), Vec::new);
         }
         for row in &frame.rows {
@@ -136,13 +148,15 @@ pub(super) fn draw_terminal_counted(
                 inner.width,
             );
             mark_row_wide_tail_slots(&mut surface.buf, ry);
+            // Incremental hyperlink refresh: scan only dirty rows.
+            surface.hyperlink_rows[usize::from(ry)] = vt
+                .viewport_row_hyperlinks(ry, inner.width)
+                .unwrap_or_default();
         }
         surface.vt_id = vt.id();
         surface.paint = paint;
         surface.colors = frame.colors.clone();
-        surface.hyperlinks = vt
-            .viewport_hyperlinks(inner.width, inner.height)
-            .unwrap_or_default();
+        surface.rebuild_hyperlinks();
     }
     let _ = vt.clean();
 
@@ -164,18 +178,20 @@ pub(super) fn draw_terminal_counted(
         buf.content[dst..dst + span].clone_from_slice(&cache.buf.content[src..src + span]);
     }
 
-    let pos = if !suppressed && frame.cursor.visible {
-        frame
-            .cursor
-            .position
-            .filter(|(cx, cy)| *cx < inner.width && *cy < inner.height)
+    let (settled_pos, settled_vis) = if suppressed {
+        (None, false)
+    } else {
+        pane.settle_cursor(frame.cursor.position, frame.cursor.visible, now)
+    };
+    let pos = if !suppressed && settled_vis {
+        settled_pos.filter(|(cx, cy)| *cx < inner.width && *cy < inner.height)
     } else {
         None
     };
     (
         CursorWish {
             pos,
-            anchor: (!suppressed).then_some(frame.cursor.position).flatten(),
+            anchor: (!suppressed).then_some(settled_pos).flatten(),
             shape: if !suppressed
                 && frame.cursor.position.is_some()
                 && frame.cursor.shape_overridden
@@ -200,6 +216,7 @@ fn surface_for(vt_id: u64, frame: &hc_vt::Frame, paint: &Paint, inner: Rect) -> 
         colors: frame.colors.clone(),
         buf: Buffer::empty(Rect::new(0, 0, inner.width, inner.height)),
         hyperlinks: Vec::new(),
+        hyperlink_rows: vec![Vec::new(); usize::from(inner.height)],
         virtual_placeholder_rows: vec![Vec::new(); usize::from(inner.height)],
     }
 }

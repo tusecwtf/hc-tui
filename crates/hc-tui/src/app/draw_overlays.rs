@@ -8,6 +8,17 @@
 use super::*;
 use crate::chrome::popup_frame::{cover_popup, cover_popup_start};
 
+/// Clears extended underline modifier bits (12..15) at most once per frame
+/// before painting overlays that reconstruct wire cells through ratatui.
+fn flatten_extended_underlines(buf: &mut Buffer, flattened: &mut bool) {
+    if !*flattened {
+        for cell in &mut buf.content {
+            cell.modifier = Modifier::from_bits_truncate(cell.modifier.bits() & !0xf000);
+        }
+        *flattened = true;
+    }
+}
+
 /// Draws every overlay over the pane surfaces, resolves `want_cursor`
 /// and returns the mode bar rect and the any-overlay-painted flag.
 #[allow(clippy::too_many_arguments)]
@@ -23,10 +34,9 @@ pub(super) fn render_overlays_and_cursor(
     occlusion: &mut crate::kitty_graphics::Occlusion,
 ) -> (Option<Rect>, bool) {
     let mut overlay_painted = false;
+    let mut flattened = false;
     if pane_overlay_flatten {
-        for cell in &mut buf.content {
-            cell.modifier = Modifier::from_bits_truncate(cell.modifier.bits() & !0xf000);
-        }
+        flatten_extended_underlines(buf, &mut flattened);
     }
     let mode_bar_area = if layout.mobile_header.is_empty()
         && app.shell.tab_bar_position == crate::config::TabBarPositionConfig::Bottom
@@ -105,9 +115,7 @@ pub(super) fn render_overlays_and_cursor(
     {
         overlay_painted = true;
         occlusion.cover(area);
-        for cell in &mut buf.content {
-            cell.modifier = Modifier::from_bits_truncate(cell.modifier.bits() & !0xf000);
-        }
+        flatten_extended_underlines(buf, &mut flattened);
         crate::chrome::mobile_switcher::render_mobile_switcher(
             buf,
             area,
@@ -126,9 +134,7 @@ pub(super) fn render_overlays_and_cursor(
         // Source overlays reconstruct the wire frame as ratatui cells first
         // (wire.rs u16_to_modifier drops extended underline bits) before
         // dimming the backdrop via `popup_frame`.
-        for cell in &mut buf.content {
-            cell.modifier = Modifier::from_bits_truncate(cell.modifier.bits() & !0xf000);
-        }
+        flatten_extended_underlines(buf, &mut flattened);
         crate::chrome::popup_frame::dim_backdrop(
             buf,
             &app.shell.palette,
@@ -152,9 +158,7 @@ pub(super) fn render_overlays_and_cursor(
         overlay_painted = true;
         // The reference composes the diagnostic card through the ratatui
         // rebuild, dropping extended underline bits first.
-        for cell in &mut buf.content {
-            cell.modifier = Modifier::from_bits_truncate(cell.modifier.bits() & !0xf000);
-        }
+        flatten_extended_underlines(buf, &mut flattened);
         let diagnostic_area = if layout.mobile_header.is_empty() {
             area
         } else {
@@ -206,9 +210,7 @@ pub(super) fn render_overlays_and_cursor(
         overlay_painted = true;
         // Same ratatui rebuild as the other overlays: extended underline
         // bits drop before the card paints.
-        for cell in &mut buf.content {
-            cell.modifier = Modifier::from_bits_truncate(cell.modifier.bits() & !0xf000);
-        }
+        flatten_extended_underlines(buf, &mut flattened);
         let feedback_area = if layout.mobile_header.is_empty() {
             layout.pane_surface
         } else {
@@ -281,9 +283,7 @@ pub(super) fn render_overlays_and_cursor(
     // the restored mode bar.
     app.navigator_hits = if let Some(navigator) = app.navigator.as_ref() {
         overlay_painted = true;
-        for cell in &mut buf.content {
-            cell.modifier = Modifier::from_bits_truncate(cell.modifier.bits() & !0xf000);
-        }
+        flatten_extended_underlines(buf, &mut flattened);
         crate::chrome::popup_frame::dim_backdrop(
             buf,
             &app.shell.palette,
@@ -314,9 +314,7 @@ pub(super) fn render_overlays_and_cursor(
     // The Settings overlay dims its background like help/dialogs.
     app.settings_hits = if let Some(settings) = app.settings.as_ref() {
         overlay_painted = true;
-        for cell in &mut buf.content {
-            cell.modifier = Modifier::from_bits_truncate(cell.modifier.bits() & !0xf000);
-        }
+        flatten_extended_underlines(buf, &mut flattened);
         crate::chrome::popup_frame::dim_backdrop(
             buf,
             &app.shell.palette,
@@ -337,9 +335,7 @@ pub(super) fn render_overlays_and_cursor(
     // The worktree overlays dim their background like the other modals.
     app.worktree_hits = if let Some(worktree) = app.worktree.as_ref() {
         overlay_painted = true;
-        for cell in &mut buf.content {
-            cell.modifier = Modifier::from_bits_truncate(cell.modifier.bits() & !0xf000);
-        }
+        flatten_extended_underlines(buf, &mut flattened);
         crate::chrome::popup_frame::dim_backdrop(
             buf,
             &app.shell.palette,
@@ -368,9 +364,7 @@ pub(super) fn render_overlays_and_cursor(
     // The update card dims the background like the other overlays.
     if let Some(modal) = app.update_modal.as_ref() {
         overlay_painted = true;
-        for cell in &mut buf.content {
-            cell.modifier = Modifier::from_bits_truncate(cell.modifier.bits() & !0xf000);
-        }
+        flatten_extended_underlines(buf, &mut flattened);
         crate::chrome::popup_frame::dim_backdrop(
             buf,
             &app.shell.palette,
@@ -423,9 +417,7 @@ pub(super) fn render_overlays_and_cursor(
         overlay_painted = true;
         // Same wire-frame rebuild as the other overlays: extended
         // underline bits drop before the menu paints.
-        for cell in &mut buf.content {
-            cell.modifier = Modifier::from_bits_truncate(cell.modifier.bits() & !0xf000);
-        }
+        flatten_extended_underlines(buf, &mut flattened);
         let items = app.global_menu_items();
         let launcher = app.hit_map.global_launcher;
         if let Some(rendered) = crate::chrome::global_menu::render(
@@ -451,9 +443,7 @@ pub(super) fn render_overlays_and_cursor(
         // The source composes overlays by rebuilding the wire frame as
         // ratatui cells (wire.rs u16_to_modifier drops extended underline
         // bits); it does not dim the background for the context menu.
-        for cell in &mut buf.content {
-            cell.modifier = Modifier::from_bits_truncate(cell.modifier.bits() & !0xf000);
-        }
+        flatten_extended_underlines(buf, &mut flattened);
         if let Some(rendered) = crate::chrome::menu::render_context_menu_with_shadow(
             buf,
             menu,

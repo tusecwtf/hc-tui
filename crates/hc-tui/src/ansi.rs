@@ -11,7 +11,6 @@ use std::io::{self, Write};
 use ratatui::backend::{Backend, ClearType, WindowSize};
 use ratatui::buffer::Cell;
 use ratatui::layout::{Position, Size};
-use unicode_width::UnicodeWidthStr;
 
 mod style;
 
@@ -117,6 +116,9 @@ pub struct AnsiBackend<W: Write> {
     graphics: Vec<u8>,
     /// Cached host terminal size, updated on resize events to avoid per-frame syscalls.
     cached_size: std::cell::Cell<Option<Size>>,
+    /// Size of the previous emitted frame; suppresses redundant `2J` clears on
+    /// growing or same-size repaints.
+    last_frame_size: Option<Size>,
 }
 
 impl<W: Write> AnsiBackend<W> {
@@ -135,6 +137,7 @@ impl<W: Write> AnsiBackend<W> {
             link_repaints: Vec::new(),
             graphics: Vec::new(),
             cached_size: std::cell::Cell::new(None),
+            last_frame_size: None,
         }
     }
 
@@ -283,10 +286,17 @@ impl<W: Write> Backend for AnsiBackend<W> {
         Ok(())
     }
     fn clear_region(&mut self, kind: ClearType) -> io::Result<()> {
-        // Resize lands here as `All`: the repaint covers the new grid,
-        // but cells past a shrunken edge linger without a real clear.
+        // Only emit a full `2J` clear on the initial frame or when shrinking
+        // (so orphaned edge cells are wiped); growing/same-size repaints
+        // overwrite every cell inside the `?2026h...l` sync block.
         if matches!(kind, ClearType::All) {
-            self.pending_clear = true;
+            let need_clear = match (self.last_frame_size, self.cached_size.get()) {
+                (Some(prev), Some(cur)) => cur.width < prev.width || cur.height < prev.height,
+                _ => true,
+            };
+            if need_clear {
+                self.pending_clear = true;
+            }
         }
         Ok(())
     }
@@ -355,10 +365,18 @@ impl<W: Write> Backend for AnsiBackend<W> {
             self.frame.extend_from_slice(b"\x1b8");
         }
         self.frame.extend_from_slice(b"\x1b[?2026l");
-        style::push_cup(&mut self.frame, cursor.x, cursor.y);
-        self.frame.extend_from_slice(vis);
+        // Windows Terminal surfaces the post-sync IME anchor repeat as visible
+        // cursor movement during active TUI repaints (herdr render_ansi.rs).
+        #[cfg(not(windows))]
+        {
+            style::push_cup(&mut self.frame, cursor.x, cursor.y);
+            self.frame.extend_from_slice(vis);
+        }
         self.out.write_all(&self.frame)?;
         self.out.flush()?;
+        if let Some(size) = self.cached_size.get() {
+            self.last_frame_size = Some(size);
+        }
         // Release oversized backing storage after a large graphics upload so
         // ordinary text frames do not stay pinned at multi-megabyte capacity.
         const MAX_RETAINED_FRAME_CAPACITY: usize = 1024 * 1024;
@@ -407,9 +425,16 @@ fn write_cell<'a>(
         *styled = true;
         *last_style = Some(style);
     }
-    frame.extend_from_slice(cell.symbol().as_bytes());
+    let sym = cell.symbol();
+    frame.extend_from_slice(sym.as_bytes());
     *cells += 1;
-    *next = Some((x.saturating_add(cell.symbol().width() as u16), y));
+    // Elide the next CUP only after single-cell printable ASCII; force an
+    // explicit CUP after non-ASCII glyphs so host width disagreements cannot
+    // drift subsequent columns (herdr render_ansi.rs).
+    *next = match sym.as_bytes() {
+        [b' '..=b'~'] => Some((x.saturating_add(1), y)),
+        _ => None,
+    };
 }
 
 #[cfg(test)]

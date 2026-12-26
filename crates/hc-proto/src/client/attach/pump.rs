@@ -69,6 +69,11 @@ impl DataQueue {
         }
     }
 
+    /// Whether no outbound input frames are currently queued.
+    pub(super) fn is_empty(&self) -> bool {
+        lock(&self.inner).frames.is_empty()
+    }
+
     /// Queues one complete frame, waiting for byte/frame capacity.
     /// `Err(())` when the queue is closed.
     pub(super) async fn push(&self, frame: Frame) -> Result<(), ()> {

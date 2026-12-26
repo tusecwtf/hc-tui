@@ -162,20 +162,43 @@ impl Vt {
 
         let mut cells_read = 0u64;
         let mut out = Vec::new();
-        while unsafe { ffi::ghostty_render_state_row_iterator_next(self.rows) } {
-            let (y, row_dirty) = self.read_row_header()?;
-            if y < 0 || y >= i32::from(max_rows) {
-                continue;
+        if !full {
+            // Fast path: jump directly to dirty rows in C without scanning clean rows.
+            let mut y_u16: u16 = 0;
+            while unsafe {
+                ffi::ghostty_render_state_row_iterator_next_dirty(self.rows, &mut y_u16)
+            } {
+                let y = i32::from(y_u16);
+                if y >= i32::from(max_rows) {
+                    continue;
+                }
+                let cells = self.read_row_cells(usize::from(max_cols), &mut cells_read)?;
+                out.push(Row {
+                    y,
+                    dirty: true,
+                    cells,
+                });
             }
-            if !full && !row_dirty {
-                continue; // clean row inside a partial update: untouched
+        } else {
+            while unsafe { ffi::ghostty_render_state_row_iterator_next(self.rows) } {
+                let mut y: i32 = 0;
+                unsafe {
+                    ok(ffi::ghostty_render_state_row_get(
+                        self.rows,
+                        ffi::ROW_VIEWPORT_Y,
+                        (&raw mut y).cast(),
+                    ))?;
+                }
+                if y < 0 || y >= i32::from(max_rows) {
+                    continue;
+                }
+                let cells = self.read_row_cells(usize::from(max_cols), &mut cells_read)?;
+                out.push(Row {
+                    y,
+                    dirty: true,
+                    cells,
+                });
             }
-            let cells = self.read_row_cells(usize::from(max_cols), &mut cells_read)?;
-            out.push(Row {
-                y,
-                dirty: true,
-                cells,
-            });
         }
         Ok((
             Frame {
@@ -266,53 +289,116 @@ impl Vt {
         Ok(out)
     }
 
-    /// Copy one cell: grapheme bytes, packed-cell wide tag, style, and
-    /// the resolved fg/bg (which also see packed erase-fill colors).
+    /// Copy one cell using batched `get_multi` queries: unstyled empty cells
+    /// (typically 60-80% of terminal columns) skip `CELL_STYLE`, `CELL_FG_COLOR`,
+    /// and `CELL_GRAPHEMES_UTF8`, while `CELL_BG_COLOR` sits last so erased
+    /// cells with packed backgrounds remain exact.
     fn read_cell(&mut self) -> Result<Cell, Error> {
         let mut raw: u64 = 0;
-        let mut wide: i32 = ffi::WIDE_NARROW;
-        let mut style = ffi::Style {
-            size: size_of::<ffi::Style>(),
-            ..zeroed()
-        };
-        let (mut fg, mut bg) = (ffi::Rgb::default(), ffi::Rgb::default());
-        let (fg_rc, bg_rc) = unsafe {
-            ok(ffi::ghostty_render_state_row_cells_get(
+        let mut has_styling = false;
+        let mut grapheme_len: u32 = 0;
+        let mut bg = ffi::Rgb::default();
+        const BASE_KEYS: [i32; 4] = [
+            ffi::CELL_RAW,
+            ffi::CELL_HAS_STYLING,
+            ffi::CELL_GRAPHEMES_LEN,
+            ffi::CELL_BG_COLOR,
+        ];
+        let mut base_vals: [*mut std::ffi::c_void; 4] = [
+            (&raw mut raw).cast(),
+            (&raw mut has_styling).cast(),
+            (&raw mut grapheme_len).cast(),
+            (&raw mut bg).cast(),
+        ];
+        let mut written: usize = 0;
+        let multi_rc = unsafe {
+            ffi::ghostty_render_state_row_cells_get_multi(
                 self.cells,
-                ffi::CELL_RAW,
-                (&raw mut raw).cast(),
-            ))?;
+                BASE_KEYS.len(),
+                BASE_KEYS.as_ptr(),
+                base_vals.as_mut_ptr(),
+                &mut written,
+            )
+        };
+        if written < 3 {
+            return Err(Error::Ghostty(multi_rc));
+        }
+        let bg_rc = if written == 4 && multi_rc == ffi::SUCCESS {
+            ffi::SUCCESS
+        } else {
+            ffi::INVALID_VALUE
+        };
+        let mut wide: i32 = ffi::WIDE_NARROW;
+        unsafe {
             ok(ffi::ghostty_cell_get(
                 raw,
                 ffi::CELL_DATA_WIDE,
                 (&raw mut wide).cast(),
             ))?;
+        }
+        let wide = match wide {
+            ffi::WIDE_WIDE => Wide::Wide,
+            ffi::WIDE_SPACER_TAIL => Wide::SpacerTail,
+            ffi::WIDE_SPACER_HEAD => Wide::SpacerHead,
+            _ => Wide::Narrow,
+        };
+        if !has_styling {
+            let text = if grapheme_len == 0 {
+                String::new()
+            } else {
+                self.grapheme()?
+            };
+            let bg_color = if bg_rc == ffi::SUCCESS {
+                crate::data::CellColor::Rgb(crate::Rgb {
+                    r: bg.r,
+                    g: bg.g,
+                    b: bg.b,
+                })
+            } else {
+                crate::data::CellColor::Default
+            };
+            return Ok(Cell {
+                text,
+                wide,
+                fg: crate::data::CellColor::Default,
+                bg: bg_color,
+                underline_color: crate::data::CellColor::Default,
+                underline: Underline::None,
+                bold: false,
+                faint: false,
+                italic: false,
+                inverse: false,
+                invisible: false,
+                strikethrough: false,
+                overline: false,
+                blink: false,
+            });
+        }
+        let mut style = ffi::Style {
+            size: size_of::<ffi::Style>(),
+            ..zeroed()
+        };
+        let mut fg = ffi::Rgb::default();
+        let fg_rc = unsafe {
             ok(ffi::ghostty_render_state_row_cells_get(
                 self.cells,
                 ffi::CELL_STYLE,
                 (&raw mut style).cast(),
             ))?;
-            (
-                ffi::ghostty_render_state_row_cells_get(
-                    self.cells,
-                    ffi::CELL_FG_COLOR,
-                    (&raw mut fg).cast(),
-                ),
-                ffi::ghostty_render_state_row_cells_get(
-                    self.cells,
-                    ffi::CELL_BG_COLOR,
-                    (&raw mut bg).cast(),
-                ),
+            ffi::ghostty_render_state_row_cells_get(
+                self.cells,
+                ffi::CELL_FG_COLOR,
+                (&raw mut fg).cast(),
             )
         };
+        let text = if grapheme_len == 0 {
+            String::new()
+        } else {
+            self.grapheme()?
+        };
         Ok(Cell {
-            text: self.grapheme()?,
-            wide: match wide {
-                ffi::WIDE_WIDE => Wide::Wide,
-                ffi::WIDE_SPACER_TAIL => Wide::SpacerTail,
-                ffi::WIDE_SPACER_HEAD => Wide::SpacerHead,
-                _ => Wide::Narrow,
-            },
+            text,
+            wide,
             fg: cell_color(style.fg_color, fg, fg_rc)?,
             bg: cell_color(style.bg_color, bg, bg_rc)?,
             underline_color: style_color(style.underline_color),

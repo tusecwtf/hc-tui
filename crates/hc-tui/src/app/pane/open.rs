@@ -16,10 +16,10 @@ impl Pane {
             task,
             out,
             out_rx,
+            attempts,
             intent,
             requested_grid,
             requested_history,
-            ..
         } = std::mem::replace(&mut self.state, State::Idle)
         else {
             return;
@@ -128,6 +128,8 @@ impl Pane {
             sent_facts: None,
             pending_reply: VecDeque::new(),
             writer_progress,
+            live_since: Instant::now(),
+            prior_attempts: attempts,
             vt_broken: None,
         }));
         // The inventory reports an attach's grid later than the reply does.

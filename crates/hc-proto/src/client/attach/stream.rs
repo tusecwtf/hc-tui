@@ -24,6 +24,15 @@ const MAX_BACKLOG_BYTES: usize = INITIAL_CREDIT as usize + 64 * 1024;
 /// Events (frames) queued for the consumer — every event kind counts,
 /// including RESIZE and CLOSE.
 const MAX_BACKLOG_EVENTS: usize = 1024;
+/// Batch active-stream CREDIT updates to avoid emitting one 13-byte frame per
+/// small DATA chunk over 5G/Tailscale links.
+const CREDIT_BATCH_THRESHOLD: u64 = (INITIAL_CREDIT as u64) / 4;
+/// Flush immediately when the consumer drained everything and at least this
+/// much credit is owed, keeping low-latency interactive bursts moving.
+const CREDIT_EMPTY_THRESHOLD: u64 = 16 * 1024;
+/// Upper bound on how long small owed credit waits before `mux::write_loop`
+/// flushes it during quiet periods.
+pub(super) const CREDIT_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What `pop` found for a `recv` call.
 enum Pop {
@@ -69,6 +78,8 @@ struct Inner {
     unconsumed: usize,
     /// Consumed bytes not yet written as CREDIT — the writer flushes them.
     owed: u64,
+    /// When the oldest unacknowledged byte in `owed` was consumed.
+    owed_since: Option<std::time::Instant>,
     /// How the stream ended, once.
     end: Option<End>,
     /// The terminal `Failed` event was already synthesized.
@@ -94,6 +105,7 @@ impl Stream {
                 bytes: 0,
                 unconsumed: 0,
                 owed: 0,
+                owed_since: None,
                 end: None,
                 reported: false,
             }),
@@ -326,9 +338,18 @@ impl Stream {
             return Err((n, i.unconsumed));
         }
         i.unconsumed -= n;
+        let first_owed = i.owed == 0;
         i.owed += n as u64;
+        if first_owed {
+            i.owed_since = Some(std::time::Instant::now());
+        }
+        let wake_now = first_owed
+            || i.owed >= CREDIT_BATCH_THRESHOLD
+            || (i.unconsumed == 0 && i.owed >= CREDIT_EMPTY_THRESHOLD);
         drop(i);
-        self.credit_wake.notify_one();
+        if wake_now {
+            self.credit_wake.notify_one();
+        }
         Ok(())
     }
 
@@ -342,18 +363,38 @@ impl Stream {
         lock(&self.inner).owed
     }
 
-    /// Takes owed credit as a CREDIT frame for the writer — `None` when
-    /// nothing is owed or the channel is not installed yet. The debt is
-    /// only cleared once the frame exists, and a single frame never
-    /// acknowledges more than `u32::MAX` bytes; the rest stays owed.
-    pub(super) fn take_owed(&self) -> Option<Frame> {
+    /// When small owed credit must flush if no threshold or piggyback hits first.
+    pub(super) fn credit_due(&self) -> Option<std::time::Instant> {
+        let i = lock(&self.inner);
+        (i.owed > 0)
+            .then_some(i.owed_since)
+            .flatten()
+            .map(|t| t + CREDIT_FLUSH_INTERVAL)
+    }
+
+    /// Takes owed credit as a CREDIT frame once ready (threshold, drained-empty,
+    /// flush deadline, or `force` piggybacking on an outbound write).
+    pub(super) fn take_owed_ready(&self, now: std::time::Instant, force: bool) -> Option<Frame> {
         let mut i = lock(&self.inner);
         let ch = i.channel?;
         if i.owed == 0 {
             return None;
         }
+        let ready = force
+            || i.owed >= CREDIT_BATCH_THRESHOLD
+            || (i.unconsumed == 0 && i.owed >= CREDIT_EMPTY_THRESHOLD)
+            || i.owed_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= CREDIT_FLUSH_INTERVAL);
+        if !ready {
+            return None;
+        }
         let n = i.owed.min(u32::MAX as u64);
         i.owed -= n;
+        if i.owed == 0 {
+            i.owed_since = None;
+        } else {
+            i.owed_since = Some(now);
+        }
         Some(Frame::credit(ch, n as u32))
     }
 }

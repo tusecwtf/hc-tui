@@ -121,7 +121,7 @@ impl Actor {
             attempt: self.sub_backoff.attempts,
             error: reason.into(),
         };
-        self.sub_backoff.schedule();
+        self.sub_backoff.on_disconnect();
     }
 
     /// The client's `closed` latch fired: mark the link, invalidate the
@@ -154,7 +154,7 @@ impl Actor {
             error: "connection lost".into(),
         };
         self.notes.insert("rpc".into(), "connection lost".into());
-        self.rpc_backoff.schedule();
+        self.rpc_backoff.on_disconnect();
         self.publish();
     }
 
@@ -170,7 +170,7 @@ impl Actor {
                 self.features = sub.hello().features.clone();
                 self.sub_conn = Some(*sub);
                 self.link = Link::Online;
-                self.sub_backoff.reset();
+                self.sub_backoff.mark_connected();
                 self.notes.remove("events.subscribe");
                 self.refresh_all();
             }
@@ -226,7 +226,7 @@ impl Actor {
                 // stale by tag, and everything it owned gets a fresh read.
                 self.rpc_epoch += 1;
                 self.rpc_link = Link::Online;
-                self.rpc_backoff.reset();
+                self.rpc_backoff.mark_connected();
                 self.notes.remove("rpc");
                 // Fresh hello — possibly fresh capabilities: every
                 // `Unsupported` feature flag re-opens and re-probes once.

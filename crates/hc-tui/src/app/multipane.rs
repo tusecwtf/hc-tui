@@ -86,7 +86,11 @@ impl App {
         let Some(id) = self.focused.clone() else {
             return false;
         };
-        let Some(vt) = self.displayed_pane_mut(&id).and_then(|p| p.vt()) else {
+        let Some(pane) = self.displayed_pane_mut(&id) else {
+            return false;
+        };
+        pane.mark_viewport_tail();
+        let Some(vt) = pane.vt() else {
             return false;
         };
         let before = vt.scrollbar();
@@ -286,6 +290,23 @@ impl App {
         } else {
             pane::OpenIntent::PASSIVE
         };
+        let carry_anchor = self.pane.capture_viewport_anchor();
+        let copy_cursor_anchor = self
+            .copy_mode
+            .as_ref()
+            .filter(|c| c.pane_id == id)
+            .and_then(|c| {
+                let vt = self.pane.vt_ref()?;
+                let bar = vt.scrollbar()?;
+                viewport_anchor::capture_row_anchor(
+                    vt,
+                    c.cursor.row as usize,
+                    bar.total as usize,
+                    bar.len as usize,
+                    self.pane.incarnation(),
+                    0,
+                )
+            });
         let Some(mut hydrator) = self.observers.remove(&id) else {
             return false;
         };
@@ -295,6 +316,30 @@ impl App {
         let ok = hydrator.promote_to_active(alloc, intent, self.outer_focused);
         debug_assert!(ok);
         self.pane = hydrator;
+        if let Some(anchor) = carry_anchor
+            && matches!(anchor, viewport_anchor::ViewportAnchor::Pinned { .. })
+        {
+            self.pane.apply_viewport_anchor(&anchor);
+        }
+        if let Some(copy_mode) = self.copy_mode.as_mut().filter(|c| c.pane_id == id)
+            && let Some(vt) = self.pane.vt_ref()
+            && let Some(bar) = vt.scrollbar()
+        {
+            let max_off = bar.total.saturating_sub(bar.len) as usize;
+            let cur_off = bar.total.saturating_sub(bar.offset.saturating_add(bar.len)) as usize;
+            if let Some(anchor) = copy_cursor_anchor
+                && let Some(row) = viewport_anchor::resolve_anchor_row(vt, &anchor)
+            {
+                copy_mode.cursor.row = row.min(u32::MAX as usize) as u32;
+            }
+            copy_mode.offset_from_bottom = cur_off;
+            copy_mode.max_offset_from_bottom = max_off;
+            copy_mode.entry_offset_from_bottom = cur_off;
+            copy_mode.search_matches.clear();
+            copy_mode.search_total = 0;
+            copy_mode.search_current = None;
+            copy_mode.search_current_global = None;
+        }
         self.pane.seed_inventory_grid(&self.view);
         self.sizing
             .sync_ownership(&self.pane, &self.observers, &self.size_leases, &self.view);
@@ -363,6 +408,29 @@ impl App {
             // kept warm for the switch — close it now instead of
             // waiting for the next view publish, unless it is an active
             // Phase-2 scrollback hydrator.
+            if self.pane.take_recovery_backfill_request()
+                && let Some(id) = self.pane.target().map(str::to_owned)
+                && !self
+                    .observers
+                    .get(&id)
+                    .is_some_and(pane::Pane::is_backfill_alive)
+            {
+                let alloc = self.pane.allocated_size();
+                let mut hydrator = self.new_tiled_pane();
+                hydrator.set_off_tab(true);
+                hydrator.allocate(alloc.0, alloc.1, pane::SizeIntent::Passive);
+                hydrator.want_with_intent(
+                    Some(Spec {
+                        terminal: id.clone(),
+                        role: Role::Standby,
+                    }),
+                    pane::OpenIntent::PASSIVE,
+                );
+                hydrator.set_history_backfill(true);
+                hydrator.set_off_tab(true);
+                hydrator.seed_inventory_grid(&self.view);
+                self.observers.insert(id, hydrator);
+            }
             if self.pane.has_fresh_paint()
                 && let Some(id) = self.pane.target().map(str::to_owned)
                 && !self

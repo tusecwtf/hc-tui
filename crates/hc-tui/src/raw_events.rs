@@ -62,8 +62,9 @@ pub(crate) fn extract_one_event(buffer: &[u8]) -> Option<(Decoded, usize)> {
     if buffer.starts_with(BRACKETED_PASTE_START) {
         let end = find_subsequence(buffer, BRACKETED_PASTE_END)?;
         let content = std::str::from_utf8(&buffer[BRACKETED_PASTE_START.len()..end]).ok()?;
+        let normalized = decode_win32_bracketed_paste(content);
         return Some((
-            Decoded::Ui(UiEvent::Paste(content.as_bytes().to_vec())),
+            Decoded::Ui(UiEvent::Paste(normalized.into_bytes())),
             end + BRACKETED_PASTE_END.len(),
         ));
     }
@@ -239,6 +240,96 @@ fn parse_host_cell_size_report(buffer: &[u8]) -> Option<(u32, u32)> {
     Some((width_px, height_px))
 }
 
+/// Normalizes Win32-input-mode bracketed paste payloads emitted by WezTerm or
+/// Windows Terminal so embedded Enter key records become `\r` instead of
+/// submitting prompts on the first newline (ported from herdr windows_vti.rs).
+fn decode_win32_bracketed_paste(text: &str) -> String {
+    if let Some(decoded) = decode_win32_paste_payload(text) {
+        return decoded;
+    }
+    const ENTER_REPORT_PAIR: &str = "\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_";
+    if text.contains(ENTER_REPORT_PAIR) {
+        text.replace(ENTER_REPORT_PAIR, "\r")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn decode_win32_paste_payload(text: &str) -> Option<String> {
+    if !text.starts_with("\x1b[") {
+        return None;
+    }
+    let mut reports = text.split_inclusive('_');
+    let mut units = Vec::new();
+    while let Some(report) = reports.next() {
+        let pressed = parse_win32_key_fields(report)?;
+        // Skip modifier-only records (Shift, Ctrl, Alt, Win, lock keys).
+        if matches!(pressed.0, 0x10..=0x12 | 0x14 | 0x5B..=0x5C | 0x90..=0x91 | 0xA0..=0xA5) {
+            continue;
+        }
+        if !pressed.3 || pressed.2 == 0 {
+            return None;
+        }
+        let released = parse_win32_key_fields(reports.next()?)?;
+        if (
+            released.0, released.1, released.2, released.3, released.4, released.5,
+        ) != (pressed.0, pressed.1, pressed.2, false, pressed.4, pressed.5)
+        {
+            return None;
+        }
+        units.push(pressed.2);
+    }
+    if units.is_empty() {
+        return None;
+    }
+    String::from_utf16(&units).ok()
+}
+
+/// Parses `\x1b[vk;scan;unicode;down;mods;repeat_` into
+/// `(vk, scan, unicode, key_down, mods, repeat)`.
+fn parse_win32_key_fields(report: &str) -> Option<(u16, u16, u16, bool, u32, u16)> {
+    let body = report.strip_prefix("\x1b[")?.strip_suffix('_')?;
+    if !body.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+        return None;
+    }
+    let mut it = body.split(';');
+    let vk: u16 = it.next()?.parse().ok()?;
+    let scan: u16 = it.next()?.parse().ok()?;
+    let unicode: u16 = it.next()?.parse().ok()?;
+    let down = match it.next()? {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let mods: u32 = it.next()?.parse().ok()?;
+    let repeat: u16 = it.next()?.parse().ok()?;
+    if it.next().is_some() || repeat != 1 {
+        return None;
+    }
+    Some((vk, scan, unicode, down, mods, repeat))
+}
+
 #[path = "raw_events_keys.rs"]
 mod keys;
 pub use keys::parse_terminal_key_sequence;
+
+#[cfg(test)]
+mod win32_paste_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_windows_terminal_enter_pairs_in_paste() {
+        let raw = "line1\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_line2";
+        assert_eq!(decode_win32_bracketed_paste(raw), "line1\rline2");
+    }
+
+    #[test]
+    fn decodes_wezterm_serialized_win32_paste_payload() {
+        let raw = concat!(
+            "\x1b[65;30;97;1;0;1_\x1b[65;30;97;0;0;1_",
+            "\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_",
+            "\x1b[66;48;98;1;0;1_\x1b[66;48;98;0;0;1_",
+        );
+        assert_eq!(decode_win32_bracketed_paste(raw), "a\rb");
+    }
+}

@@ -87,13 +87,19 @@ async fn human_input_syncs_stale_registered_grid_before_data_and_skips_when_curr
     no_kind(&mut core, CH, &[Kind::Resize], 30).await;
 
     // Human input sends RESIZE(120x40) strictly before DATA("a").
+    // Batched CREDIT for the initial paint may piggyback onto this round.
     pane.key(&key('a'));
-    let first = timeout(T, core.read_stream(CH)).await.unwrap();
-    let second = timeout(T, core.read_stream(CH)).await.unwrap();
-    assert_eq!(first.kind, Kind::Resize);
-    assert_eq!(first.payload.as_slice(), &[120, 0, 40, 0]);
-    assert_eq!(second.kind, Kind::Data);
-    assert_eq!(second.payload.as_slice(), b"a");
+    let mut frames = Vec::new();
+    while frames.len() < 2 {
+        let frame = timeout(T, core.read_stream(CH)).await.unwrap();
+        if frame.kind != Kind::Credit {
+            frames.push(frame);
+        }
+    }
+    assert_eq!(frames[0].kind, Kind::Resize);
+    assert_eq!(frames[0].payload.as_slice(), &[120, 0, 40, 0]);
+    assert_eq!(frames[1].kind, Kind::Data);
+    assert_eq!(frames[1].payload.as_slice(), b"a");
 
     // Subsequent key while registered_grid == allocated sends DATA with no redundant RESIZE.
     pane.key(&key('b'));

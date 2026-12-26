@@ -189,6 +189,7 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
     let caller = self_caller(env, endpoint);
     let attach_conn = shared_attach(endpoint, &ssh);
     let attach_for_diag = attach_conn.clone();
+    let attach_for_probe = attach_conn.clone();
     let open: OpenAttach = Arc::new(move |params| {
         let conn = attach_conn.clone();
         let caller = caller.clone();
@@ -216,6 +217,7 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
     let mut app = App::new(watcher, open, live, shell, Arc::clone(&probe));
 
     app.set_operations(rpc);
+    app.set_attach_probe(Arc::new(move || attach_for_probe.probe_liveness()));
     apply_endpoint_app(&mut app, endpoint, env);
 
     #[cfg(windows)]
@@ -247,6 +249,7 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
         input_control.written(bytes);
         Ok(())
     }));
+    app.set_prefer_osc52(crate::selection::should_prefer_osc52());
     #[cfg(windows)]
     app.set_host_clipboard_write(Arc::new(|bytes: &[u8]| {
         let text = String::from_utf8_lossy(bytes).into_owned();

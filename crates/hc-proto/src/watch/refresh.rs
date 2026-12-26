@@ -77,18 +77,41 @@ pub(crate) async fn static_fetch(
     }
 }
 
-/// Reconnect backoff: doubles per failure up to a ceiling, armed lazily
-/// — a `None` wake means the link is healthy and nothing is scheduled.
-/// Mirrors the core's own 250 ms → 30 s reconnect in `remote.rs`.
+/// A connection must stay healthy for this long before a later disconnect
+/// resets reconnect backoff to the initial delay.
+const STABLE_CONNECTION_PERIOD: Duration = Duration::from_secs(45);
+
+/// Reconnect backoff: doubles per failure up to a ceiling with ±20% jitter,
+/// armed lazily — a `None` wake means the link is healthy and nothing is
+/// scheduled. Mirrors the core's own 250 ms → 30 s reconnect in `remote.rs`.
 #[derive(Debug)]
 pub(crate) struct Backoff {
     initial: Duration,
     delay: Duration,
     max: Duration,
+    /// When the current link last became healthy; cleared on disconnect.
+    connected_at: Option<Instant>,
     /// When the next attempt may start; consumed as the attempt spawns.
     wake: Option<Instant>,
     /// Attempts made; surfaced in `Link`'s `attempt` count.
     pub attempts: u32,
+}
+
+fn jittered_delay(base: Duration, attempt: u32) -> Duration {
+    let nanos = base.as_nanos() as u64;
+    if nanos == 0 {
+        return base;
+    }
+    let clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mix = clock
+        .wrapping_add(u64::from(attempt).wrapping_mul(0x9e37_79b9))
+        .wrapping_mul(0x517c_c1b7_2722_0a95);
+    // Range: [80%, 120%] of `base`.
+    let factor = 80 + ((mix >> 32) % 41);
+    Duration::from_nanos(nanos.saturating_mul(factor) / 100)
 }
 
 impl Backoff {
@@ -97,16 +120,39 @@ impl Backoff {
             initial,
             delay: initial,
             max,
+            connected_at: None,
             wake: None,
             attempts: 0,
         }
     }
 
-    /// A retryable failure: next attempt after the current delay, which
-    /// then doubles (capped).
+    /// A retryable failure: next attempt after the current jittered delay,
+    /// which then doubles (capped).
     pub(crate) fn schedule(&mut self) {
-        self.wake = Some(Instant::now() + self.delay);
+        let wait = jittered_delay(self.delay, self.attempts).min(self.max);
+        self.wake = Some(Instant::now() + wait);
         self.delay = (self.delay * 2).min(self.max);
+    }
+
+    /// Marks the link connected without prematurely discarding accumulated
+    /// backoff until it survives `STABLE_CONNECTION_PERIOD`.
+    pub(crate) fn mark_connected(&mut self) {
+        self.wake = None;
+        self.connected_at = Some(Instant::now());
+    }
+
+    /// Records a disconnect after a connected phase: resets backoff only if
+    /// the connection stayed up for at least `STABLE_CONNECTION_PERIOD`.
+    pub(crate) fn on_disconnect(&mut self) {
+        if self
+            .connected_at
+            .take()
+            .is_some_and(|at| at.elapsed() >= STABLE_CONNECTION_PERIOD)
+        {
+            self.delay = self.initial;
+            self.attempts = 0;
+        }
+        self.schedule();
     }
 
     /// The next attempt is due immediately — startup, or an explicit
@@ -118,6 +164,7 @@ impl Backoff {
     /// A healthy link: nothing scheduled, delay reset for the next drop.
     pub(crate) fn reset(&mut self) {
         self.wake = None;
+        self.connected_at = None;
         self.delay = self.initial;
     }
 

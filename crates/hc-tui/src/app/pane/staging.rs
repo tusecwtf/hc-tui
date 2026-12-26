@@ -279,10 +279,36 @@ impl Pane {
                         &mut replies_to_send,
                         &mut live.vt_broken,
                     );
+                    let carry_anchor = self
+                        .vt
+                        .as_ref()
+                        .and_then(|old| {
+                            crate::app::viewport_anchor::capture_anchor(old, self.incarnation, 0)
+                        })
+                        .or_else(|| self.saved_anchor.clone());
                     self.initial = initial;
                     self.render_cache = None;
                     self.vt = Some(vt);
                     self.vt_current = true;
+                    self.tracked_anchor = None;
+                    if let Some(anchor) = carry_anchor
+                        && matches!(
+                            anchor,
+                            crate::app::viewport_anchor::ViewportAnchor::Pinned { .. }
+                        )
+                        && crate::app::viewport_anchor::matches_incarnation(
+                            &anchor,
+                            self.incarnation,
+                        )
+                        && let Some(vt) = self.vt.as_mut()
+                    {
+                        let _ = crate::app::viewport_anchor::restore_anchor(vt, &anchor);
+                        self.tracked_anchor = vt
+                            .scrollbar()
+                            .filter(|b| b.total > b.len && b.offset + b.len < b.total)
+                            .and_then(|bar| vt.track_screen_point(0, bar.offset as u32).ok());
+                        self.saved_anchor = Some(anchor);
+                    }
                 }
                 Some(Staging::Warm { bytes, .. }) => {
                     self.render_cache = None;

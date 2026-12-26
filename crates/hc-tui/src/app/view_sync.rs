@@ -82,7 +82,17 @@ impl App {
     /// `watcher.view()` shares the publish's `Arc`s — the clone is a
     /// handful of refcount bumps, not a tree copy.
     pub(super) fn on_view(&mut self) {
+        let was_online = matches!(self.view.link, hc_proto::watch::Link::Online)
+            && matches!(self.view.rpc, hc_proto::watch::Link::Online);
         self.view = self.watcher.view();
+        let now_online = matches!(self.view.link, hc_proto::watch::Link::Online)
+            && matches!(self.view.rpc, hc_proto::watch::Link::Online);
+        if was_online
+            && !now_online
+            && let Some(probe) = &self.attach_probe
+        {
+            probe();
+        }
         self.seen = self.view.version;
         self.retain_confirmed_layout();
         self.reconcile_published_view();

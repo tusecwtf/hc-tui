@@ -26,10 +26,22 @@ pub(crate) struct PaneRenderCache {
     pub colors: hc_vt::Colors,
     /// The painted cells, row-major over `(0, 0, width, height)`.
     pub buf: ratatui::buffer::Buffer,
-    /// Visible OSC 8 hyperlinks captured for the cached viewport.
+    /// Visible OSC 8 hyperlinks captured for the cached viewport (flattened
+    /// from `hyperlink_rows` for fast draw reads).
     pub hyperlinks: Vec<hc_vt::ViewportHyperlink>,
+    /// Per-row OSC 8 hyperlinks updated incrementally for dirty rows only.
+    pub hyperlink_rows: Vec<Vec<hc_vt::ViewportHyperlink>>,
     /// Decoded `U+10EEEE` Kitty virtual placeholder cells per viewport row.
     pub virtual_placeholder_rows: Vec<Vec<crate::kitty_graphics::VirtualPlaceholderCell>>,
+}
+
+impl PaneRenderCache {
+    pub(crate) fn rebuild_hyperlinks(&mut self) {
+        self.hyperlinks.clear();
+        for row in &self.hyperlink_rows {
+            self.hyperlinks.extend(row.iter().cloned());
+        }
+    }
 }
 
 impl Pane {

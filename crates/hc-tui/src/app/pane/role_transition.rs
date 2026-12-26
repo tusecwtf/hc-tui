@@ -177,6 +177,11 @@ impl Pane {
             State::Down { spec, .. } | State::Gone { spec, .. } => {
                 spec.role = Role::Active;
                 self.allocation_changed_disconnected = intent.size == SizeIntent::Claim;
+                if self.lazy_suspended {
+                    self.lazy_suspended = false;
+                    let spec = spec.clone();
+                    self.spawn(spec, intent, 0);
+                }
             }
             State::Idle => return false,
         }

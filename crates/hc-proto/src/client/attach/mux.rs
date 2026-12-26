@@ -27,6 +27,7 @@ use crate::frame::{CONTROL_CHANNEL, Frame, Kind};
 use crate::jsonrpc::{Message, Response};
 use crate::transport::{ReadHalf, WriteHalf};
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, mpsc};
 
@@ -40,6 +41,8 @@ pub(super) struct Cells {
     pub(super) wire: Arc<call::Wire>,
     pub(super) channels: Arc<Mutex<Channels>>,
     pub(super) attach_calls: Arc<AttachCalls>,
+    pub(super) last_rx_ms: Arc<AtomicU64>,
+    pub(super) epoch: std::time::Instant,
 }
 
 /// What `dispatch` decided for one inbound channel-0 frame.
@@ -143,6 +146,10 @@ pub(super) async fn read_loop(
 ) {
     let mut reason = None;
     while let Ok(Some(frame)) = reader.read_frame().await {
+        cells.last_rx_ms.store(
+            cells.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            Ordering::Release,
+        );
         if frame.channel == CONTROL_CHANNEL {
             match dispatch(frame, &cells.wire.pending, &cells.attach_calls) {
                 Ok(Dispatch::Done) => {}
@@ -242,14 +249,20 @@ pub(super) async fn write_loop(
         }
         // A snapshot, never the lock across a write: a blocked transport
         // must not wedge the reader's routing.
+        let now = std::time::Instant::now();
         let live = { lock(&channels).live() };
+        let piggyback = !buf.is_empty() || worked || live.iter().any(|(_, data)| !data.is_empty());
+        let mut earliest_credit: Option<std::time::Instant> = None;
         for (stream, data) in live {
-            while let Some(frame) = stream.take_owed() {
+            while let Some(frame) = stream.take_owed_ready(now, piggyback) {
                 worked = true;
                 frame.encode_into(&mut buf);
                 if flush_at_cap!() {
                     break 'outer;
                 }
+            }
+            if let Some(due) = stream.credit_due() {
+                earliest_credit = Some(earliest_credit.map_or(due, |cur| cur.min(due)));
             }
             for _ in 0..DATA_PER_CHANNEL {
                 let Some(frame) = data.pop() else { break };
@@ -277,6 +290,10 @@ pub(super) async fn write_loop(
         if !ctrl_open && lock(&channels).drained() {
             break; // producers all gone and drained: the wire is done
         }
+        let credit_deadline = earliest_credit.map(|due| {
+            let rem = due.saturating_duration_since(std::time::Instant::now());
+            tokio::time::Instant::now() + rem
+        });
         tokio::select! {
             frame = ctrl.recv(), if ctrl_open => {
                 match frame {
@@ -286,6 +303,13 @@ pub(super) async fn write_loop(
                     None => ctrl_open = false,
                 }
             }
+            _ = async {
+                if let Some(deadline) = credit_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if credit_deadline.is_some() => {}
             _ = work.notified() => {}
         }
     }

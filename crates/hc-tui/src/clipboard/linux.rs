@@ -214,3 +214,41 @@ pub(crate) fn read(env: &ClipboardEnv, timeout: Duration) -> ClipboardRead {
     }
     attempts.outcome()
 }
+
+/// Best-effort non-blocking native clipboard text write on Linux (`wl-copy`
+/// under Wayland, else `xclip -selection clipboard` under X11). Returns `true`
+/// when a local tool was spawned so callers can avoid duplicate OSC 52 writes.
+pub(crate) fn write_text_native(bytes: &[u8]) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+    let try_spawn = |program: &str, args: &[&str]| -> bool {
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(bytes);
+        }
+        // Reap off-thread so the UI never blocks and no zombie accumulates.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        true
+    };
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        && try_spawn("wl-copy", &[])
+    {
+        return true;
+    }
+    if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        && try_spawn("xclip", &["-selection", "clipboard"])
+    {
+        return true;
+    }
+    false
+}

@@ -100,7 +100,12 @@ impl App {
                     }
                 }
             }
-            UiEvent::Key(key) => self.on_key(key, width),
+            UiEvent::Key(key) => {
+                if key.input.action == hc_vt::Action::Press {
+                    self.sched.note_interactive_input(Instant::now());
+                }
+                self.on_key(key, width);
+            }
             UiEvent::Text(text) => {
                 // IME/commit text: bytes only, never a UI binding.
                 if self.insert_copy_search_text(&text) || self.insert_dialog_text(&text) {
@@ -125,8 +130,30 @@ impl App {
                 } else if self.peek.is_some() {
                     // Peek is observe-only — eat it.
                 } else if self.mode == Mode::Normal && !self.prefix.armed() {
+                    self.selection = None;
+                    self.word_selection = None;
+                    self.stop_selection_autoscroll();
+                    self.selection_highlight_clear_deadline = None;
                     self.reset_displayed_scroll();
                     self.pane.input_encoded(text.into_bytes());
+                } else if (self.prefix.armed() || matches!(self.mode, Mode::Navigate | Mode::Copy))
+                    && text.chars().count() == 1
+                    && let Some(ch) = text.chars().next()
+                {
+                    // Route single-character IME/compose commits through key
+                    // bindings in Prefix, Navigate, or Copy mode (herdr #5255),
+                    // while leaving multi-character clipboard commits ignored.
+                    let key = input::TerminalKey::new(hc_vt::KeyInput {
+                        key: hc_vt::Key::Char(ch),
+                        mods: if ch.is_ascii_uppercase() {
+                            hc_vt::Mods::SHIFT
+                        } else {
+                            hc_vt::Mods::NONE
+                        },
+                        action: hc_vt::Action::Press,
+                    });
+                    self.on_key(key, width);
+                    dirty = true;
                 }
             }
             UiEvent::Mouse(mouse) => {

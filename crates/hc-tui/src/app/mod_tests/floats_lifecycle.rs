@@ -183,6 +183,7 @@ fn hidden_float_as(app: &mut App, owner: String, terminal: &str, created_ms: u64
             restore: false,
             created_ms,
             seen: false,
+            owned_size: true,
             kill_sent: false,
         },
     );

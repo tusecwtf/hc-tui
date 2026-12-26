@@ -159,6 +159,14 @@ impl AttachConn {
         }
     }
 
+    /// Triggers a single non-overlapping liveness probe on the live shared
+    /// attach connection (e.g. when the watcher detects a sibling link drop).
+    pub fn probe_liveness(&self) {
+        if let Stage::Live(conn) = &*lock(&self.inner.slot) {
+            conn.probe_liveness_now();
+        }
+    }
+
     /// Test access: entries in the live connection's channel table.
     #[doc(hidden)]
     pub fn channel_map_len(&self) -> usize {

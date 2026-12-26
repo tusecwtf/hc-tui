@@ -22,6 +22,7 @@ fn reconcile_bootstraps_preexisting_spaces_splits_and_custom_names() {
                     raw_tab: "tb1".into(),
                     custom_name: None,
                     local_terminals: vec!["t1".into(), "t2".into()],
+                    layout: None,
                 }],
             },
             DesiredSpace {
@@ -33,6 +34,7 @@ fn reconcile_bootstraps_preexisting_spaces_splits_and_custom_names() {
                     raw_tab: "tb2".into(),
                     custom_name: Some("logs".into()),
                     local_terminals: vec!["t3".into()],
+                    layout: None,
                 }],
             },
         ],
@@ -125,6 +127,7 @@ fn reconcile_appends_splits_updates_renames_and_prunes_closed_preserving_mods() 
                     raw_tab: "tb1".into(),
                     custom_name: Some("Renamed Tab".into()),
                     local_terminals: vec!["t2".into(), "t3".into()],
+                    layout: None,
                 }],
             },
             DesiredSpace {
@@ -136,6 +139,7 @@ fn reconcile_appends_splits_updates_renames_and_prunes_closed_preserving_mods() 
                     raw_tab: "tb-legacy".into(),
                     custom_name: None,
                     local_terminals: vec!["t5".into()],
+                    layout: None,
                 }],
             },
         ],
@@ -232,9 +236,88 @@ async fn sync_on_core_retries_cas_conflict_and_converges() {
                 raw_tab: "tb1".into(),
                 custom_name: None,
                 local_terminals: vec!["t7".into()],
+                layout: None,
             }],
         }],
     };
-    sync_on_core(&client, plan).await.unwrap();
+    sync_on_core(&client, plan, None).await.unwrap();
+    server.await.unwrap();
+}
+
+#[test]
+fn reconcile_preserves_nested_col_and_row_split_weights() {
+    use super::herdr_app_reconcile::LayoutSpec;
+    let tree = crate::structure::Tree::split(
+        crate::structure::Tree::pane("t1"),
+        crate::structure::Tree::split(
+            crate::structure::Tree::pane("t2"),
+            crate::structure::Tree::pane("t3"),
+            true,
+            0.3,
+        ),
+        false,
+        0.4,
+    );
+    let plan = SyncPlan {
+        machine: None,
+        live_local_terminals: BTreeSet::from(["t1".into(), "t2".into(), "t3".into()]),
+        spaces: vec![DesiredSpace {
+            raw_space: "sp1".into(),
+            initial_name: "work".into(),
+            custom_name: None,
+            folder: "/home/user/work".into(),
+            tabs: vec![DesiredTab {
+                raw_tab: "tb1".into(),
+                custom_name: None,
+                local_terminals: vec!["t1".into(), "t2".into(), "t3".into()],
+                layout: Some(LayoutSpec::from_tree(&tree)),
+            }],
+        }],
+    };
+    let patched = reconcile_document(&serde_json::Value::Null, 0, &plan)
+        .unwrap()
+        .expect("bootstrap patch");
+    let root = &patched["spaces"][0]["tabs"][0]["root"];
+    assert_eq!(root["type"], "row");
+    assert_eq!(root["children"][0]["content"]["terminal"], "t1");
+    assert!((root["children"][0]["size"]["weight"].as_f64().unwrap() - 0.4).abs() < 1e-3);
+    let nested = &root["children"][1];
+    assert_eq!(nested["type"], "col");
+    assert_eq!(nested["children"][0]["content"]["terminal"], "t2");
+    assert!((nested["children"][0]["size"]["weight"].as_f64().unwrap() - 0.3).abs() < 1e-3);
+    assert_eq!(nested["children"][1]["content"]["terminal"], "t3");
+}
+
+#[tokio::test]
+async fn sync_on_core_skips_initial_doc_get_when_cached() {
+    let (mut core, read, write) = testcore::pair(64 * 1024);
+    let server = tokio::spawn(async move {
+        hello(&mut core, &["doc.get", "doc.set"]).await;
+        // Expect doc.set immediately without doc.get!
+        let set1 = core.read_request().await;
+        assert_eq!(set1["method"], "doc.set");
+        assert_eq!(set1["params"]["version"], 5);
+        core.reply(&set1["id"], json!({"version": 6})).await;
+    });
+    let client = Client::open(read, write, None).await.unwrap();
+    let plan = SyncPlan {
+        machine: None,
+        live_local_terminals: BTreeSet::from(["t1".into()]),
+        spaces: vec![DesiredSpace {
+            raw_space: "sp1".into(),
+            initial_name: "work".into(),
+            custom_name: None,
+            folder: "/home/user/work".into(),
+            tabs: vec![DesiredTab {
+                raw_tab: "tb1".into(),
+                custom_name: None,
+                local_terminals: vec!["t1".into()],
+                layout: None,
+            }],
+        }],
+    };
+    sync_on_core(&client, plan, Some((json!({"spaces": []}), 5)))
+        .await
+        .unwrap();
     server.await.unwrap();
 }

@@ -381,8 +381,11 @@ impl ClientShellConfig {
     }
 }
 
-// Derived from herdr src/platform/linux.rs (Apache-2.0).
+// Derived from herdr src/platform/linux.rs and src/platform/windows.rs (Apache-2.0).
 fn host_cursor_auto_drawn() -> bool {
+    if cfg!(windows) {
+        return true;
+    }
     if !cfg!(target_os = "linux") {
         return false;
     }

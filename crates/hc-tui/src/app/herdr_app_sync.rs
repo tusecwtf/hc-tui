@@ -9,21 +9,51 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
+use std::time::{Duration, Instant};
+
 use hc_proto::client::Client;
 use hc_proto::watch::{DocKey, Link, OpenRpc};
 
 use super::*;
 use crate::chrome::snapshot::ClientEndpointId;
 use crate::operations::herdr_app_reconcile::{
-    DesiredSpace, DesiredTab, SyncPlan, reconcile_document, sync_on_core,
+    DesiredSpace, DesiredTab, LayoutSpec, SyncPlan, reconcile_document, sync_on_core,
 };
 
 pub(super) type SyncedMap = BTreeMap<Option<String>, (String, u64, u64)>;
+
+const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub(super) struct BackoffState {
+    entries: BTreeMap<Option<String>, (u32, Instant)>,
+}
+
+impl BackoffState {
+    fn is_cooling_down(&self, key: &Option<String>, now: Instant) -> bool {
+        self.entries.get(key).is_some_and(|(_, until)| now < *until)
+    }
+
+    fn record_failure(&mut self, key: Option<String>, now: Instant) {
+        let entry = self.entries.entry(key).or_insert((0, now));
+        let delay = BACKOFF_INITIAL
+            .saturating_mul(1u32 << entry.0.min(6))
+            .min(BACKOFF_MAX);
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now + delay;
+    }
+
+    fn clear(&mut self, key: &Option<String>) {
+        self.entries.remove(key);
+    }
+}
 
 pub(super) struct SyncWork {
     key: Option<String>,
     marker: (String, u64, u64),
     plan: SyncPlan,
+    initial_doc: Option<(serde_json::Value, u64)>,
 }
 
 fn plan_fingerprint(plan: &SyncPlan) -> u64 {
@@ -43,6 +73,7 @@ fn spawn_herdr_app_sync_worker(
     open: OpenRpc,
     mut requests: mpsc::Receiver<SyncWork>,
     synced: Arc<Mutex<SyncedMap>>,
+    backoff: Arc<Mutex<BackoffState>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut client: Option<Client> = None;
@@ -51,17 +82,39 @@ fn spawn_herdr_app_sync_worker(
                 client = open().await.ok();
             }
             let Some(conn) = client.as_ref() else {
+                backoff
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_failure(work.key.clone(), Instant::now());
                 clear_if_matching(&synced, &work.key, &work.marker);
                 continue;
             };
             if conn.core().id != work.marker.0 {
                 client = None;
+                backoff
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_failure(work.key.clone(), Instant::now());
                 clear_if_matching(&synced, &work.key, &work.marker);
                 continue;
             }
-            if sync_on_core(conn, work.plan).await.is_err() {
-                client = None;
-                clear_if_matching(&synced, &work.key, &work.marker);
+            match sync_on_core(conn, work.plan, work.initial_doc).await {
+                Ok(()) => {
+                    backoff
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clear(&work.key);
+                }
+                Err(_) => {
+                    if conn.is_closed() {
+                        client = None;
+                    }
+                    backoff
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_failure(work.key.clone(), Instant::now());
+                    clear_if_matching(&synced, &work.key, &work.marker);
+                }
             }
         }
     })
@@ -90,10 +143,16 @@ impl App {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        self.herdr_app_backoff
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .clear();
         self.herdr_app_sync_task = Some(spawn_herdr_app_sync_worker(
             open,
             rx,
             Arc::clone(&self.herdr_app_synced),
+            Arc::clone(&self.herdr_app_backoff),
         ));
     }
 
@@ -125,6 +184,14 @@ impl App {
         }
 
         for machine in machines {
+            if self
+                .herdr_app_backoff
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_cooling_down(&machine, Instant::now())
+            {
+                continue;
+            }
             let hc_key = DocKey {
                 machine: machine.clone(),
                 name: "hc-tui".into(),
@@ -172,6 +239,7 @@ impl App {
                             key: machine.clone(),
                             marker: marker.clone(),
                             plan,
+                            initial_doc: Some((app_doc.value.clone(), app_doc.version)),
                         })
                         .is_err()
                     {
@@ -203,9 +271,10 @@ impl App {
 
         let mut live_local_terminals = BTreeSet::new();
         for term in self.view.inventory.terminals().values() {
+            // Keep finished terminals that remain projected (not closed) so
+            // herdr-app desktop/mobile tabs retain their finished history.
             if crate::project::machine_of(&term.address) == machine
                 && crate::project::projected(term, &own.closed)
-                && term.state != "finished"
             {
                 live_local_terminals.insert(local_terminal_id(&term.address).to_owned());
             }
@@ -274,10 +343,17 @@ impl App {
                     .and_then(|l| l.name.clone());
                 let custom_name =
                     stored_tab_name.or_else(|| tab.custom_label.then(|| tab.label.clone()));
+                let layout = self
+                    .projection
+                    .layouts
+                    .get(&tab.tab_id)
+                    .and_then(|t| t.root.as_ref())
+                    .map(LayoutSpec::from_tree);
                 desired_tabs.push(DesiredTab {
                     raw_tab,
                     custom_name,
                     local_terminals,
+                    layout,
                 });
             }
             if desired_tabs.is_empty() {

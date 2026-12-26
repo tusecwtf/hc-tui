@@ -191,11 +191,52 @@ async fn float_wire_sizes_core_terminal_to_drawn_surface_across_lifecycle() {
         "$"
     );
 
-    // 4. Hide: new SizeLease attaches at the same 80% terminal_cols x terminal_rows.
+    // 4. Hide: persistent float demotes in place (`Active -> Standby`) on the
+    //    live channel without opening a new `SizeLease` attach, retaining its
+    //    80% `terminal_cols x terminal_rows` allocation.
     press_alt_f(&mut app);
-    let (_rehide_core, rehide_params) = next_float_attach(&mut app, &mut requests).await;
+    assert!(app.popup.is_none());
+    let hidden = app.size_leases.get("t9").expect("hidden float lease");
     assert_eq!(
-        (rehide_params.cols, rehide_params.rows),
+        hidden.spec().map(|s| s.role),
+        Some(crate::app::pane::Role::Standby)
+    );
+    assert_eq!(
+        hidden.allocated_size(),
         (geom_150.terminal_cols, geom_150.terminal_rows)
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        requests.try_recv().is_err(),
+        "hiding a live float must reuse its stream in place instead of reattaching"
+    );
+
+    // 5. Host resize while hidden as Standby sends Resize on the same live
+    //    channel, and re-showing promotes back to Active with no new attach.
+    app.on_input(
+        UiEvent::Resize {
+            cols: 120,
+            rows: 40,
+        },
+        120,
+    );
+    assert_eq!(
+        read_resize_driving_app(&mut app, &mut active_core, 2).await,
+        (geom_120.terminal_cols, geom_120.terminal_rows)
+    );
+    press_alt_f(&mut app);
+    let reshown = app.popup.as_ref().expect("re-shown float");
+    assert_eq!(
+        reshown.pane.spec().map(|s| s.role),
+        Some(crate::app::pane::Role::Active)
+    );
+    assert_eq!(
+        reshown.pane.allocated_size(),
+        (geom_120.terminal_cols, geom_120.terminal_rows)
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        requests.try_recv().is_err(),
+        "re-showing a Standby float must promote in place instead of reattaching"
     );
 }

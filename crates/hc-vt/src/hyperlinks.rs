@@ -58,47 +58,75 @@ impl Vt {
         }
         let mut out: Vec<ViewportHyperlink> = Vec::new();
         for y in 0..rows {
-            let mut grid_ref = self.viewport_grid_ref(0, u32::from(y))?;
-            if !row_has_hyperlink(&grid_ref)? {
-                continue;
-            }
-            let mut prev_wide_linked = false;
-            for x in 0..cols {
-                grid_ref.x = x;
-                let (has_link, wide) = cell_hyperlink_and_wide(&grid_ref)?;
-                if has_link {
-                    if let Some(uri) = grid_ref_hyperlink_uri(&grid_ref)? {
-                        if let Some(last) = out.last_mut()
-                            && last.row == y
-                            && last.end_col == x
-                            && last.uri == uri
-                        {
-                            last.end_col = x + 1;
-                        } else {
-                            out.push(ViewportHyperlink {
-                                row: y,
-                                start_col: x,
-                                end_col: x + 1,
-                                uri,
-                            });
-                        }
-                        prev_wide_linked = wide == Wide::Wide;
-                        continue;
-                    }
-                } else if wide == Wide::SpacerTail && prev_wide_linked {
+            self.push_viewport_row_hyperlinks(y, cols, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Visible OSC 8 hyperlink spans for a single viewport row `y`, bounded
+    /// to `[0..max_cols)`. Allows incremental dirty-row cache updates without
+    /// rescanning clean rows.
+    pub fn viewport_row_hyperlinks(
+        &self,
+        y: u16,
+        max_cols: u16,
+    ) -> Result<Vec<ViewportHyperlink>, Error> {
+        let (cols, rows) = self.size()?;
+        let cols = cols.min(max_cols);
+        if cols == 0 || y >= rows {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        self.push_viewport_row_hyperlinks(y, cols, &mut out)?;
+        Ok(out)
+    }
+
+    fn push_viewport_row_hyperlinks(
+        &self,
+        y: u16,
+        cols: u16,
+        out: &mut Vec<ViewportHyperlink>,
+    ) -> Result<(), Error> {
+        let mut grid_ref = self.viewport_grid_ref(0, u32::from(y))?;
+        if !row_has_hyperlink(&grid_ref)? {
+            return Ok(());
+        }
+        let mut prev_wide_linked = false;
+        for x in 0..cols {
+            grid_ref.x = x;
+            let (has_link, wide) = cell_hyperlink_and_wide(&grid_ref)?;
+            if has_link {
+                if let Some(uri) = grid_ref_hyperlink_uri(&grid_ref)? {
                     if let Some(last) = out.last_mut()
                         && last.row == y
                         && last.end_col == x
+                        && last.uri == uri
                     {
                         last.end_col = x + 1;
+                    } else {
+                        out.push(ViewportHyperlink {
+                            row: y,
+                            start_col: x,
+                            end_col: x + 1,
+                            uri,
+                        });
                     }
-                    prev_wide_linked = false;
+                    prev_wide_linked = wide == Wide::Wide;
                     continue;
                 }
+            } else if wide == Wide::SpacerTail && prev_wide_linked {
+                if let Some(last) = out.last_mut()
+                    && last.row == y
+                    && last.end_col == x
+                {
+                    last.end_col = x + 1;
+                }
                 prev_wide_linked = false;
+                continue;
             }
+            prev_wide_linked = false;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// OSC 8 hyperlink URI at viewport `(col, row)`, if any. Clicking the

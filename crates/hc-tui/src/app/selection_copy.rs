@@ -8,11 +8,42 @@ use std::time::Instant;
 use super::App;
 
 impl App {
-    /// Writes clipboard bytes via OSC 52 and any native host clipboard sink.
+    /// Writes clipboard bytes with platform deduplication:
+    /// - When `prefer_osc52` is true (SSH, WSL, VS Code, tests): emit OSC 52
+    ///   (and avoid duplicate native Win32 writes).
+    /// - When local (`prefer_osc52 == false`): prefer native OS clipboard
+    ///   (`SetClipboardData` on Windows so `Win+V` stays deduplicated;
+    ///   `wl-copy`/`xclip` on Linux) and fall back to OSC 52 if unavailable.
     pub(super) fn write_host_clipboard(&mut self, bytes: &[u8]) {
-        let sequence = crate::selection::osc52_sequence(bytes);
-        let _ = (self.host_control)(sequence.as_bytes());
-        (self.host_clipboard_write)(bytes);
+        if self.prefer_osc52 {
+            let sequence = crate::selection::osc52_sequence(bytes);
+            let _ = (self.host_control)(sequence.as_bytes());
+            #[cfg(not(windows))]
+            (self.host_clipboard_write)(bytes);
+            return;
+        }
+        #[cfg(windows)]
+        {
+            (self.host_clipboard_write)(bytes);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            (self.host_clipboard_write)(bytes);
+            if !crate::clipboard::linux::write_text_native(bytes) {
+                let sequence = crate::selection::osc52_sequence(bytes);
+                let _ = (self.host_control)(sequence.as_bytes());
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            (self.host_clipboard_write)(bytes);
+            let sequence = crate::selection::osc52_sequence(bytes);
+            let _ = (self.host_control)(sequence.as_bytes());
+        }
+    }
+
+    pub fn set_prefer_osc52(&mut self, prefer: bool) {
+        self.prefer_osc52 = prefer;
     }
 
     pub fn set_host_clipboard_write(&mut self, sink: super::HostClipboardWriteSink) {

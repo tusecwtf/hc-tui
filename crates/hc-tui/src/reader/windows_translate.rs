@@ -154,6 +154,29 @@ impl WindowsTranslator {
                 .collect();
         }
         if !key.key_down {
+            let mods = Self::windows_key_modifiers(key.control_key_state);
+            if let Some(named) = named_virtual_key(key.vk) {
+                return vec![Translated::Ui(UiEvent::Key(TerminalKey::new(KeyInput {
+                    key: named,
+                    mods,
+                    action: Action::Release,
+                })))];
+            }
+            if let Some(ch) = self.decode_utf16(key.unicode).filter(|ch| !ch.is_control()) {
+                return vec![Translated::Ui(UiEvent::Key(TerminalKey::new(KeyInput {
+                    key: Key::Char(ch),
+                    mods,
+                    action: Action::Release,
+                })))];
+            }
+            if (0x41..=0x5A).contains(&key.vk) {
+                let ch = (key.vk as u8 + 32) as char;
+                return vec![Translated::Ui(UiEvent::Key(TerminalKey::new(KeyInput {
+                    key: Key::Char(ch),
+                    mods,
+                    action: Action::Release,
+                })))];
+            }
             return Vec::new();
         }
 
@@ -201,6 +224,26 @@ impl WindowsTranslator {
         }
 
         // Ctrl chords (preserves Shift & Alt so Ctrl+Shift+V/R and Ctrl+H stay exact).
+        // AltGr on some layouts also sets LEFT_CTRL + LEFT_ALT while delivering a
+        // printable Unicode char: treat that as printable text rather than a chord.
+        if mods.contains(Mods::CTRL)
+            && mods.contains(Mods::ALT)
+            && key.unicode != 0
+            && let Some(ch) = self.decode_utf16(key.unicode).filter(|ch| !ch.is_control())
+        {
+            let mut buf = [0u8; 4];
+            let vt = ch.encode_utf8(&mut buf).as_bytes().to_vec();
+            return repeat_key(
+                TerminalKey::new(KeyInput {
+                    key: Key::Char(ch),
+                    mods: Mods::NONE,
+                    action: Action::Press,
+                })
+                .with_text_commit()
+                .with_vt_bytes(vt),
+                repeat,
+            );
+        }
         if mods.contains(Mods::CTRL) {
             self.pending_high_surrogate = None;
             let ch = match key.vk {
@@ -826,5 +869,59 @@ mod tests {
             (0, 0),
         );
         assert!(after_blur.is_empty());
+    }
+
+    #[test]
+    fn key_up_emits_release_for_non_modifier_keys() {
+        let mut tr = WindowsTranslator::default();
+        let out = tr.translate_key(
+            WinKeyRecord {
+                key_down: false,
+                repeat_count: 1,
+                vk: 0x41, // 'A'
+                scan_code: 0x1e,
+                unicode: b'a' as u16,
+                control_key_state: 0,
+            },
+            None,
+            false,
+        );
+        assert_eq!(
+            out,
+            vec![Translated::Ui(UiEvent::Key(TerminalKey::new(KeyInput {
+                key: Key::Char('a'),
+                mods: Mods::NONE,
+                action: Action::Release,
+            })))]
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_with_printable_unicode_yields_altgr_character() {
+        let mut tr = WindowsTranslator::default();
+        let out = tr.translate_key(
+            WinKeyRecord {
+                key_down: true,
+                repeat_count: 1,
+                vk: 0x51,
+                scan_code: 0x10,
+                unicode: '@' as u16,
+                control_key_state: LEFT_CTRL_PRESSED | LEFT_ALT_PRESSED,
+            },
+            None,
+            false,
+        );
+        assert_eq!(
+            out,
+            vec![Translated::Ui(UiEvent::Key(
+                TerminalKey::new(KeyInput {
+                    key: Key::Char('@'),
+                    mods: Mods::NONE,
+                    action: Action::Press,
+                })
+                .with_text_commit()
+                .with_vt_bytes(b"@".to_vec()),
+            ))]
+        );
     }
 }

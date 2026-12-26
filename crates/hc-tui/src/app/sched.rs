@@ -11,6 +11,11 @@ use std::time::{Duration, Instant};
 /// The redraw cap: one frame every ~16.7 ms (~60 FPS).
 pub const FRAME: Duration = Duration::from_nanos(16_666_667);
 
+/// Short low-latency burst window after a user keystroke so multi-chunk echo
+/// replies paint without waiting a full 16.7 ms slot (herdr headless.rs).
+const INTERACTIVE_BURST_WINDOW: Duration = Duration::from_millis(32);
+const INTERACTIVE_BURST_BUDGET: u8 = 4;
+
 /// Default background PTY/projection redraw interval on Windows (25 FPS) to
 /// keep OpenConsole software rendering low on GPU-less virtual desktops.
 #[cfg(windows)]
@@ -36,6 +41,9 @@ pub struct Scheduler {
     background_frame: Duration,
     /// When the last draw completed; `None` until the first.
     last_draw: Option<Instant>,
+    /// Active interactive echo burst window end & remaining rapid frames.
+    burst_until: Option<Instant>,
+    burst_remaining: u8,
     /// The armed draw deadline; `Some` only while dirty work waits.
     due: Option<Instant>,
     /// Draws performed (probe).
@@ -52,6 +60,8 @@ impl Default for Scheduler {
             interactive_frame: FRAME,
             background_frame: FRAME,
             last_draw: None,
+            burst_until: None,
+            burst_remaining: 0,
             due: None,
             draws: 0,
             armed: 0,
@@ -90,10 +100,24 @@ impl Scheduler {
         self.marks
     }
 
-    /// State changed interactively: schedule at `interactive_frame` and pull
-    /// forward any slower pending background deadline.
+    /// Opens a brief low-latency burst window after interactive user input
+    /// while sustained output floods remain strictly capped at `FRAME`.
+    pub fn note_interactive_input(&mut self, now: Instant) {
+        self.burst_until = Some(now + INTERACTIVE_BURST_WINDOW);
+        self.burst_remaining = INTERACTIVE_BURST_BUDGET;
+    }
+
+    /// State changed interactively: schedule at `interactive_frame` (or now
+    /// inside an active post-keystroke burst) and pull forward any slower
+    /// pending background deadline.
     pub fn mark_dirty(&mut self, now: Instant) {
-        self.mark_dirty_with_interval(now, self.interactive_frame);
+        let interval =
+            if self.burst_remaining > 0 && self.burst_until.is_some_and(|until| now < until) {
+                Duration::ZERO
+            } else {
+                self.interactive_frame
+            };
+        self.mark_dirty_with_interval(now, interval);
     }
 
     /// Background output/projection changed: schedule at `background_frame`.
@@ -130,6 +154,12 @@ impl Scheduler {
         self.last_draw = Some(now);
         self.due = None;
         self.draws += 1;
+        if self.burst_remaining > 0 && self.burst_until.is_some_and(|until| now < until) {
+            self.burst_remaining -= 1;
+        } else {
+            self.burst_until = None;
+            self.burst_remaining = 0;
+        }
     }
 
     /// A scheduled draw produced no output (identical frame): the dirt

@@ -76,6 +76,7 @@ impl Pane {
         };
         let rows = vt.size().map(|(_, rows)| rows).unwrap_or(1).max(1) as isize;
         vt.scroll_delta(direction * rows);
+        self.record_viewport_anchor();
         true
     }
 }

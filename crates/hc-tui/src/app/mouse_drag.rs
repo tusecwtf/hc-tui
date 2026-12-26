@@ -275,11 +275,19 @@ impl App {
 
     /// Pane scrollbar drag/click → the VT viewport offset.
     pub(in crate::app) fn pane_scroll_to_offset(&mut self, pane_id: &str, offset: usize) {
-        if let Some(vt) = self.displayed_pane_mut(pane_id).and_then(|p| p.vt())
+        if let Some(pane) = self.displayed_pane_mut(pane_id)
+            && let Some(vt) = pane.vt()
             && let Some(state) = vt.scrollbar()
         {
             let maximum = state.total.saturating_sub(state.len) as usize;
-            vt.scroll_to_row(maximum.saturating_sub(offset));
+            // `scroll_to_row(0)` pins `.top` even when there is no scrollback;
+            // always use `scroll_to_bottom()` for offset 0 / empty scrollback.
+            if offset == 0 || maximum == 0 {
+                vt.scroll_to_bottom();
+            } else {
+                vt.scroll_to_row(maximum.saturating_sub(offset));
+            }
+            pane.record_viewport_anchor();
         }
     }
 

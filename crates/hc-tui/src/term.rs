@@ -469,16 +469,33 @@ impl TermGuard {
             out.flush().map(|()| mok)
         })();
         match result {
-            Ok(mok) => Ok(TermGuard {
-                out,
-                keyboard,
-                erase,
-                scheme_reports: cfg!(not(windows)),
-                modify_other_keys: mok,
-                host_gone: false,
+            Ok(mok) => {
+                use std::sync::atomic::Ordering;
+                PANIC_RESTORE_HOST_GONE.store(false, Ordering::Release);
+                PANIC_RESTORE_KEYBOARD.store(keyboard, Ordering::Release);
+                PANIC_RESTORE_MOK.store(mok.is_some(), Ordering::Release);
+                PANIC_RESTORE_SCHEME.store(cfg!(not(windows)), Ordering::Release);
                 #[cfg(windows)]
-                windows_modes,
-            }),
+                if let Some(modes) = windows_modes.as_ref() {
+                    if let Some(m) = modes.stdin_mode {
+                        PANIC_RESTORE_STDIN_MODE.store(m, Ordering::Release);
+                    }
+                    if let Some(m) = modes.stdout_mode {
+                        PANIC_RESTORE_STDOUT_MODE.store(m, Ordering::Release);
+                    }
+                }
+                PANIC_RESTORE_ACTIVE.store(true, Ordering::Release);
+                Ok(TermGuard {
+                    out,
+                    keyboard,
+                    erase,
+                    scheme_reports: cfg!(not(windows)),
+                    modify_other_keys: mok,
+                    host_gone: false,
+                    #[cfg(windows)]
+                    windows_modes,
+                })
+            }
             Err(e) => {
                 // Best-effort restore of whatever succeeded — the same
                 // work Drop performs. The `l`/`0` resets are inert when
@@ -524,7 +541,92 @@ impl TermGuard {
     /// writing escape sequences to stdout.
     pub fn set_host_gone(&mut self) {
         self.host_gone = true;
+        PANIC_RESTORE_HOST_GONE.store(true, std::sync::atomic::Ordering::Release);
     }
+}
+
+/// Atomic restore snapshot for the global panic hook so an unwind or worker
+/// panic restores raw mode, alternate screen, mouse, and kitty keyboard modes
+/// *before* the panic message is written to stderr.
+static PANIC_RESTORE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PANIC_RESTORE_KEYBOARD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PANIC_RESTORE_MOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PANIC_RESTORE_SCHEME: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PANIC_RESTORE_HOST_GONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static PANIC_RESTORE_STDIN_MODE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+#[cfg(windows)]
+static PANIC_RESTORE_STDOUT_MODE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Installs a one-time process panic hook that restores the host terminal
+/// before chaining the previous hook's diagnostic output.
+pub fn install_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            panic_restore_terminal();
+            prev(info);
+        }));
+    });
+}
+
+fn panic_restore_terminal() {
+    use std::sync::atomic::Ordering;
+    if !PANIC_RESTORE_ACTIVE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if !PANIC_RESTORE_HOST_GONE.load(Ordering::Acquire) {
+        let mut out = io::stdout();
+        let _ = execute!(out, Show, SetCursorStyle::DefaultUserShape);
+        if PANIC_RESTORE_MOK.load(Ordering::Acquire) {
+            let _ = out.write_all(MODIFY_OTHER_KEYS_OFF.as_bytes());
+        }
+        #[cfg(not(windows))]
+        if PANIC_RESTORE_KEYBOARD.load(Ordering::Acquire) {
+            let _ = execute!(out, PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(out, EnableLineWrap);
+        #[cfg(not(windows))]
+        {
+            let _ = execute!(out, DisableBracketedPaste, DisableFocusChange);
+            let _ = execute!(out, DisableMouseCapture);
+            let _ = crate::terminal_modes::clear_host_mouse_reporting(&mut out);
+        }
+        if PANIC_RESTORE_SCHEME.load(Ordering::Acquire) {
+            let _ = out.write_all(SCHEME_REPORT_OFF.as_bytes());
+        }
+        let _ = execute!(out, LeaveAlternateScreen);
+        let _ = out.flush();
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+        };
+        let in_mode = PANIC_RESTORE_STDIN_MODE.swap(u32::MAX, Ordering::AcqRel);
+        if in_mode != u32::MAX {
+            let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                let _ = unsafe { SetConsoleMode(h, in_mode) };
+            }
+        }
+        let out_mode = PANIC_RESTORE_STDOUT_MODE.swap(u32::MAX, Ordering::AcqRel);
+        if out_mode != u32::MAX {
+            let h = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                let _ = unsafe { SetConsoleMode(h, out_mode) };
+            }
+        }
+    }
+    let _ = disable_raw_mode();
 }
 
 /// The host terminal's VERASE — must read the termios before raw
@@ -564,6 +666,7 @@ fn host_modify_other_keys_mode() -> Option<&'static str> {
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
+        PANIC_RESTORE_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
         if !self.host_gone {
             // Restore the outer cursor first: visibility and the user's
             // own shape, whatever the inner program asked for.

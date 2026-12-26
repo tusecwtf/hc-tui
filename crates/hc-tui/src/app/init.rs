@@ -301,6 +301,8 @@ impl App {
             host_appearance_explicit: false,
             host_control: Box::new(|_| Ok(())),
             host_clipboard_write: Arc::new(|_| {}),
+            prefer_osc52: true,
+            attach_probe: None,
             pane_leases: KeyLeases::default(),
             next_dispatch_id: 1,
             view,
@@ -344,6 +346,7 @@ impl App {
             herdr_app_sync_tx: None,
             herdr_app_sync_task: None,
             herdr_app_synced: Default::default(),
+            herdr_app_backoff: Default::default(),
             outer_focused: None,
             probe,
         }
@@ -356,6 +359,10 @@ impl App {
     ///
     /// Inline images are off: popups, floats and size leases never draw
     /// them, so their programs must not be told images work.
+    pub fn set_attach_probe(&mut self, probe: Arc<dyn Fn() + Send + Sync>) {
+        self.attach_probe = Some(probe);
+    }
+
     pub(crate) fn new_pane(&self) -> pane::Pane {
         let mut pane = pane::Pane::new(self.pane_tx.clone(), self.open_attach.clone());
         pane.set_host_facts(self.host_facts.clone());
@@ -369,6 +376,7 @@ impl App {
     /// the setting and a positive host probe.
     pub(crate) fn new_tiled_pane(&self) -> pane::Pane {
         let mut pane = self.new_pane();
+        pane.set_remote_core(self.remote_core_target.is_some());
         pane.set_kitty_graphics(self.host_graphics_enabled());
         pane
     }

@@ -326,11 +326,13 @@ impl App {
                         _ => 0,
                     };
                     if delta != 0
-                        && let Some(vt) = self.displayed_pane_mut(&hit.pane_id).and_then(|p| p.vt())
+                        && let Some(pane) = self.displayed_pane_mut(&hit.pane_id)
+                        && let Some(vt) = pane.vt()
                     {
                         let before = vt.scrollbar();
                         vt.scroll_delta(delta);
                         changed |= vt.scrollbar() != before;
+                        pane.record_viewport_anchor();
                     }
                 } else if reporting {
                     changed |= self.send_pane_mouse(&hit, mouse);
@@ -369,11 +371,13 @@ impl App {
                         _ => 0,
                     };
                     if delta != 0
-                        && let Some(vt) = self.displayed_pane_mut(&hit.pane_id).and_then(|p| p.vt())
+                        && let Some(pane) = self.displayed_pane_mut(&hit.pane_id)
+                        && let Some(vt) = pane.vt()
                     {
                         let before = vt.scrollbar();
                         vt.scroll_delta(delta);
                         changed |= vt.scrollbar() != before;
+                        pane.record_viewport_anchor();
                     }
                 }
                 if changed {

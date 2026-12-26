@@ -83,6 +83,10 @@ pub(super) fn without_mode_2048_replies(bytes: &[u8]) -> Vec<u8> {
 /// stream ends the queue and the task. Every completed send reports
 /// progress so parked pending input and coalesced controls can retry;
 /// a failure surfaces once, then the task ends.
+/// Bounds how long a single attach write/fence may stall before treating the
+/// transport as dead and allowing recovery.
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub(crate) async fn writer_task(
     attach: Arc<Attach>,
     mut rx: mpsc::Receiver<Out>,
@@ -94,35 +98,47 @@ pub(crate) async fn writer_task(
         // Controls use the protocol's priority queue. Cross the DATA write
         // fence so an earlier accepted key cannot arrive after its focus or
         // resize event, even while the transport is backpressured.
-        let fence = if matches!(out, Out::Resize(..) | Out::Focus(..) | Out::Facts(..)) {
-            attach.drain_data().await
-        } else {
-            Ok(())
-        };
-        let result = match (fence, out) {
-            (Err(error), _) => Err(error),
-            (Ok(()), Out::Input(bytes)) => attach.send_input(&bytes).await,
-            (Ok(()), Out::Release(bytes)) => attach.send_release(&bytes).await,
-            (Ok(()), Out::Reply(bytes)) => {
-                let bytes = if attach.size_control() {
-                    without_mode_2048_replies(&bytes)
-                } else {
-                    bytes
-                };
-                let bytes = if attach.automatic_input() {
-                    bytes
-                } else {
-                    crate::kitty_graphics::without_graphics_answers(&bytes)
-                };
-                if bytes.is_empty() {
-                    Ok(())
-                } else {
-                    attach.reply(&bytes).await
-                }
+        let send_fut = async {
+            if matches!(out, Out::Resize(..) | Out::Focus(..) | Out::Facts(..)) {
+                attach.drain_data().await?;
             }
-            (Ok(()), Out::Resize(c, r)) => attach.resize(c, r).await,
-            (Ok(()), Out::Focus(f)) => attach.focus(f).await,
-            (Ok(()), Out::Facts(facts)) => attach.facts(&facts).await,
+            match out {
+                Out::Input(bytes) => attach.send_input(&bytes).await,
+                Out::Release(bytes) => attach.send_release(&bytes).await,
+                Out::Reply(bytes) => {
+                    let bytes = if attach.size_control() {
+                        without_mode_2048_replies(&bytes)
+                    } else {
+                        bytes
+                    };
+                    let bytes = if attach.automatic_input() {
+                        bytes
+                    } else {
+                        crate::kitty_graphics::without_graphics_answers(&bytes)
+                    };
+                    if bytes.is_empty() {
+                        Ok(())
+                    } else {
+                        attach.reply(&bytes).await
+                    }
+                }
+                Out::Resize(c, r) => attach.resize(c, r).await,
+                Out::Focus(f) => attach.focus(f).await,
+                Out::Facts(facts) => attach.facts(&facts).await,
+            }
+        };
+        let result = match tokio::time::timeout(WRITE_TIMEOUT, send_fut).await {
+            Ok(result) => result,
+            Err(_) => {
+                let why = "terminal write timed out".to_owned();
+                let _ = ev
+                    .send(PaneEv::WriterFailed {
+                        generation,
+                        why: why.clone(),
+                    })
+                    .await;
+                return Err(why);
+            }
         };
         match result {
             // Progress MUST be reliably delivered: a dropped wake is
@@ -169,7 +185,7 @@ pub async fn attach_task(
     ev: mpsc::Sender<PaneEv>,
 ) {
     let (_tx, rx) = tokio::sync::watch::channel(false);
-    attach_task_paced(open, params, role, generation, ev, rx).await
+    attach_task_paced(open, params, role, generation, ev, rx, false).await;
 }
 
 /// `attach_task` with the pane's pacing receiver: the forward loop
@@ -181,6 +197,7 @@ pub(super) async fn attach_task_paced(
     generation: u64,
     ev: mpsc::Sender<PaneEv>,
     paced: tokio::sync::watch::Receiver<bool>,
+    remote: bool,
 ) {
     let attach = match open(params).await {
         Ok(attach) => Arc::new(attach),
@@ -212,5 +229,6 @@ pub(super) async fn attach_task_paced(
     {
         return;
     }
-    super::pacing::forward_stream(&attach, role, generation, &ev, paced).await;
+    super::pacing::forward_stream_with_interval(&attach, role, generation, &ev, paced, remote)
+        .await;
 }

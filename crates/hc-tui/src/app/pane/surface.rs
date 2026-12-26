@@ -114,6 +114,7 @@ impl Pane {
             self.vt = None;
             self.vt_current = false;
             self.render_cache = None;
+            self.clear_viewport_anchor();
             self.incarnation = None;
             self.owned_incarnation = None;
             if current.is_some() {
@@ -244,7 +245,14 @@ impl Pane {
                 }
                 if let Some(vt) = &mut self.vt
                     && !live.paint_gate.await_paint()
-                    && let Err(e) = vt.resize(grid.0, grid.1)
+                    && let Err(e) = Self::resize_vt_preserving_anchor(
+                        vt,
+                        grid,
+                        live.size_owned,
+                        self.incarnation,
+                        &mut self.saved_anchor,
+                        &mut self.tracked_anchor,
+                    )
                 {
                     live.vt_broken = Some(format!("resize: {e}"));
                 }
@@ -316,7 +324,7 @@ impl Pane {
             // the dead one could not — `resumed`, like a fired retry,
             // keeping the backoff count the Down state accumulated. A
             // pane that is up is not touched by a generation bump.
-            (State::Down { attempts, .. }, None) if epoch_changed => {
+            (State::Down { attempts, .. }, None) if epoch_changed && !self.lazy_suspended => {
                 let attempts = *attempts;
                 self.spawn(spec, OpenIntent::RECOVERY, attempts);
             }
@@ -328,13 +336,16 @@ impl Pane {
     /// a live wire's paint deadline, or the resize echo backstop.
     pub fn next_wake(&self) -> Option<Instant> {
         match &self.state {
-            State::Down { retry_at, .. } => Some(*retry_at),
+            State::Down { retry_at, .. } if !self.lazy_suspended => Some(*retry_at),
             State::Live(live) => [
                 live.paint_gate.wake(),
                 live.repaint.as_ref().and_then(repaint::Repaint::deadline),
                 self.sync_output.wake(),
                 self.resize_burst.wake(),
                 live.resize_echoes.wake(),
+                cfg!(windows)
+                    .then(|| self.cursor_settle.deadline())
+                    .flatten(),
             ]
             .into_iter()
             .flatten()
@@ -360,10 +371,12 @@ impl Pane {
             return true;
         }
         let released = self.fire_paint_fallback(now);
+        let settle_due = cfg!(windows) && self.cursor_settle.deadline().is_some_and(|at| at <= now);
         released
             | self.fire_sync_output(now)
             | self.fire_resize_burst(now)
             | self.settle_resize_notice(now)
+            | settle_due
     }
 
     /// The retained screen, if any — the draw layer clips/pads it.
@@ -381,6 +394,25 @@ impl Pane {
         match &self.state {
             State::Live(live) => live.paint_fallback,
             _ => None,
+        }
+    }
+
+    /// Applies Windows ConPTY cursor settling when synchronized output is not
+    /// already bracketing a frame; pass-through on non-Windows platforms.
+    pub(crate) fn settle_cursor(
+        &mut self,
+        pos: Option<(u16, u16)>,
+        visible: bool,
+        now: Instant,
+    ) -> (Option<(u16, u16)>, bool) {
+        if !cfg!(windows) || self.sync_output.is_holding() {
+            return (pos, visible);
+        }
+        let current = pos.map(|(x, y)| cursor_settle::SettledCursor { x, y, visible });
+        self.cursor_settle.observe(current, now);
+        match self.cursor_settle.filter(current, now) {
+            Some(c) => (Some((c.x, c.y)), c.visible),
+            None => (None, false),
         }
     }
 
