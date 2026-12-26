@@ -105,6 +105,7 @@ impl<P> Selection<P> {
         &self,
         pane_inner: Rect,
         metrics: Option<ScrollMetrics>,
+        first_col: u16,
     ) -> (u16, u16) {
         let viewport_row = viewport_row_for_absolute_row(self.anchor.0, metrics);
         // Convert pane-relative to screen coordinates, then clamp.
@@ -112,7 +113,12 @@ impl<P> Selection<P> {
             pane_inner.y,
             pane_inner.y + pane_inner.height.saturating_sub(1),
         );
-        let col = (self.anchor.1.saturating_add(pane_inner.x)).clamp(
+        let col = (self
+            .anchor
+            .1
+            .saturating_sub(first_col)
+            .saturating_add(pane_inner.x))
+        .clamp(
             pane_inner.x,
             pane_inner.x + pane_inner.width.saturating_sub(1),
         );
@@ -129,8 +135,22 @@ impl<P> Selection<P> {
         pane_inner: Rect,
         metrics: Option<ScrollMetrics>,
     ) {
+        self.drag_in_window(screen_col, screen_row, pane_inner, metrics, 0);
+    }
+
+    pub(crate) fn drag_in_window(
+        &mut self,
+        screen_col: u16,
+        screen_row: u16,
+        pane_inner: Rect,
+        metrics: Option<ScrollMetrics>,
+        first_col: u16,
+    ) {
         let (viewport_row, col) = clamp_to_pane(screen_col, screen_row, pane_inner);
-        self.cursor = (absolute_row_for_viewport_row(viewport_row, metrics), col);
+        self.cursor = (
+            absolute_row_for_viewport_row(viewport_row, metrics),
+            col.saturating_add(first_col),
+        );
         if self.cursor != self.anchor {
             self.phase = Phase::Dragging;
         }
@@ -197,7 +217,12 @@ impl<P> Selection<P> {
         self.ordered()
     }
 
-    pub(crate) fn visible_rects(&self, inner: Rect, metrics: Option<ScrollMetrics>) -> [Rect; 3] {
+    pub(crate) fn visible_rects(
+        &self,
+        inner: Rect,
+        metrics: Option<ScrollMetrics>,
+        first_col: u16,
+    ) -> [Rect; 3] {
         let mut rects = [Rect::default(); 3];
         if !self.is_visible() || inner.is_empty() {
             return rects;
@@ -208,8 +233,8 @@ impl<P> Selection<P> {
         let rect = |first: u32, end: u32, left: u16, right: u16| {
             let first = first.max(top);
             let end = end.min(bottom);
-            let left = left.min(inner.width);
-            let right = right.min(inner.width);
+            let left = left.saturating_sub(first_col).min(inner.width);
+            let right = right.saturating_sub(first_col).min(inner.width);
             if first >= end || left >= right {
                 Rect::default()
             } else {
@@ -229,13 +254,8 @@ impl<P> Selection<P> {
                 end_col.saturating_add(1),
             );
         } else {
-            rects[0] = rect(
-                start_row,
-                start_row.saturating_add(1),
-                start_col,
-                inner.width,
-            );
-            rects[1] = rect(start_row.saturating_add(1), end_row, 0, inner.width);
+            rects[0] = rect(start_row, start_row.saturating_add(1), start_col, u16::MAX);
+            rects[1] = rect(start_row.saturating_add(1), end_row, 0, u16::MAX);
             rects[2] = rect(
                 end_row,
                 end_row.saturating_add(1),
@@ -407,16 +427,18 @@ mod tests {
                     max_offset_from_bottom: top,
                     viewport_rows: 6,
                 });
-                let rects = selection.visible_rects(inner, metrics);
-                for row in 0..inner.height {
-                    for col in 0..inner.width {
-                        assert_eq!(
-                            rects
-                                .iter()
-                                .any(|rect| rect.contains((inner.x + col, inner.y + row).into())),
-                            selection.contains(row, col, metrics),
-                            "start={start:?} end={end:?} top={top} row={row} col={col}",
-                        );
+                for first_col in [0, 1, 4, 8, 40] {
+                    let rects = selection.visible_rects(inner, metrics, first_col);
+                    for row in 0..inner.height {
+                        for col in 0..inner.width {
+                            assert_eq!(
+                                rects.iter().any(
+                                    |rect| rect.contains((inner.x + col, inner.y + row).into())
+                                ),
+                                selection.contains(row, col + first_col, metrics),
+                                "start={start:?} end={end:?} top={top} row={row} col={col} left={first_col}",
+                            );
+                        }
                     }
                 }
             }

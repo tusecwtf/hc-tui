@@ -76,9 +76,16 @@ pub(super) fn render_copy_search_highlights(
             let end_col = if absolute_row == text_match.end.row {
                 text_match.end.col
             } else {
-                hit.inner_rect.width.saturating_sub(1)
+                u16::MAX
+            };
+            let start_col = start_col.saturating_sub(hit.origin.0);
+            let Some(end_col) = end_col.checked_sub(hit.origin.0) else {
+                continue;
             };
             let end_col = end_col.min(hit.inner_rect.width.saturating_sub(1));
+            if start_col > end_col {
+                continue;
+            }
             occlusion.cover(Rect::new(
                 hit.inner_rect.x.saturating_add(start_col),
                 hit.inner_rect.y.saturating_add(viewport_row),
@@ -111,11 +118,16 @@ pub(super) fn render_copy_cursor(
         .max_offset_from_bottom
         .saturating_sub(copy_mode.offset_from_bottom)
         .min(u32::MAX as usize) as u32;
-    let viewport_row = copy_mode.cursor.row.saturating_sub(viewport_top);
-    let x = hit.inner_rect.x.saturating_add(copy_mode.cursor.col);
+    let Some(viewport_row) = copy_mode.cursor.row.checked_sub(viewport_top) else {
+        return false;
+    };
+    let Some(col) = copy_mode.cursor.col.checked_sub(hit.origin.0) else {
+        return false;
+    };
+    let x = hit.inner_rect.x.saturating_add(col);
     let y = hit.inner_rect.y.saturating_add(viewport_row as u16);
     if viewport_row < u32::from(hit.inner_rect.height)
-        && copy_mode.cursor.col < hit.inner_rect.width
+        && col < hit.inner_rect.width
         && x < buffer.area.width
         && y < buffer.area.height
     {

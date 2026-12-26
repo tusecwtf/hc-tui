@@ -24,6 +24,21 @@ fn visible(app: &mut App) -> Vec<String> {
         .collect()
 }
 
+fn assert_projected_cursor(app: &mut App, expected: (u16, u16)) {
+    let screen = draw_to(app, 80, 24);
+    if app.shell.draw_host_cursor {
+        assert_eq!(app.want_cursor.pos, None);
+        assert_eq!(app.want_cursor.anchor, Some(expected));
+        assert!(
+            screen.buffer()[expected]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
+    } else {
+        assert_eq!(app.want_cursor.pos, Some(expected));
+    }
+}
+
 #[tokio::test]
 async fn short_viewport_tracks_the_live_cursor_and_selects_the_rows_it_shows() {
     let mut app = tall();
@@ -33,7 +48,7 @@ async fn short_viewport_tracks_the_live_cursor_and_selects_the_rows_it_shows() {
     let lines = visible(&mut app);
     assert_eq!(lines.last().unwrap(), "line-39");
     assert!(lines[0].starts_with(&format!("line-{:02}", 40 - inner.height)));
-    assert_eq!(app.want_cursor.pos, Some((inner.x + 7, inner.bottom() - 1)));
+    assert_projected_cursor(&mut app, (inner.x + 7, inner.bottom() - 1));
     assert_eq!(app.pane.vt_ref().unwrap().size().unwrap(), (120, 40));
     let metrics = hit.scroll.unwrap();
     assert_eq!(metrics.viewport_rows, usize::from(inner.height));
@@ -133,4 +148,61 @@ async fn semantic_anchor_inside_the_active_screen_restores_on_a_short_view() {
     assert!(other.pane.apply_remote_viewport_anchor(&anchor));
     assert_eq!(visible(&mut other).last().unwrap(), "line-35");
     assert_eq!(other.pane.vt_ref().unwrap().size().unwrap(), (120, 40));
+}
+
+#[tokio::test]
+async fn a_narrow_client_keeps_the_far_right_caret_clicks_and_selected_text_together() {
+    let mut vt = hc_vt::Vt::new(120, 40, 500_000);
+    vt.feed(b"\x1b[40;101H\x1b]8;;https://example.com/right\x1b\\target\x1b]8;;\x1b\\");
+    let mut app = selection_app(vt);
+    let out = capture_host(&mut app);
+    let lines = visible(&mut app);
+    let hit = pane_hit(&app, "t1");
+    let area = hit.inner_rect;
+    assert!(lines.last().unwrap().ends_with("target"));
+    assert!(hit.origin.0 > 0);
+    let x = area.right() - 7;
+    let y = area.bottom() - 1;
+    assert_projected_cursor(&mut app, (x + 6, y));
+    assert_eq!(hit.vt_cell(x, y), (100, 39));
+    let target = app.pane.cached_hyperlinks().next().unwrap();
+    assert_eq!(target.start_col, x - area.x);
+    assert_eq!(target.end_col, x - area.x + 6);
+    let mut hover = mouse(MouseEventKind::Moved, x, y);
+    hover.mods = Mods::CTRL;
+    assert!(app.update_link_hover(hover));
+    assert_eq!(
+        app.link_hover.as_ref().unwrap().label,
+        "https://example.com/right"
+    );
+    app.link_hover = None;
+    press(&mut app, &hit, x - area.x, y - area.y);
+    drag(&mut app, x + 5, y);
+    release(&mut app, x + 5, y);
+    assert_eq!(
+        host_text(&out),
+        crate::selection::osc52_sequence(b"target").as_bytes()
+    );
+    assert_eq!(app.pane.vt_ref().unwrap().size().unwrap(), (120, 40));
+}
+
+#[tokio::test]
+async fn copy_mode_can_pan_across_a_wider_program_grid_and_restore_the_live_caret() {
+    let mut app = tall();
+    app.pane.vt().unwrap().feed(b"\x1b[40;91Hword");
+    let _ = visible(&mut app);
+    assert!(app.enter_copy_mode());
+    assert_eq!(app.copy_mode.as_ref().unwrap().cursor.col, 94);
+    app.set_copy_cursor_col(0);
+    // The Copy mode bar occupies the last row. Check the row above it.
+    let lines = visible(&mut app);
+    assert!(lines[lines.len() - 2].starts_with("line-38"));
+    assert_eq!(pane_hit(&app, "t1").origin.0, 0);
+    app.move_copy_cursor(0, 100);
+    let _ = visible(&mut app);
+    assert_eq!(app.copy_mode.as_ref().unwrap().cursor.col, 100);
+    let hit = pane_hit(&app, "t1");
+    assert_eq!(hit.origin.0 + hit.inner_rect.width, 101);
+    app.exit_copy_mode(false);
+    assert!(visible(&mut app).last().unwrap().ends_with("word"));
 }

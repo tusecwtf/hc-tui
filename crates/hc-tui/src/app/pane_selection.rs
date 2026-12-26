@@ -96,7 +96,7 @@ impl App {
         let click = PaneClick {
             pane_id: hit.pane_id.clone(),
             viewport_row: mouse.row.saturating_sub(hit.inner_rect.y),
-            col: mouse.col.saturating_sub(hit.inner_rect.x),
+            col: hit.vt_cell(mouse.col, mouse.row).0,
             at: Instant::now(),
         };
         if mouse.mods.is_empty()
@@ -186,9 +186,9 @@ impl App {
                 .saturating_sub(hit.inner_rect.x)
                 .min(hit.inner_rect.width.saturating_sub(1));
             let absolute_row = crate::selection::absolute_row_for_viewport(viewport_row, metrics);
-            self.drag_word_selection((absolute_row, col));
+            self.drag_word_selection((absolute_row, col.saturating_add(hit.origin.0)));
         } else if let Some(selection) = self.selection.as_mut() {
-            selection.drag(column, row, hit.inner_rect, metrics);
+            selection.drag_in_window(column, row, hit.inner_rect, metrics, hit.origin.0);
         }
     }
 
@@ -198,7 +198,8 @@ impl App {
         let metrics = self.selection_scroll_metrics(hit);
         let was_dragging = self.selection.as_ref().is_some_and(Selection::is_dragging);
         let moved_from_anchor = self.selection.as_ref().is_some_and(|selection| {
-            let (anchor_row, anchor_col) = selection.anchor_screen_pos(hit.inner_rect, metrics);
+            let (anchor_row, anchor_col) =
+                selection.anchor_screen_pos(hit.inner_rect, metrics, hit.origin.0);
             anchor_row != row || anchor_col != column
         });
         self.update_selection_cursor_with_metrics(hit, column, row, metrics);

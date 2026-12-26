@@ -95,10 +95,12 @@ A plain focus click and hover over a passive mouse-reporting pane stay local.
 A subsequent click in the focused pane reaches the program as usual.
 `ui.auto_claim_size = true` retains automatic takeover on local navigation.
 
-A short local viewport follows the program cursor. You can scroll the
-visible part of a tall program grid one row at a time, then continue into
-history. A scrolled view stays on its pinned line as output arrives. Copy
-mode, selection, links and image placement use the same row offset.
+A small local viewport follows the program cursor. A wide program keeps its
+native column positions, so cursor-addressed output stays aligned. Copy mode
+can pan to either edge and search the full line. You can scroll through a tall
+program grid one row at a time, then continue into history. A scrolled view
+stays on its pinned line as output arrives. Copy mode, selection, links and
+image placement use the same local window into the program grid.
 
 When the authoritative core grid persistently differs from the local allocation,
 a source-style notice offers typing or clicking to take control. Core does not

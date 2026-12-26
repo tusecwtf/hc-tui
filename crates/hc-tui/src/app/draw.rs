@@ -232,10 +232,17 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
     let mut graphics_frame = Vec::new();
     let mut occlusion = crate::kitty_graphics::Occlusion::default();
     for info in &pane_infos {
+        let copy_column = app
+            .copy_mode
+            .as_ref()
+            .filter(|copy| copy.pane_id == info.id)
+            .map(|copy| copy.cursor.col);
         let Some((content, track, viewport)) = app.displayed_pane_mut(&info.id).map(|pane| {
             let tile = crate::chrome::panes::pane_inner_rect(info.rect, info.borders);
             pane.sync_viewport_pin(tile.height);
-            inner_for(pane, info, scrollbars)
+            let (inner, track, mut view) = inner_for(pane, info, scrollbars);
+            view.origin.0 = pane.first_column(inner.width, copy_column);
+            (inner, track, view)
         }) else {
             continue;
         };
@@ -325,25 +332,20 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
                 .selection
                 .as_ref()
                 .is_some_and(|selection| selection.pane_id == info.id);
-        if !stale_copy_projection {
-            if let Some(selection) = app
+        if !stale_copy_projection
+            && let Some(selection) = app
                 .selection
                 .as_ref()
                 .filter(|selection| selection.is_visible() && selection.pane_id == info.id)
-            {
-                for rect in selection.visible_rects(content, scroll) {
-                    occlusion.cover(rect);
-                }
-            }
-            crate::chrome::selection_highlight::render_selection_highlight(
-                app.selection.as_ref(),
-                buf,
-                &info.id,
-                content,
-                scroll,
+        {
+            let style = crate::chrome::selection_highlight::selection_style(
                 &app.shell.palette,
                 &app.host_facts.theme,
             );
+            for rect in selection.visible_rects(content, scroll, hit.origin.0) {
+                occlusion.cover(rect);
+                buf.set_style(rect, style);
+            }
         }
         if copy_coherent {
             super::copy_render::render_copy_search_highlights(

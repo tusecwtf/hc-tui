@@ -134,7 +134,11 @@ impl App {
             anchor: (row, col),
             anchor_bounds: None,
             cursor: (row, col),
-            end_col: hit.inner_rect.width.saturating_sub(1),
+            end_col: self
+                .displayed_pane(&hit.pane_id)
+                .and_then(|pane| pane.vt_ref()?.size().ok())
+                .map_or(hit.inner_rect.width, |(cols, _)| cols)
+                .saturating_sub(1),
             cached_range: None,
             dragged: false,
             released: false,

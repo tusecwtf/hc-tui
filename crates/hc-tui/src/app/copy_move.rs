@@ -10,13 +10,20 @@ use super::App;
 use super::copy_mode::CopySelection;
 
 impl App {
+    pub(super) fn copy_program_width(&self) -> Option<u16> {
+        let pane = self.displayed_pane(&self.copy_mode.as_ref()?.pane_id)?;
+        pane.vt_ref()?.size().ok().map(|(w, _)| w)
+    }
+
     /// The reference's `move_copy_cursor`: arrow-key steps in absolute
     /// screen-buffer coordinates, clamped to the stored geometry.
     pub(super) fn move_copy_cursor(&mut self, row_delta: i32, col_delta: i32) {
+        let program_width = self.copy_program_width();
         let Some(copy_mode) = self.copy_mode.as_mut() else {
             return;
         };
-        let (width, height) = copy_mode.geometry;
+        let (local_width, height) = copy_mode.geometry;
+        let width = program_width.unwrap_or(local_width);
         if col_delta < 0 {
             copy_mode.cursor.col = copy_mode
                 .cursor
@@ -171,7 +178,7 @@ impl App {
     /// selection at the cursor, `V` anchors a linewise one. Pressing a
     /// selection key again re-anchors at the current cursor.
     pub(super) fn begin_copy_selection(&mut self, linewise: bool) {
-        let width = self.copy_hit().map(|hit| hit.inner_rect.width);
+        let width = self.copy_program_width();
         let Some(copy_mode) = self.copy_mode.as_mut() else {
             return;
         };
@@ -216,8 +223,8 @@ impl App {
                 copy_mode.pane_id.clone(),
                 anchor_row,
                 copy_mode.cursor.row,
-                self.copy_hit()
-                    .map_or(copy_mode.geometry.0, |hit| hit.inner_rect.width)
+                self.copy_program_width()
+                    .unwrap_or(copy_mode.geometry.0)
                     .saturating_sub(1),
             ),
         });

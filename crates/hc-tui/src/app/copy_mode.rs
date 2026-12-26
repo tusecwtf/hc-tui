@@ -101,7 +101,8 @@ impl App {
             .and_then(|(frame, _)| {
                 let (x, y) = frame.cursor.position?;
                 let row = y.checked_sub(hit.origin.1)?;
-                (frame.cursor.visible && x < hit.inner_rect.width && row < hit.inner_rect.height)
+                let col = x.checked_sub(hit.origin.0)?;
+                (frame.cursor.visible && col < hit.inner_rect.width && row < hit.inner_rect.height)
                     .then_some(PaneTextPoint {
                         row: viewport_top.saturating_add(u32::from(row)),
                         col: x,
@@ -110,7 +111,7 @@ impl App {
             .unwrap_or(PaneTextPoint {
                 row: viewport_top
                     .saturating_add(u32::from(hit.inner_rect.height.saturating_sub(1))),
-                col: 0,
+                col: hit.origin.0,
             });
         self.selection = None;
         self.stop_selection_autoscroll();
@@ -262,6 +263,7 @@ impl App {
             .map_or((0, false), |vt| {
                 (vt.content_revision(), vt.alt_screen().unwrap_or(false))
             });
+        let program_width = self.copy_program_width().unwrap_or(inner_rect.width);
         let geometry = (inner_rect.width, inner_rect.height);
         let mut invalidate_selection = false;
         if let Some(copy_mode) = self.copy_mode.as_mut() {
@@ -289,7 +291,7 @@ impl App {
                             .min(u32::MAX as usize)
                             as u32;
                         copy_mode.cursor.col =
-                            copy_mode.cursor.col.min(inner_rect.width.saturating_sub(1));
+                            copy_mode.cursor.col.min(program_width.saturating_sub(1));
                         copy_mode.entry_offset_from_bottom = copy_mode
                             .entry_offset_from_bottom
                             .min(scroll.max_offset_from_bottom);

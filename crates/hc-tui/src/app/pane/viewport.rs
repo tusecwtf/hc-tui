@@ -49,6 +49,33 @@ impl Pane {
         }
     }
 
+    /// Keep cursor-addressed applications on their native grid. On a
+    /// narrower display reveal the caret, or the copy cursor during search.
+    /// Scrollback starts at the left margin until the user navigates it.
+    pub(crate) fn first_column(&self, width: u16, copy_column: Option<u16>) -> u16 {
+        let Some(vt) = self.vt_ref() else {
+            return 0;
+        };
+        let Ok((columns, _)) = vt.size() else {
+            return 0;
+        };
+        if width == 0 || columns <= width {
+            return 0;
+        }
+        let cursor = match copy_column {
+            Some(col) => col,
+            None if self.tracked_anchor.is_some()
+                || vt
+                    .scrollbar()
+                    .is_some_and(|bar| bar.offset + bar.len < bar.total) =>
+            {
+                0
+            }
+            None => vt.active_cursor().map_or(0, |(col, _)| col),
+        };
+        cursor.saturating_sub(width - 1).min(columns - width)
+    }
+
     /// A line pinned inside the active grid can move into history while the
     /// program runs. Transfer the pin to Ghostty once it is reachable there.
     pub(crate) fn sync_viewport_pin(&mut self, height: u16) {
