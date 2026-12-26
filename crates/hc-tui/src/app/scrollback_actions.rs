@@ -62,11 +62,35 @@ impl App {
             self.show_notice("Edit scrollback failed", &err.to_string());
             return;
         }
+        if self.remote_core_target.is_some() {
+            let path_str = path.to_string_lossy().into_owned();
+            self.preview_temp_files
+                .push(super::file_preview_html::TempHtmlFile::from_path(path));
+            let argv = crate::file_links::expand_opener_argv(
+                &self.shell.file_link_opener,
+                &path_str,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap_or_default();
+            if argv.is_empty() {
+                self.show_notice(
+                    "Edit scrollback unavailable",
+                    "No local opener is available for a remote core session",
+                );
+            } else if let Err(err) = (self.open_external)(&argv) {
+                self.show_notice("Edit scrollback failed", &err);
+            }
+            return;
+        }
         let command = scrollback_editor_command(&path);
-        let is_remote = id.contains('/') || self.remote_core_target.is_some();
+        let is_remote_terminal = id.contains('/');
         self.preview_temp_files
             .push(super::file_preview_html::TempHtmlFile::from_path(path));
-        if !is_remote && let Ok(mut creation) = self.creation(Some(false), true) {
+        if !is_remote_terminal && let Ok(mut creation) = self.creation(Some(false), true) {
             creation.params.argv = Vec::new();
             creation.params.line = Some(command);
             creation.params.keep = false;
@@ -327,6 +351,43 @@ mod tests {
         assert!(
             req2["params"].get("on").is_none(),
             "remote scrollback editor popup must run locally: {req2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_scrollback_on_remote_core_uses_local_opener_without_run_popup() {
+        let mut app = crate::app::tests::app();
+        app.open_attach = Arc::new(|_| Box::pin(std::future::pending()));
+        app.pane = app.new_pane();
+        let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::channel(4);
+        app.set_operations(crate::testcore::shared_rpc_opener(rpc_tx));
+        app.remote_core_target = Some("host-a".into());
+        app.shell.file_link_opener = vec!["mock-open".into(), "{path}".into()];
+        let opened: Arc<std::sync::Mutex<Option<Vec<String>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let opened_ref = Arc::clone(&opened);
+        app.open_external = Arc::new(move |argv: &[String]| {
+            *opened_ref.lock().unwrap() = Some(argv.to_vec());
+            Ok(())
+        });
+        let mut vt = hc_vt::Vt::new(20, 4, 1024);
+        vt.feed(b"remote-core-line");
+        let mut pane = app.new_pane();
+        pane.install_test_vt(vt);
+        app.observers.insert("t1".into(), pane);
+        app.focused = Some("t1".into());
+        app.view.link = hc_proto::watch::Link::Online;
+        app.view.rpc = hc_proto::watch::Link::Online;
+
+        app.edit_focused_scrollback();
+        assert!(app.popup_pending.is_none());
+        assert!(rpc_rx.try_recv().is_err());
+        let argv = opened.lock().unwrap().clone().expect("local opener called");
+        assert_eq!(argv[0], "mock-open");
+        assert!(
+            std::fs::read_to_string(&argv[1])
+                .unwrap()
+                .contains("remote-core-line")
         );
     }
 
