@@ -140,9 +140,6 @@ impl Pane {
             self.clear_viewport_anchor();
             self.incarnation = None;
             self.owned_incarnation = None;
-            if current.is_some() {
-                self.history_backfill = false;
-            }
             self.inventory_incarnation = None;
             self.inventory_grid = grid;
             self.close_error = None;

@@ -468,7 +468,6 @@ impl App {
         }
         if kind.routes() {
             self.reconcile_key_routes();
-            dirty |= self.try_promote_history_backfill();
             if let Some(reason) = self.pane.take_input_rejection() {
                 self.reject_input(&reason);
             }

@@ -3,8 +3,7 @@
 //! Keeps Ghostty's `viewport_pin` authoritative on in-place column reflows
 //! without clobbering it with integer `offset_from_bottom`, while preserving
 //! a semantic `ViewportAnchor` and `TrackedRow` if a foreign resize collapses
-//! `.pin` into `.active` or if a replacement VT arrives on cold reconnect /
-//! two-phase backfill promotion.
+//! `.pin` into `.active` or if a replacement VT arrives on cold reconnect.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

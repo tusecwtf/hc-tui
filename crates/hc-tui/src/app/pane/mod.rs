@@ -127,8 +127,8 @@ pub struct Pane {
     /// The surface `vt` last painted into — moves with the VT so a
     /// retained screen keeps its warm cache across pane handoffs.
     render_cache: Option<render_cache::PaneRenderCache>,
-    /// Width-independent viewport anchor preserved across foreign resizes,
-    /// cold reconnects, and two-phase backfill swaps.
+    /// Width-independent viewport anchor preserved across foreign resizes
+    /// and cold reconnects.
     saved_anchor: Option<crate::app::viewport_anchor::ViewportAnchor>,
     /// Live Ghostty tracked pin pointing at the viewport top row when scrolled
     /// into history.
@@ -183,21 +183,12 @@ pub struct Pane {
     /// True when an off-tab remote `Standby` pane paused recovery after a
     /// transport drop to avoid a `64 × history` cold-attach thundering herd.
     lazy_suspended: bool,
-    /// Set when a remote `Active` wire recovers with `history: 0` fast boot
-    /// so `App` pairs it with a Phase-2 background full-history hydrator.
-    needs_recovery_backfill: bool,
     /// `[advanced] scrollback_limit_bytes` — the VT budget for every role
     /// that builds one. Set once by the app at construction.
     scrollback_bytes: usize,
     /// `[advanced] attach_history_lines` — the scrollback a cold attach
     /// asks the core to replay. A warm attach asks for the screen only.
     attach_history: u64,
-    /// One-shot override for the next cold attach (`Some(0)` for Phase-1
-    /// fast-boot remote cold open).
-    next_attach_history: Option<u64>,
-    /// Marks a Phase-2 background full-history standby hydrator paired with a
-    /// `history: 0` Phase-1 remote active wire.
-    history_backfill: bool,
     /// `terminal.kitty_graphics` — whether the VT this pane builds stores
     /// images. Off, programs see a terminal without image support.
     kitty_graphics: bool,
@@ -276,11 +267,8 @@ impl Pane {
             pacing: pacing::Pacing::default(),
             remote_core: false,
             lazy_suspended: false,
-            needs_recovery_backfill: false,
             scrollback_bytes: crate::config::DEFAULT_SCROLLBACK_LIMIT_BYTES,
             attach_history: crate::config::DEFAULT_ATTACH_HISTORY_LINES,
-            next_attach_history: None,
-            history_backfill: false,
             kitty_graphics: false,
             sync_output: sync_output::SyncOutput::default(),
             resize_burst: resize_burst::ResizeBurst::default(),
@@ -297,10 +285,6 @@ impl Pane {
         self.remote_core = remote;
         self.pacing.remote = remote || self.target().is_some_and(|t| t.contains('/'));
         self.sync_pacing();
-    }
-
-    pub(crate) fn take_recovery_backfill_request(&mut self) -> bool {
-        std::mem::take(&mut self.needs_recovery_backfill)
     }
 
     /// `[advanced] scrollback_limit_bytes`: the VT budget for this pane.
@@ -356,30 +340,8 @@ impl Pane {
         self.attach_history = lines;
     }
 
-    /// Overrides `history` for the next cold `spawn` only (e.g. `Some(0)` for
-    /// 1-RTT Phase-1 remote cold open).
-    pub(crate) fn set_next_attach_history(&mut self, lines: Option<u64>) {
-        self.next_attach_history = lines;
-    }
-
-    /// Marks or clears Phase-2 background scrollback hydration status.
-    pub(crate) fn set_history_backfill(&mut self, enabled: bool) {
-        self.history_backfill = enabled;
-    }
-
-    pub(crate) fn is_history_backfill(&self) -> bool {
-        self.history_backfill
-    }
-
-    pub(crate) fn is_backfill_alive(&self) -> bool {
-        self.history_backfill && matches!(self.state, State::Opening { .. } | State::Live(_))
-    }
-
-    /// Gracefully retires an active or standby wire (`CLOSE` detach) when a
-    /// background full-history backfill wire seamlessly takes its place.
+    /// Gracefully detach an evicted or superseded viewer.
     pub(crate) fn retire_for_replacement(&mut self) {
-        self.history_backfill = false;
-        self.next_attach_history = None;
         self.pending.clear();
         self.pending_bytes = 0;
         self.teardown(true);

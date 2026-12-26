@@ -2,8 +2,6 @@
 use super::*;
 
 impl App {
-    /// Host-terminal facts: seeds every pane's VT (default colors,
-    /// cell pitch) and feeds the attach `Display` fact.
     /// The spec the pane shows. Navigate is highlight-only per the
     /// reference `move_navigate_workspace`: moving the pending highlight
     /// changes the sidebar reveal, never the pane — the focused terminal
@@ -61,35 +59,13 @@ impl App {
                 && self.terminal_known(old_id)
                 && self.pane.can_promote_in_place()
             {
-                let keep_backfill_hydrator = !outgoing_leased
-                    && self.pane.input_backlog().0 == 0
-                    && self
-                        .observers
-                        .get(old_id)
-                        .is_some_and(pane::Pane::is_backfill_alive);
                 let prefer_existing_observer = !outgoing_leased
                     && self.pane.vt_ref().is_none()
                     && self
                         .observers
                         .get(old_id)
                         .is_some_and(|o| o.vt_ref().is_some());
-                if keep_backfill_hydrator {
-                    let visible = self.visible_panes();
-                    let off_tab = !visible.iter().any(|v| v == old_id);
-                    let replacement = self.new_tiled_pane();
-                    let mut outgoing_pane = std::mem::replace(&mut self.pane, replacement);
-                    outgoing_pane.retire_for_replacement();
-                    if let Some(hydrator) = self.observers.get_mut(old_id) {
-                        hydrator.set_history_backfill(false);
-                        hydrator.absorb_drains(&mut outgoing_pane);
-                        hydrator.set_off_tab(off_tab);
-                    } else {
-                        self.pane.absorb_drains(&mut outgoing_pane);
-                    }
-                    self.observer_mru.retain(|id| id != old_id);
-                    self.observer_mru.push_back(old_id.clone());
-                    true
-                } else if prefer_existing_observer {
+                if prefer_existing_observer {
                     false
                 } else {
                     if !was_painted && outgoing_leased {
@@ -187,7 +163,6 @@ impl App {
             if can_promote {
                 let id = &desired.as_ref().expect("checked above").terminal;
                 let mut promoted = self.observers.remove(id).expect("checked above");
-                promoted.set_history_backfill(false);
                 self.pane.want(None);
                 promoted.absorb_drains(&mut self.pane);
                 let ok = promoted.promote_to_active(alloc, intent, self.outer_focused);
@@ -203,42 +178,9 @@ impl App {
                     .as_ref()
                     .and_then(|spec| self.observers.get(&spec.terminal))
                     .and_then(pane::Pane::warm_ticket);
-                let two_phase_cold = desired.as_ref().is_some_and(|spec| {
-                    (spec.terminal.contains('/') || self.remote_core_target.is_some())
-                        && self.shell.attach_history_lines > 0
-                        && warm_ticket.is_none()
-                        && !self.observers.contains_key(&spec.terminal)
-                        && self.view.inventory.get(&spec.terminal).is_some_and(|term| {
-                            matches!(
-                                crate::sidebar::classify(term),
-                                crate::sidebar::Life::Live | crate::sidebar::Life::Pending
-                            )
-                        })
-                });
-                if two_phase_cold {
-                    self.pane.set_next_attach_history(Some(0));
-                } else {
-                    self.pane.expect_warm(warm_ticket);
-                }
-                if let Some(spec) = &desired {
-                    self.pane.want_tiled(spec.clone(), intent, &self.view);
-                }
-                if two_phase_cold && let Some(spec) = &desired {
-                    let mut hydrator = self.new_tiled_pane();
-                    hydrator.set_off_tab(true);
-                    hydrator.allocate(alloc.0, alloc.1, pane::SizeIntent::Passive);
-                    hydrator.want_tiled(
-                        Spec {
-                            terminal: spec.terminal.clone(),
-                            role: Role::Standby,
-                        },
-                        pane::OpenIntent::PASSIVE,
-                        &self.view,
-                    );
-                    hydrator.set_history_backfill(true);
-                    hydrator.set_off_tab(true);
-                    hydrator.seed_inventory_grid(&self.view);
-                    self.observers.insert(spec.terminal.clone(), hydrator);
+                self.pane.expect_warm(warm_ticket);
+                if let Some(spec) = desired {
+                    self.pane.want_tiled(spec, intent, &self.view);
                 }
             }
         } else {

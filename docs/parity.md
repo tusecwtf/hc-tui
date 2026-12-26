@@ -144,32 +144,19 @@ paint contained no DECSCUSR sequence in any case. The blinking-bar request
 only added `CSI ? 12 h`, which preserves blinking but cannot identify the
 visual shape or distinguish an explicit request from the user default.
 
-M3a retains observe-only VTs for every pane in the current tab, plus an LRU
-of 32 off-tab panes. The focused terminal has a separate active input wire.
-Rendering prefers the persistent observer's completed paint, so routine cached
-switching preserves live cursor style, OSC 12 and OSC 4 state. The observer
-connections send no input, resize, focus or display-fact claims. VT scrollback
-is bounded by `[advanced] scrollback_limit_bytes` (Herdr's key, 10 MB default)
-for the active pane and every cached observer alike; a cold attach asks for
-`[advanced] attach_history_lines` (5000 default) and a switch onto a cached
-screen asks for the screen only, adopting the observer's VT at the first
-paint. The off-tab cache is a fixed 32-entry LRU. An observer evicted past the
-LRU drops its attach at once — it receives no background output while
-evicted — and a revisit reattaches and repaints from core history. Current-tab
-panes are pinned, so memory also scales with the explicitly displayed layout.
+A tiled pane keeps one input-capable attach, one VT with bounded scrollback
+and its last painted surface. The focused pane accepts input. Visible splits
+and the 64 most recent off-tab panes keep their streams in standby. Switching
+among them preserves cursor style, palette overrides and scrollback, with no
+screen replay or extra size lease. Peek viewers remain read-only.
+A cold visit, reconnect or revisit after eviction requests the configured
+history (5000 lines by default) on the same stream as live output. There is no
+second remote snapshot to swap into the visible pane.
 
-Visible current-tab panes also hold silent size leases, including the focused
-pane, so focus switches have no gap without a visible size owner. These
-controllers send size and measured display facts, consume credit, allocate no
-VT and send neither human input, focus nor automatic replies. Leaving the tab
-keeps the controller for as long as the pane's observer stays in the LRU, so
-the program keeps its size while hidden, as it does under Herdr, instead of
-falling back to the core's headless size and redrawing on every switch.
-A visible controller recovers with passive `resumed`; it never claims focus
-or sends input. Transport recovery alone does not reclaim another viewer's size.
-This user-approved rule supersedes the earlier blanket observe-only rule for
-visible split panes. One displayed geometry supplies rendering and both size
-requests, including observer-loading and alternate-screen transitions.
+With default settings a local selection or a remote layout update changes
+the viewport only. A typing viewer still owns its size while hidden. Display
+facts on a passive wire do not advertise the viewport as a preferred PTY grid.
+See [runtime](runtime.md) for explicit size takeover and mouse behavior.
 
 First attach, reconnect and LRU eviction remain known limitations: the earlier
 appearance is absent from the tested core paint. C3 will not add this fact.

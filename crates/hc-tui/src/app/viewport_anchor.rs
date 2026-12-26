@@ -4,8 +4,7 @@
 //! Preserves a scrolled-up reader's logical position across:
 //! - In-place column reflows (`SizeControl` / `Resize`), backing up Ghostty's
 //!   `viewport_pin` if a transient foreign resize collapses `.pin` into `.active`.
-//! - Local VT replacements (`Staging::Cold` reconnects, two-phase remote history
-//!   backfill promotion, LRU re-opens).
+//! - Local VT replacements (`Staging::Cold` reconnects and LRU re-opens).
 //!
 //! Uses stable 64-bit FNV-1a hashing so anchors remain valid across processes
 //! and device architectures.

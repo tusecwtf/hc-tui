@@ -1,5 +1,5 @@
 //! Regression tests for P1 single-channel in-place `Active <-> Standby` swaps,
-//! P2 two-phase remote cold open & post-recovery size ownership, and graceful
+//! remote stream continuity and post-recovery size ownership, and graceful
 //! window-close (`run_with_disconnect`) session release.
 use super::*;
 use crate::testcore;
@@ -210,88 +210,76 @@ async fn in_place_role_swap_delivers_held_kitty_release_with_zero_reattaches() {
 }
 
 #[tokio::test]
-async fn two_phase_remote_cold_open_hydrates_scrollback_and_closes_fast_boot_wire() {
+async fn remote_history_and_live_output_use_one_ordered_wire_even_after_recovery() {
+    let id = "host-a/t1";
     let (mut app, mut requests) = harness(
-        vec![term_rec("host-a/t1", "remote-work", "tab1", 1, 93, 39)],
+        vec![term_rec(id, "remote-work", "tab1", 1, 93, 39)],
         vec![crate::sidebar::fixture::machine("host-a", "connected")],
     );
-    assert_eq!(app.shell.attach_history_lines, 5_000);
-
-    // Cold-opening remote `host-a/t1` opens Phase-1 (`history: 0`) + Phase-2 (`history: 5000`).
     app.sizing.authorize_local_focus();
-    app.focused = Some("host-a/t1".into());
-    app.refresh_projection();
-    app.sync_target();
+    app.focused = Some(id.into());
+    app.reconcile_published_view();
+    let (mut core, params) = accept_one(&mut requests, &app).await;
+    assert_eq!(params.history, 5_000);
+    assert!(params.resumed);
+    assert!(!app.observers.contains_key(id));
 
-    let (c_a, p_a) = accept_one(&mut requests, &app).await;
-    let (c_b, p_b) = accept_one(&mut requests, &app).await;
-    let ((mut fast_core, fast_params), (mut full_core, full_params)) = if p_a.history == 0 {
-        ((c_a, p_a), (c_b, p_b))
-    } else {
-        ((c_b, p_b), (c_a, p_a))
-    };
-    assert_eq!(
-        fast_params.history, 0,
-        "Phase-1 must attach with history: 0"
-    );
-    assert_eq!(
-        full_params.history, 5_000,
-        "Phase-2 hydrator must attach with full configured history"
-    );
-    assert!(full_params.resumed, "Phase-2 hydrator must stay passive");
-
-    // Phase-1 finishes in 1 RTT: live screen renders and accepts user input immediately!
-    fast_core
-        .send_stream(CH, Kind::Data, b"\x1b[?9001llive-prompt$ ")
+    let mut history = Vec::new();
+    for i in 0..80 {
+        history.extend_from_slice(format!("history-line-{i:02}\r\n").as_bytes());
+    }
+    core.send_stream(CH, Kind::Data, &history).await;
+    core.send_stream(CH, Kind::Data, b"prompt \x1b[?9001llive-tail")
         .await;
     while !app.pane.has_fresh_paint() {
         pump_one(&mut app).await;
     }
+    let generation = app.pane.generation();
+    let vt = app.pane.vt_ref().unwrap();
+    let sb = vt.scrollbar().unwrap();
+    assert!(sb.total > sb.len);
     assert!(
-        app.observers
-            .get("host-a/t1")
-            .is_some_and(pane::Pane::is_backfill_alive),
-        "Phase-2 hydrator must remain alive after Phase-1 paints"
+        vt.screen_row_text(80, 93)
+            .unwrap()
+            .contains("prompt live-tail")
     );
-    let key_k = input::TerminalKey::new(KeyInput {
-        key: Key::Char('k'),
-        mods: Mods::NONE,
-        action: Action::Press,
-    });
-    app.on_input(UiEvent::Key(key_k), 120);
-    let typed = read_kind(&mut fast_core, Kind::Data).await;
-    assert_eq!(typed.payload.as_slice(), b"k");
+    app.on_input(UiEvent::Text("k".into()), 120);
+    assert_eq!(read_kind(&mut core, Kind::Data).await.payload, b"k");
+    drain(&mut app).await;
+    assert_eq!(app.pane.generation(), generation);
+    assert!(requests.try_recv().is_err());
 
-    // Now Phase-2 finishes streaming 80 lines of scrollback + live prompt:
-    // it promotes seamlessly into `self.pane` and sends `Kind::Close` on Phase-1!
-    let mut history_payload = Vec::new();
-    for i in 0..80 {
-        history_payload.extend_from_slice(format!("history-line-{i:02}\r\n").as_bytes());
-    }
-    history_payload.extend_from_slice(b"live-prompt$ \x1b[?9001l");
-    full_core
-        .send_stream(CH, Kind::Data, &history_payload)
+    // A lost stream needs one fresh, complete snapshot. Until it lands the
+    // old screen is available but never used to parse new input or bytes.
+    app.pane_event(PaneEv::Ended { generation }, Instant::now());
+    app.view.generation += 1;
+    app.pane.on_view(&app.view);
+    let (mut next, params) = accept_one(&mut requests, &app).await;
+    assert!(params.resumed);
+    assert_eq!(params.history, 5_000);
+    next.send_stream(CH, Kind::Data, b"replacement\x1b[?9001l-new")
         .await;
-    timeout(testcore::DEADLINE, async {
-        while app.observers.contains_key("host-a/t1") {
-            pump_one(&mut app).await;
-        }
-    })
-    .await
-    .expect("Phase-2 hydrator promotion");
-
-    let sb = app.pane.vt_ref().unwrap().scrollbar().unwrap();
-    assert!(
-        sb.total > sb.len,
-        "promoted VT must contain hydrated scrollback (total={}, len={})",
-        sb.total,
-        sb.len
+    while !app.pane.has_fresh_paint() {
+        pump_one(&mut app).await;
+    }
+    app.pane_event(
+        PaneEv::Out {
+            generation,
+            out: hc_proto::client::Output::Data(b"stale".to_vec()),
+        },
+        Instant::now(),
     );
-    let _close = read_kind(&mut fast_core, Kind::Close).await;
-    assert!(
-        requests.try_recv().is_err(),
-        "no extra attach after promotion"
+    assert_eq!(
+        app.pane
+            .vt_ref()
+            .unwrap()
+            .screen_row_text(0, 93)
+            .unwrap()
+            .trim_end(),
+        "replacement-new"
     );
+    assert!(!app.observers.contains_key(id));
+    assert!(requests.try_recv().is_err());
 }
 
 #[tokio::test]

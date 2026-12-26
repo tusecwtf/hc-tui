@@ -6,6 +6,10 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- Remote panes now receive history and live updates on one ordered attach. The first screen waits for that history once. A second snapshot can no longer replace the active pane during use.
+
 ### Fixed
 
 - Tiled pane and tab navigation now keeps the program grid stable by default, including first visits on hc 0.1.23 and returns after a local window or sidebar change. A focus click or hover over a passive mouse-reporting pane no longer takes size control. Clicking the size notice resizes only its pane.

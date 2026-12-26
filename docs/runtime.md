@@ -53,11 +53,14 @@ is the VT budget for the focused pane and for every cached observer alike:
 a cached tab must keep the history it left, so the two no longer differ.
 libghostty prunes scrollback at page granularity, so a small cap still
 retains at least two standard pages. Ten cached panes holding 5000 lines of
-150-column coloured output each measure about 59 MiB of RSS; the 32-entry
+150-column coloured output each measure about 59 MiB of RSS; the 64-entry
 off-tab LRU bounds the worst case. `[advanced] attach_history_lines` —
 hc-tui's own key, default 5000, `0` for none, clamped at 50000 — is the
 scrollback a *cold* attach asks the core to replay; a size-lease attach
-always asks for none.
+always asks for none. Local and remote cold opens and reconnects request
+history and live output on one ordered stream. A remote first paint can take
+longer with a large history, but no second stream can replace a newer prompt
+or input modes with an older snapshot.
 
 A split or tab switch onto a cached pane promotes its persistent standby
 session to `Role::Active` in place without opening a new attach or replaying

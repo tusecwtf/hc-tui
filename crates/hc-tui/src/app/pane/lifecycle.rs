@@ -57,22 +57,12 @@ impl Pane {
         } else {
             self.allocated
         };
-        let fast_recovery = intent.wire == WireOpen::Recovery
-            && spec.role == Role::Active
-            && is_remote
-            && !self.await_warm
-            && self.next_attach_history.is_none()
-            && self.attach_history > 0;
+        // History and subsequent live bytes must share one ordering. An
+        // independent replay cannot be spliced into a newer live screen.
         let history = if spec.role == Role::SizeLease || self.await_warm {
-            self.next_attach_history = None;
-            0
-        } else if fast_recovery {
-            self.needs_recovery_backfill = true;
             0
         } else {
-            self.next_attach_history
-                .take()
-                .unwrap_or(self.attach_history)
+            self.attach_history
         };
         let params = AttachParams {
             terminal: spec.terminal.clone(),

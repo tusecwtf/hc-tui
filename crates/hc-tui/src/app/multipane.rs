@@ -1,12 +1,10 @@
-//! Persistent observers retain appearance. A pane that has been visible also
-//! holds a silent size lease for as long as its observer stays cached.
-//! The focused pane keeps
-//! its existing original-wire input leases, including across focus changes.
+//! Tiled panes own their VT, ordered stream and input leases across focus
+//! changes. The focused pane and each standby use the same connection model.
 use super::*;
 use hc_proto::client::Output;
 
 /// The current tab is pinned; retain at most this many off-tab VTs. Every
-/// cached VT wire is observe-only. Scrollback remains bounded per Pane.
+/// standby keeps its own bounded scrollback and stays on its original wire.
 pub(super) const RECENT_PANES: usize = 64;
 
 /// An event routed to a pane the frame can show. A `RouteClosed`
@@ -197,11 +195,10 @@ impl App {
         let active_target = self.pane.target().map(str::to_owned);
         self.observers.retain(|id, pane| {
             let active_same = active_target.as_deref() == Some(id.as_str());
-            let backfill = active_same && pane.is_backfill_alive();
             let pinned = !active_same
                 && (pane.has_active_drains()
                     || leased_routes.iter().any(|&route| pane.owns_route(route)));
-            if !backfill && !pinned && !(keep.contains(id) && (!active_same || !focused_ready)) {
+            if !pinned && !(keep.contains(id) && (!active_same || !focused_ready)) {
                 pane.retire_for_replacement();
                 return false;
             }
@@ -232,12 +229,11 @@ impl App {
                 pane.on_view(&self.view);
             }
         }
-        // Off-tab standby panes (and background history backfill hydrators)
-        // pace their DATA onto the shared flush grid; visible ones stay live.
+        // Only off-tab panes pace DATA. Visible splits update immediately.
         let visible = self.visible_panes();
         let mut has_off_tab = false;
         for (id, pane) in &mut self.observers {
-            let off_tab = pane.is_history_backfill() || !visible.iter().any(|v| v == id);
+            let off_tab = !visible.iter().any(|v| v == id);
             pane.set_off_tab(off_tab);
             if off_tab {
                 has_off_tab = true;
@@ -274,117 +270,6 @@ impl App {
             }
         }
         self.next_idle_compress = more_work.then_some(now + IDLE_COMPRESS_INTERVAL);
-    }
-
-    /// Seamlessly promotes a completed Phase-2 full-history standby hydrator
-    /// into `self.pane` once its initial paint lands and no human input or held
-    /// key/mouse lease is mid-flight on the Phase-1 `history: 0` active wire.
-    pub(super) fn try_promote_history_backfill(&mut self) -> bool {
-        let Some(id) = self.pane.target().map(str::to_owned) else {
-            return false;
-        };
-        let Some(hydrator_inc) = self
-            .observers
-            .get(&id)
-            .filter(|p| p.is_history_backfill() && p.has_fresh_paint())
-            .map(pane::Pane::incarnation)
-        else {
-            return false;
-        };
-        if let (Some(active_inc), Some(backfill_inc)) = (self.pane.incarnation(), hydrator_inc)
-            && active_inc != backfill_inc
-        {
-            if let Some(mut stale) = self.observers.remove(&id) {
-                stale.retire_for_replacement();
-            }
-            return false;
-        }
-        let active_gen = self.pane.generation();
-        if self.pane.input_backlog().0 > 0 || self.pane_mouse_gesture.is_some() {
-            return false;
-        }
-        let needs_key_release = self.host_reports_key_releases
-            && !self
-                .pane
-                .vt_ref()
-                .is_none_or(hc_vt::Vt::keyboard_negotiated_nothing)
-            && self
-                .pane_leases
-                .forwarded()
-                .any(|l| self.lease_route(l) == active_gen);
-        if needs_key_release {
-            return false;
-        }
-        let stale_keys: Vec<_> = self
-            .pane_leases
-            .forwarded()
-            .filter(|l| self.lease_route(l) == active_gen)
-            .map(|l| key_leases::InputLeaseKey::new(0, &l.key))
-            .collect();
-        for key in stale_keys {
-            self.pane_leases.remove(&key);
-        }
-        let alloc = self.pane.allocated_size();
-        let owns_size = self.pane.size_owned_grid().is_some() || self.sizing.owns(&id);
-        let intent = if owns_size {
-            pane::OpenIntent::LOCAL
-        } else {
-            pane::OpenIntent::PASSIVE
-        };
-        let carry_anchor = self.pane.capture_viewport_anchor();
-        let copy_cursor_anchor = self
-            .copy_mode
-            .as_ref()
-            .filter(|c| c.pane_id == id)
-            .and_then(|c| {
-                let vt = self.pane.vt_ref()?;
-                let bar = vt.scrollbar()?;
-                viewport_anchor::capture_row_anchor(
-                    vt,
-                    c.cursor.row as usize,
-                    bar.total as usize,
-                    bar.len as usize,
-                    self.pane.incarnation(),
-                    0,
-                )
-            });
-        let Some(mut hydrator) = self.observers.remove(&id) else {
-            return false;
-        };
-        hydrator.set_history_backfill(false);
-        self.pane.retire_for_replacement();
-        hydrator.absorb_drains(&mut self.pane);
-        let ok = hydrator.promote_to_active(alloc, intent, self.outer_focused);
-        debug_assert!(ok);
-        self.pane = hydrator;
-        if let Some(anchor) = carry_anchor
-            && matches!(anchor, viewport_anchor::ViewportAnchor::Pinned { .. })
-        {
-            self.pane.apply_viewport_anchor(&anchor);
-        }
-        if let Some(copy_mode) = self.copy_mode.as_mut().filter(|c| c.pane_id == id)
-            && let Some(vt) = self.pane.vt_ref()
-            && let Some(bar) = vt.scrollbar()
-        {
-            let max_off = bar.total.saturating_sub(bar.len) as usize;
-            let cur_off = bar.total.saturating_sub(bar.offset.saturating_add(bar.len)) as usize;
-            if let Some(anchor) = copy_cursor_anchor
-                && let Some(row) = viewport_anchor::resolve_anchor_row(vt, &anchor)
-            {
-                copy_mode.cursor.row = row.min(u32::MAX as usize) as u32;
-            }
-            copy_mode.offset_from_bottom = cur_off;
-            copy_mode.max_offset_from_bottom = max_off;
-            copy_mode.entry_offset_from_bottom = cur_off;
-            copy_mode.search_matches.clear();
-            copy_mode.search_total = 0;
-            copy_mode.search_current = None;
-            copy_mode.search_current_global = None;
-        }
-        self.pane.seed_inventory_grid(&self.view);
-        self.sizing
-            .sync_ownership(&self.pane, &self.observers, &self.size_leases, &self.view);
-        true
     }
 
     /// The active wire's first paint replaces a cached observer's screen.
@@ -445,47 +330,14 @@ impl App {
                     &self.view,
                 );
             }
-            // The focused wire's fresh paint retires the stale observer
-            // kept warm for the switch — close it now instead of
-            // waiting for the next view publish, unless it is an active
-            // Phase-2 scrollback hydrator.
-            if self.pane.take_recovery_backfill_request()
-                && let Some(id) = self.pane.target().map(str::to_owned)
-                && !self
-                    .observers
-                    .get(&id)
-                    .is_some_and(pane::Pane::is_backfill_alive)
-            {
-                let alloc = self.pane.allocated_size();
-                let mut hydrator = self.new_tiled_pane();
-                hydrator.set_off_tab(true);
-                hydrator.allocate(alloc.0, alloc.1, pane::SizeIntent::Passive);
-                hydrator.want_tiled(
-                    Spec {
-                        terminal: id.clone(),
-                        role: Role::Standby,
-                    },
-                    pane::OpenIntent::PASSIVE,
-                    &self.view,
-                );
-                hydrator.set_history_backfill(true);
-                hydrator.set_off_tab(true);
-                hydrator.seed_inventory_grid(&self.view);
-                self.observers.insert(id, hydrator);
-            }
             if self.pane.has_fresh_paint() {
                 self.pane.mark_displayed(now);
                 dirty |= self.apply_remote_viewport_anchors();
-            }
-            if self.pane.has_fresh_paint()
-                && let Some(id) = self.pane.target().map(str::to_owned)
-                && !self
-                    .observers
-                    .get(&id)
-                    .is_some_and(pane::Pane::is_backfill_alive)
-                && let Some(mut stale) = self.observers.remove(&id)
-            {
-                stale.retire_for_replacement();
+                if let Some(id) = self.pane.target()
+                    && let Some(mut stale) = self.observers.remove(id)
+                {
+                    stale.retire_for_replacement();
+                }
             }
             return dirty;
         }
@@ -519,17 +371,10 @@ impl App {
             .iter_mut()
             .find(|(_, pane)| pane.owns_route(route))
         {
-            let is_backfill = pane.is_history_backfill();
-            let mut dirty = if visible.iter().any(|pane_id| pane_id == id) && !is_backfill {
-                visible_pane_event(pane, event, now)
-            } else {
-                pane.on_event(event, now);
-                false
-            };
-            if is_backfill {
-                dirty |= self.try_promote_history_backfill();
+            if visible.iter().any(|pane_id| pane_id == id) {
+                return visible_pane_event(pane, event, now);
             }
-            return dirty;
+            pane.on_event(event, now);
         }
         false
     }
