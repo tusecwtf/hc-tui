@@ -276,10 +276,7 @@ pub(crate) fn reconcile_document(
                 if !any_missing {
                     continue;
                 }
-                let space_name = d_space
-                    .custom_name
-                    .clone()
-                    .unwrap_or_else(|| d_space.initial_name.clone());
+                let space_name = d_space.custom_name.clone().unwrap_or_default();
                 spaces.push(json!({
                     "id": d_space.raw_space,
                     "name": space_name,

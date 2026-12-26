@@ -224,24 +224,34 @@ pub(super) fn structured_snapshot_from_spaces(
                 label: checkout.repo_name.clone(),
                 is_linked_worktree: checkout.is_linked_worktree,
             });
+        let active_tab_id = tabs
+            .iter()
+            .find(|t| t.focused && t.workspace_id == *workspace_id)
+            .map(|t| t.tab_id.clone())
+            .or_else(|| {
+                own.active
+                    .get(&layout_key(machine, workspace_id))
+                    .and_then(|saved| tab_ids.iter().find(|id| layout_key(machine, id) == *saved))
+                    .cloned()
+            })
+            .unwrap_or(first_tab);
+        let active_focused = layouts
+            .get(&active_tab_id)
+            .and_then(|layout| layout.focused.as_deref());
         workspaces.push(ClientShellWorkspace {
             workspace_id: workspace_id.clone(),
-            active_tab_id: tabs
-                .iter()
-                .find(|t| t.focused && t.workspace_id == *workspace_id)
-                .map(|t| t.tab_id.clone())
-                .or_else(|| {
-                    own.active
-                        .get(&layout_key(machine, workspace_id))
-                        .and_then(|saved| {
-                            tab_ids.iter().find(|id| layout_key(machine, id) == *saved)
-                        })
-                        .cloned()
-                })
-                .unwrap_or(first_tab),
+            active_tab_id,
             new_workspace_cwd: cwd,
             number,
-            label: clean(space_label(space, adopted, facts, &members, &term_by_id)),
+            label: clean(space_label(
+                space,
+                adopted,
+                facts,
+                &members,
+                &term_by_id,
+                selected,
+                active_focused,
+            )),
             custom_label: adopted.map_or(space.custom_name, |a| a.custom_label),
             branch: facts
                 .filter(|facts| facts.state == "ready")
@@ -355,6 +365,8 @@ fn space_label<'a>(
     facts: Option<&'a hc_proto::terminal::RepositoryFacts>,
     members: &[String],
     term_by_id: &BTreeMap<&str, &'a Terminal>,
+    selected: Option<&str>,
+    active_focused: Option<&str>,
 ) -> &'a str {
     if let Some(chosen) = adopted.filter(|a| a.custom_label && !a.name.is_empty()) {
         return &chosen.name;
@@ -369,7 +381,7 @@ fn space_label<'a>(
     // A space named only by an opaque id has no chosen name to keep.
     let nameless = !space.from_app && crate::structure::is_opaque_id(&space.name);
     (space.from_app || automatic_adoption || nameless)
-        .then(|| live_space_folder(members, term_by_id))
+        .then(|| live_space_folder(members, term_by_id, selected, active_focused))
         .flatten()
         .or_else(|| facts.and_then(|facts| facts.auto_label.as_deref()))
         .or_else(|| {
@@ -380,35 +392,44 @@ fn space_label<'a>(
         .unwrap_or(&space.name)
 }
 
-/// The folder name an unnamed Herdr-app space shows, as the app's spaces list
-/// does: where its first terminal is working now (the foreground
-/// process's folder, else the shell's), so a space follows its agent
-/// rather than the folder it was created in.
+/// The folder name an unnamed space shows, matching the app's spaces list:
+/// prefer the selected terminal, else the active tab's focused terminal, else
+/// the first member with a live foreground (or shell) cwd, so a space follows
+/// its active agent rather than the folder it was created in.
 fn live_space_folder<'a>(
     members: &[String],
     term_by_id: &BTreeMap<&str, &'a Terminal>,
+    selected: Option<&str>,
+    active_focused: Option<&str>,
 ) -> Option<&'a str> {
-    members
-        .iter()
-        .filter_map(|id| term_by_id.get(id.as_str()).copied())
-        .find_map(|term| {
-            let cwd = term
-                .foreground
-                .as_ref()
-                .map(|fg| fg.cwd.as_str())
-                .filter(|cwd| !cwd.is_empty())
-                .unwrap_or(term.cwd.as_str());
-            if cwd.is_empty() {
-                return None;
-            }
-            let trimmed = cwd.trim_end_matches(['/', '\\']);
-            let name = trimmed.rsplit(['/', '\\']).next()?;
-            Some(if name.is_empty() {
-                if cwd.starts_with('\\') { "\\" } else { "/" }
-            } else {
-                name
-            })
+    let folder_of = |id: &str| {
+        let term = term_by_id.get(id).copied()?;
+        let cwd = term
+            .foreground
+            .as_ref()
+            .map(|fg| fg.cwd.as_str())
+            .filter(|cwd| !cwd.is_empty())
+            .unwrap_or(term.cwd.as_str());
+        if cwd.is_empty() {
+            return None;
+        }
+        let trimmed = cwd.trim_end_matches(['/', '\\']);
+        let name = trimmed.rsplit(['/', '\\']).next()?;
+        Some(if name.is_empty() {
+            if cwd.starts_with('\\') { "\\" } else { "/" }
+        } else {
+            name
         })
+    };
+    selected
+        .filter(|id| members.iter().any(|m| m == id))
+        .and_then(folder_of)
+        .or_else(|| {
+            active_focused
+                .filter(|id| members.iter().any(|m| m == id))
+                .and_then(folder_of)
+        })
+        .or_else(|| members.iter().find_map(|id| folder_of(id.as_str())))
 }
 
 #[cfg(test)]

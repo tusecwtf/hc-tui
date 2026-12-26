@@ -358,10 +358,14 @@ pub(super) async fn run(
                 let (machine, local_terminal) = address
                     .split_once('/')
                     .map_or((None, address.as_str()), |(m, t)| (Some(m.to_owned()), t));
-                let new_space = creation
-                    .space_adoption
-                    .as_ref()
-                    .map(|p| (p.name.clone(), cwd));
+                let new_space = creation.space_adoption.as_ref().map(|p| {
+                    let name = if p.custom_label {
+                        p.name.clone()
+                    } else {
+                        String::new()
+                    };
+                    (name, cwd)
+                });
                 let reg = super::herdr_app::Registration {
                     machine,
                     local_terminal: local_terminal.to_owned(),

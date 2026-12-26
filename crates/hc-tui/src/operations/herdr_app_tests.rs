@@ -168,7 +168,7 @@ async fn create_remote_workspace_registers_herdr_app_with_machine_routing() {
         assert_eq!(write_app["params"]["version"], 0);
         let space = &write_app["params"]["value"]["spaces"][0];
         assert_eq!(space["id"], "fresh1");
-        assert_eq!(space["name"], "acme-shop");
+        assert_eq!(space["name"], "");
         assert_eq!(space["folder"], "/home/user/acme-shop");
         assert_eq!(
             space["tabs"][0]["root"]["children"][0]["content"]["terminal"],
@@ -293,5 +293,92 @@ async fn herdr_app_failure_leaves_created_terminal_and_hc_tui_layout_intact() {
         .unwrap_written();
     assert!(written.herdr_app_warning.is_some());
     assert_eq!(written.document.focus.as_deref(), Some("t7"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn create_remote_workspace_with_custom_label_writes_name_to_herdr_app() {
+    let (mut store, mut core) = store();
+    let space_key = crate::project::layout_key(Some("host-a"), "space:6:fresh1");
+    let tab_key = crate::project::layout_key(Some("host-a"), "space:6:fresh1/tab:6:fresht");
+    let server = tokio::spawn(async move {
+        hello(&mut core, &["doc.get", "doc.set", "terminal.run"]).await;
+        for _ in 0..2 {
+            let r = core.read_request().await;
+            assert_eq!(r["method"], "doc.get");
+            core.reply(&r["id"], json!({"version":1,"value":{"schema":1}}))
+                .await;
+        }
+        let run = core.read_request().await;
+        assert_eq!(run["method"], "terminal.run");
+        let mut terminal = testcore::minimal_terminal();
+        terminal["address"] = json!("host-a/t7");
+        terminal["cwd"] = json!("/home/user/acme-shop");
+        terminal["labels"] = json!({"herdr.space":"fresh1","herdr.tab":"fresht","herdr.seen":"0"});
+        core.reply(&run["id"], terminal).await;
+        let r3 = core.read_request().await;
+        assert_eq!(r3["method"], "doc.get");
+        core.reply(&r3["id"], json!({"version":1,"value":{"schema":1}}))
+            .await;
+        let w = core.read_request().await;
+        assert_eq!(w["method"], "doc.set");
+        core.reply(&w["id"], json!({"version":2})).await;
+
+        let read_app = core.read_request().await;
+        assert_eq!(read_app["method"], "doc.get");
+        core.reply(&read_app["id"], json!({"version":0,"value":null}))
+            .await;
+        let write_app = core.read_request().await;
+        assert_eq!(write_app["method"], "doc.set");
+        assert_eq!(
+            write_app["params"]["value"]["spaces"][0]["name"],
+            "acme-shop"
+        );
+        core.reply(&write_app["id"], json!({"version":1})).await;
+    });
+
+    store
+        .submit(request(Action::Create(Box::new(Creation {
+            params: hc_proto::terminal::RunParams {
+                on: Some("host-a".into()),
+                labels: BTreeMap::from([
+                    ("herdr.space".into(), "fresh1".into()),
+                    ("herdr.tab".into(), "fresht".into()),
+                ]),
+                ..Default::default()
+            },
+            edit: Edit {
+                tab: tab_key.clone(),
+                space: space_key,
+                fallback: crate::structure::Tree::pane("pending"),
+                incarnations: BTreeMap::new(),
+                change: Change::NewTab {
+                    terminal: String::new(),
+                    name: String::new(),
+                },
+            },
+            promotion: None,
+            space_adoption: Some(crate::structure::Adoption {
+                machine: Some("host-a".into()),
+                space: "fresh1".into(),
+                tabs: BTreeMap::from([(tab_key, "fresht".into())]),
+                name: "acme-shop".into(),
+                custom_label: true,
+                ..Default::default()
+            }),
+            report_created: false,
+            register_herdr_app: true,
+            only_if_empty: None,
+            order: vec![],
+        }))))
+        .unwrap();
+
+    let written = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap_written();
+    assert!(written.herdr_app_warning.is_none());
     server.await.unwrap();
 }

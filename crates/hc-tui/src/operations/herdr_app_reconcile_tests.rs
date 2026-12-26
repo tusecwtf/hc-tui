@@ -54,7 +54,7 @@ fn reconcile_bootstraps_preexisting_spaces_splits_and_custom_names() {
     let spaces = patched["spaces"].as_array().unwrap();
     assert_eq!(spaces.len(), 2);
     assert_eq!(spaces[0]["id"], "sp1");
-    assert_eq!(spaces[0]["name"], "acme-shop");
+    assert_eq!(spaces[0]["name"], "");
     let tb1_children = spaces[0]["tabs"][0]["root"]["children"].as_array().unwrap();
     assert_eq!(tb1_children.len(), 2);
     assert_eq!(tb1_children[0]["content"]["terminal"], "t1");

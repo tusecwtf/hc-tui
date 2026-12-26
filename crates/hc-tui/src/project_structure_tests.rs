@@ -724,3 +724,69 @@ fn remote_owner_hc_tui_doc_overrides_stale_local_tree_and_keeps_local_focus() {
     );
     assert!(focused_proj.layouts[tab1_local].zoomed.is_some());
 }
+
+#[test]
+fn unnamed_app_space_follows_foreground_cwd_on_cd() {
+    let mut shell = term("t1");
+    shell.cwd = "/home/user/start-dir".into();
+    shell.foreground = foreground("bash", "/home/user/new-project");
+    let mut v = view(vec![shell], vec![]);
+    doc(
+        &mut v,
+        "herdr-app",
+        None,
+        json!({"spaces":[app_space("s1", "", "/home/user/start-dir", &[("tab1", "", "t1")])]}),
+    );
+    assert_eq!(workspace_label(&v), ("new-project".to_owned(), false));
+}
+
+#[test]
+fn multi_tab_space_label_follows_focused_terminal_foreground_cwd() {
+    let mut first = term("t1");
+    first.cwd = "/home/user/first-dir".into();
+    first.foreground = foreground("bash", "/home/user/first-dir");
+    let mut second = term("t2");
+    second.cwd = "/home/user/first-dir".into();
+    second.foreground = foreground("bash", "/home/user/second-dir");
+    let mut v = view(vec![first, second], vec![]);
+    doc(
+        &mut v,
+        "herdr-app",
+        None,
+        json!({"spaces":[app_space("s1", "", "/home/user/first-dir", &[("tab1", "", "t1"), ("tab2", "", "t2")])]}),
+    );
+    assert_eq!(
+        project(&v, Some("t2")).snapshot.workspaces[0].label,
+        "second-dir"
+    );
+    assert_eq!(
+        project(&v, Some("t1")).snapshot.workspaces[0].label,
+        "first-dir"
+    );
+}
+
+#[test]
+fn repository_checkout_space_keeps_auto_label_on_subdirectory_cd() {
+    let mut shell = term("t1");
+    shell.cwd = "/home/user/acme-shop".into();
+    shell.foreground = foreground("bash", "/home/user/acme-shop/crates/sub");
+    shell.repository = Some(hc_proto::terminal::RepositoryFacts {
+        core_id: "origin-a".into(),
+        cwd: "/home/user/acme-shop/crates/sub".into(),
+        state: "ready".into(),
+        auto_label: Some("acme-shop".into()),
+        branch: Some("main".into()),
+        ahead_behind: None,
+        checkout: Some(hc_proto::terminal::Checkout {
+            repository_key: "repo".into(),
+            checkout_key: "main".into(),
+            repo_name: "acme-shop".into(),
+            checkout_name: "main".into(),
+            repo_root: "/home/user/acme-shop".into(),
+            is_linked_worktree: false,
+            is_bare: false,
+        }),
+    });
+    let v = view(vec![shell], vec![]);
+    assert_eq!(workspace_label(&v), ("acme-shop".to_owned(), false));
+}
