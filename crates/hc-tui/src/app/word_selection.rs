@@ -15,22 +15,118 @@ use crate::selection::Selection;
 /// reference's `selection_highlight_clear_deadline` window.
 const WORD_HIGHLIGHT_CLEAR: Duration = Duration::from_millis(500);
 
+type WordPos = (u32, u16);
+type WordRange = (WordPos, WordPos);
+
 /// The reference's `ClientWordSelection`.
 #[derive(Debug)]
 pub(super) struct WordSelection {
     pub pane_id: String,
-    anchor: (u32, u16),
-    anchor_bounds: Option<(u16, u16)>,
-    cursor: (u32, u16),
+    anchor: WordPos,
+    anchor_bounds: Option<WordRange>,
+    cursor: WordPos,
     end_col: u16,
-    cached_row: Option<(u32, String)>,
+    cached_range: Option<(WordPos, WordRange)>,
     pub dragged: bool,
     pub released: bool,
 }
 
+/// Maximum physical rows unwrapped on each side of the clicked row so
+/// double-clicking a soft-wrapped URL or token selects the full logical word.
+const WORD_WRAP_LOOKAROUND: usize = 16;
+
+/// One logical line assembled from consecutive soft-wrapped physical rows,
+/// preserving the `(row, col)` start/end cell of every UTF-8 slice.
+struct UnwrappedWordLine {
+    text: String,
+    col_map: Vec<(u32, u16)>,
+}
+
 impl App {
+    /// Reads the soft-wrapped logical line covering absolute row `row` (up to
+    /// [`WORD_WRAP_LOOKAROUND`] physical rows on either side).
+    fn word_logical_line(
+        &self,
+        pane_id: &str,
+        row: u32,
+        end_col: u16,
+    ) -> Option<UnwrappedWordLine> {
+        let vt = self.displayed_pane(pane_id)?.vt_ref()?;
+        let total_rows = vt.total_rows().ok()?;
+        let row_idx = usize::try_from(row).ok()?;
+        if row_idx >= total_rows {
+            return None;
+        }
+        let win_start = row_idx.saturating_sub(WORD_WRAP_LOOKAROUND);
+        let win_end = row_idx
+            .saturating_add(WORD_WRAP_LOOKAROUND + 1)
+            .min(total_rows);
+        let rows = vt.screen_text_rows_range(win_start, win_end).ok()?;
+        if rows.is_empty() {
+            return None;
+        }
+        let rel = row_idx.saturating_sub(win_start).min(rows.len() - 1);
+        let mut line_start = rel;
+        while line_start > 0 && rows[line_start].wrap_continuation {
+            line_start -= 1;
+        }
+        let mut line_end = rel;
+        while line_end + 1 < rows.len() && rows[line_end].soft_wrapped {
+            line_end += 1;
+        }
+        let mut text = String::new();
+        let mut col_map = Vec::new();
+        for (idx, r) in rows[line_start..=line_end].iter().enumerate() {
+            let abs_row = (win_start + line_start + idx) as u32;
+            let limit = usize::from(end_col).saturating_add(1).min(r.cells.len());
+            for (c, cell) in r.cells.iter().take(limit).enumerate() {
+                if cell.wide == hc_vt::Wide::SpacerTail {
+                    continue;
+                }
+                if cell.graphemes.is_empty() {
+                    text.push(' ');
+                    col_map.push((abs_row, c as u16));
+                } else {
+                    for &cp in &cell.graphemes {
+                        if let Some(ch) = char::from_u32(cp) {
+                            text.push(ch);
+                            col_map.push((abs_row, c as u16));
+                        }
+                    }
+                }
+            }
+        }
+        Some(UnwrappedWordLine { text, col_map })
+    }
+
+    fn logical_word_range(
+        &self,
+        pane_id: &str,
+        row: u32,
+        col: u16,
+        end_col: u16,
+    ) -> Option<((u32, u16), (u32, u16))> {
+        let line = self.word_logical_line(pane_id, row, end_col)?;
+        let logical_col = line
+            .col_map
+            .iter()
+            .position(|&(r, c)| r == row && c == col)
+            .unwrap_or_else(|| {
+                line.col_map
+                    .iter()
+                    .rposition(|&(r, c)| r == row && c <= col)
+                    .unwrap_or(0)
+            }) as u16;
+        let (s, e) = crate::word_select::word_bounds_at_column(&line.text, logical_col)?;
+        let start = *line.col_map.get(usize::from(s))?;
+        let end = *line
+            .col_map
+            .get(usize::from(e).min(line.col_map.len().saturating_sub(1)))?;
+        Some((start, end))
+    }
+
     /// Double-click: the word gesture anchors on the click's absolute row
-    /// and immediately selects the word under it.
+    /// and immediately selects the word under it (crossing soft wraps).
     pub(super) fn request_word_selection(&mut self, hit: &PaneHit, viewport_row: u16, col: u16) {
         let row = crate::selection::absolute_row_for_viewport(viewport_row, hit.scroll);
         self.word_selection = Some(WordSelection {
@@ -39,7 +135,7 @@ impl App {
             anchor_bounds: None,
             cursor: (row, col),
             end_col: hit.inner_rect.width.saturating_sub(1),
-            cached_row: None,
+            cached_range: None,
             dragged: false,
             released: false,
         });
@@ -52,16 +148,7 @@ impl App {
         self.stop_selection_autoscroll();
     }
 
-    /// One absolute screen row of the pane's displayed VT — the local
-    /// `PaneSelectionRead` row the reference's word gesture resolves.
-    fn word_row_text(&self, pane_id: &str, row: u32, end_col: u16) -> Option<String> {
-        self.displayed_pane(pane_id)
-            .and_then(|pane| pane.vt_ref())
-            .and_then(|vt| vt.screen_row_text(row, end_col.saturating_add(1)).ok())
-    }
-
-    /// Extend the gesture to a new absolute cursor cell — one cached row
-    /// read per row crossed.
+    /// Extend the gesture to a new absolute cursor cell.
     pub(super) fn drag_word_selection(&mut self, cursor: (u32, u16)) {
         let Some(gesture) = self.word_selection.as_mut() else {
             return;
@@ -85,61 +172,50 @@ impl App {
     }
 
     fn update_word_selection(&mut self) {
-        // Anchor bounds come from the anchor row's text; the cursor row's
-        // text is cached so drags read each visited row once.
-        let (pane_id, anchor_row, end_col) = {
+        let (pane_id, anchor, cursor, end_col) = {
             let Some(gesture) = self.word_selection.as_ref() else {
                 return;
             };
-            (gesture.pane_id.clone(), gesture.anchor.0, gesture.end_col)
+            (
+                gesture.pane_id.clone(),
+                gesture.anchor,
+                gesture.cursor,
+                gesture.end_col,
+            )
         };
         if self
             .word_selection
             .as_ref()
             .is_some_and(|gesture| gesture.anchor_bounds.is_none())
         {
-            let Some(text) = self.word_row_text(&pane_id, anchor_row, end_col) else {
+            let Some((a_start, a_end)) =
+                self.logical_word_range(&pane_id, anchor.0, anchor.1, end_col)
+            else {
                 self.cancel_word_selection();
                 return;
             };
-            let bounds = crate::word_select::word_bounds_at_column(
-                &text,
-                self.word_selection
-                    .as_ref()
-                    .map(|gesture| gesture.anchor.1)
-                    .unwrap_or(0),
-            );
             let Some(gesture) = self.word_selection.as_mut() else {
                 return;
             };
-            gesture.anchor_bounds = bounds;
-            gesture.cached_row = Some((anchor_row, text));
-            if bounds.is_none() {
-                self.cancel_word_selection();
-                return;
-            }
+            gesture.anchor_bounds = Some((a_start, a_end));
+            gesture.cached_range = Some((anchor, (a_start, a_end)));
         }
-        let cursor_row = self
+        let cursor_range = if let Some((_, range)) = self
             .word_selection
             .as_ref()
-            .map(|gesture| gesture.cursor.0)
-            .unwrap_or(0);
-        let cached = self.word_selection.as_ref().is_some_and(|gesture| {
-            gesture
-                .cached_row
-                .as_ref()
-                .is_some_and(|(row, _)| *row == cursor_row)
-        });
-        if !cached {
-            let Some(text) = self.word_row_text(&pane_id, cursor_row, end_col) else {
-                self.cancel_word_selection();
-                return;
-            };
-            let Some(gesture) = self.word_selection.as_mut() else {
-                return;
-            };
-            gesture.cached_row = Some((cursor_row, text));
-        }
+            .and_then(|g| g.cached_range)
+            .filter(|(pos, _)| *pos == cursor)
+        {
+            range
+        } else {
+            let range = self
+                .logical_word_range(&pane_id, cursor.0, cursor.1, end_col)
+                .unwrap_or((cursor, cursor));
+            if let Some(gesture) = self.word_selection.as_mut() {
+                gesture.cached_range = Some((cursor, range));
+            }
+            range
+        };
         let Some(gesture) = self.word_selection.as_ref() else {
             return;
         };
@@ -147,18 +223,8 @@ impl App {
             self.cancel_word_selection();
             return;
         };
-        let Some((_, text)) = gesture
-            .cached_row
-            .as_ref()
-            .filter(|(row, _)| *row == gesture.cursor.0)
-        else {
-            return;
-        };
-        let (start_col, end_col) =
-            crate::word_select::word_bounds_at_column(text, gesture.cursor.1)
-                .unwrap_or((gesture.cursor.1, gesture.cursor.1));
-        let start = (gesture.anchor.0, anchor_start).min((gesture.cursor.0, start_col));
-        let end = (gesture.anchor.0, anchor_end).max((gesture.cursor.0, end_col));
+        let start = anchor_start.min(cursor_range.0);
+        let end = anchor_end.max(cursor_range.1);
         let released = gesture.released;
         let dragged = gesture.dragged;
         self.selection = Some(Selection::absolute_range(
@@ -181,5 +247,36 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::chrome::render::PaneHit;
+    use ratatui::layout::Rect;
+
+    #[tokio::test]
+    async fn double_click_selects_full_soft_wrapped_token() {
+        let mut app = crate::app::tests::app();
+        let mut pane = app.new_pane();
+        pane.allocate(12, 6, crate::app::pane::SizeIntent::Claim);
+        let mut vt = hc_vt::Vt::new(12, 6, 1024);
+        vt.feed(b"aa https://example.com/path bb");
+        pane.install_test_vt(vt);
+        app.observers.insert("t1".into(), pane);
+        app.focused = Some("t1".into());
+        let hit = PaneHit {
+            rect: Rect::new(0, 0, 12, 6),
+            inner_rect: Rect::new(0, 0, 12, 6),
+            scrollbar_rect: None,
+            scroll: None,
+            pane_id: "t1".into(),
+        };
+        // Click inside the wrapped URL on row 0 col 5.
+        app.request_word_selection(&hit, 0, 5);
+        let sel = app.selection.as_ref().expect("selection created");
+        let (start, end) = sel.ordered_cells();
+        assert_eq!(start, (0, 3));
+        assert!(end.0 >= 2, "expected wrapped end row >= 2, got {end:?}");
     }
 }

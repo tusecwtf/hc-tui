@@ -139,6 +139,13 @@ impl Pane {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_test_vt(&mut self, vt: Vt) {
+        self.vt_grid = vt.size().unwrap_or((80, 24));
+        self.vt = Some(vt);
+        self.vt_current = true;
+    }
+
     /// Resizes `vt` in place while trusting Ghostty's `viewport_pin` reflow.
     ///
     /// - When a foreign resize (`!leads`) pushes `.pin` into `.active`, keeps

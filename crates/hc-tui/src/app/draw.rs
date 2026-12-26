@@ -269,6 +269,25 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
             }
             cached_rects.push(content);
         }
+        if let Some(hover) = app
+            .link_hover
+            .as_ref()
+            .filter(|h| h.pane_id == info.id && !h.spans.is_empty())
+        {
+            for &(ry, c0, c1) in &hover.spans {
+                if ry >= content.height {
+                    continue;
+                }
+                let y = content.y + ry;
+                let end = c1.min(content.width.saturating_sub(1));
+                for cx in c0..=end {
+                    let x = content.x + cx;
+                    if let Some(cell) = buf.cell_mut((x, y)) {
+                        cell.modifier |= Modifier::UNDERLINED;
+                    }
+                }
+            }
+        }
         // The reference paints non-current matches over the already
         // composed pane surface, then the selection, then the current
         // match and the copy cursor.

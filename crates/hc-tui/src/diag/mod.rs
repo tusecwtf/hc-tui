@@ -17,8 +17,12 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(not(unix))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
+#[cfg(not(unix))]
+use std::thread::JoinHandle;
 #[cfg(unix)]
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -92,11 +96,14 @@ impl Shared {
 }
 
 /// One diagnostics session: the snapshot path, what it reads and, when
-/// started from the environment, the SIGUSR1 writer that serves it.
+/// started from the environment, the SIGUSR1 writer (or `.trigger` file
+/// watcher on non-Unix) that serves it.
 pub struct Diag {
     shared: Arc<Shared>,
     #[cfg(unix)]
     signals: Option<(Handle, JoinHandle<()>)>,
+    #[cfg(not(unix))]
+    trigger: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
 }
 
 impl Diag {
@@ -111,12 +118,15 @@ impl Diag {
             }),
             #[cfg(unix)]
             signals: None,
+            #[cfg(not(unix))]
+            trigger: None,
         }
     }
 
-    /// The session `env` asks for, with SIGUSR1 writing snapshots. `None`
-    /// when unset, so nothing is installed. A failed install also leaves
-    /// diagnostics off rather than failing the client.
+    /// The session `env` asks for, with SIGUSR1 (Unix) or `<path>.trigger`
+    /// polling (Windows) writing snapshots. `None` when unset, so nothing is
+    /// installed. A failed install also leaves diagnostics off rather than
+    /// failing the client.
     pub fn start(env: &Env, sources: Sources) -> Option<Diag> {
         #[cfg(unix)]
         {
@@ -137,7 +147,27 @@ impl Diag {
         }
         #[cfg(not(unix))]
         {
-            Some(Diag::new(path_from(env)?, sources))
+            let mut diag = Diag::new(path_from(env)?, sources);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+            let shared = Arc::clone(&diag.shared);
+            let mut trigger_name = shared.path.as_os_str().to_os_string();
+            trigger_name.push(".trigger");
+            let trigger_path = PathBuf::from(trigger_name);
+            let thread = std::thread::Builder::new()
+                .name("hc-diag-trigger".into())
+                .spawn(move || {
+                    while !stop_flag.load(Relaxed) {
+                        if trigger_path.exists() {
+                            let _ = shared.write();
+                            let _ = std::fs::remove_file(&trigger_path);
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                })
+                .ok()?;
+            diag.trigger = Some((stop, thread));
+            Some(diag)
         }
     }
 
@@ -162,6 +192,11 @@ impl Drop for Diag {
         #[cfg(unix)]
         if let Some((handle, thread)) = self.signals.take() {
             handle.close();
+            let _ = thread.join();
+        }
+        #[cfg(not(unix))]
+        if let Some((stop, thread)) = self.trigger.take() {
+            stop.store(true, Relaxed);
             let _ = thread.join();
         }
     }

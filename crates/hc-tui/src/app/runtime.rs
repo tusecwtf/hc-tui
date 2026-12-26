@@ -202,6 +202,7 @@ impl App {
         let mut file_preview_open = true;
         let mut path_copy_open = true;
         let mut external_open_open = true;
+        let mut tab_cmd_open = true;
         let mut need_pane_sync = true;
         let mut pending_event: Option<UiEvent> = None;
         let mut consecutive_mouse_turns: u8 = 0;
@@ -317,6 +318,17 @@ impl App {
                         kind = WakeKind::View;
                     }
                     None => external_open_open = false,
+                },
+                cmd_res = self.tab_cmd_rx.recv(), if tab_cmd_open => match cmd_res {
+                    Some(first) => {
+                        self.on_tab_command_result(first);
+                        while let Ok(res) = self.tab_cmd_rx.try_recv() {
+                            self.on_tab_command_result(res);
+                        }
+                        dirty |= self.update_tab_status(Instant::now());
+                        kind = WakeKind::View;
+                    }
+                    None => tab_cmd_open = false,
                 },
                 seen = self.seen_rx.recv(), if seen_open => match seen {
                     Some(first) => {

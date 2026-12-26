@@ -31,6 +31,9 @@ pub const OPT_USERDATA: i32 = 0;
 pub const OPT_WRITE_PTY: i32 = 1;
 pub const OPT_BELL: i32 = 2;
 pub const OPT_SIZE: i32 = 6;
+pub const OPT_COLOR_SCHEME: i32 = 7;
+pub const COLOR_SCHEME_LIGHT: i32 = 0;
+pub const COLOR_SCHEME_DARK: i32 = 1;
 pub const OPT_KITTY_IMAGE_STORAGE_LIMIT: i32 = 15;
 pub const OPT_CLIPBOARD_WRITE: i32 = 26;
 // GHOSTTY_TERMINAL_OPT_COLOR_* — vendor/ghostty/include/ghostty/vt/terminal.h.
@@ -255,6 +258,8 @@ pub struct Style {
 
 pub type WritePtyFn = unsafe extern "C" fn(Terminal, *mut c_void, *const u8, usize);
 pub type SizeFn = unsafe extern "C" fn(Terminal, *mut c_void, *mut SizeReport) -> bool;
+/// `GhosttyTerminalColorSchemeFn` — answers `CSI ? 996 n`.
+pub type ColorSchemeFn = unsafe extern "C" fn(Terminal, *mut c_void, *mut i32) -> bool;
 /// `GhosttyTerminalBellFn` — BEL (0x07) notifications, no payload.
 pub type BellFn = unsafe extern "C" fn(Terminal, *mut c_void);
 

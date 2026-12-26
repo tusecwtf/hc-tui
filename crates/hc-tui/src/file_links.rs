@@ -102,6 +102,156 @@ pub(crate) fn resolve_pane_link_with_hosts(
     file_link_at_byte_with_hosts(&line, byte_idx, allowed_hosts).map(ResolvedLink::File)
 }
 
+/// Resolved link paired with its visible viewport `(row, start_col, end_col_inclusive)` spans.
+pub(crate) type ResolvedLinkSpans = (ResolvedLink, Vec<(u16, u16, u16)>);
+
+/// Like [`resolve_pane_link_with_hosts`], additionally returning the visible
+/// viewport `(row, start_col, end_col_inclusive)` spans covering the link
+/// across soft-wrapped rows (for `Ctrl+Hover` underline feedback).
+pub(crate) fn resolve_pane_link_spans_with_hosts(
+    vt: &hc_vt::Vt,
+    col: u16,
+    row: u16,
+    allowed_hosts: &[&str],
+) -> Option<ResolvedLinkSpans> {
+    let (cols, rows) = vt.size().ok()?;
+    if col >= cols || row >= rows {
+        return None;
+    }
+    if let Some(uri) = vt.hyperlink_at_viewport(col, row) {
+        let resolved = if let Some(web) = safe_web_url(&uri) {
+            ResolvedLink::Web(web)
+        } else {
+            let mut file = parse_file_uri_with_hosts(&uri, allowed_hosts)?;
+            if file.line.is_none()
+                && let Ok(Some((line, byte_idx))) = vt.viewport_logical_line_at(col, row)
+                && let Some((l, end_l, col_n)) = visible_location_at_byte(&line, byte_idx)
+            {
+                file.line = l;
+                file.end_line = end_l;
+                file.column = col_n;
+            }
+            ResolvedLink::File(file)
+        };
+        let mut spans = Vec::new();
+        for ry in 0..rows {
+            if let Ok(row_links) = vt.viewport_row_hyperlinks(ry, cols) {
+                for span in row_links {
+                    if span.uri == uri && span.end_col > span.start_col {
+                        spans.push((ry, span.start_col, span.end_col.saturating_sub(1)));
+                    }
+                }
+            }
+        }
+        return Some((resolved, spans));
+    }
+    let (line, byte_idx) = vt.viewport_logical_line_at(col, row).ok()??;
+    let (resolved, needle_start, needle_end) = if let Some(web) = url_at_byte(&line, byte_idx) {
+        let (s, e) = token_byte_range_containing(&line, byte_idx, &web)?;
+        (ResolvedLink::Web(web), s, e)
+    } else {
+        let file = file_link_at_byte_with_hosts(&line, byte_idx, allowed_hosts)?;
+        let (s, e) = token_byte_range_containing(&line, byte_idx, &file.raw)?;
+        (ResolvedLink::File(file), s, e)
+    };
+    let spans = viewport_spans_for_logical_bytes(vt, col, row, needle_start, needle_end);
+    Some((resolved, spans))
+}
+
+fn token_byte_range_containing(
+    line: &str,
+    byte_idx: usize,
+    needle: &str,
+) -> Option<(usize, usize)> {
+    let mut from = 0usize;
+    while let Some(rel) = line[from..].find(needle) {
+        let s = from + rel;
+        let e = s + needle.len();
+        if byte_idx >= s && byte_idx < e {
+            return Some((s, e));
+        }
+        from = s + 1;
+    }
+    token_bounds_at(line, byte_idx).map(|(s, e)| trim_token_wrappers(line, s, e))
+}
+
+fn viewport_spans_for_logical_bytes(
+    vt: &hc_vt::Vt,
+    _col: u16,
+    row: u16,
+    byte_start: usize,
+    byte_end: usize,
+) -> Vec<(u16, u16, u16)> {
+    let Ok((_cols, rows)) = vt.size() else {
+        return Vec::new();
+    };
+    let offset = vt
+        .scrollbar()
+        .and_then(|bar| usize::try_from(bar.offset).ok())
+        .unwrap_or(0);
+    let target_abs = offset.saturating_add(usize::from(row));
+    let win_start = target_abs.saturating_sub(16);
+    let win_end = target_abs.saturating_add(17);
+    let Ok(slice) = vt.screen_text_rows_range(win_start, win_end) else {
+        return Vec::new();
+    };
+    let Some(rel) = target_abs
+        .checked_sub(win_start)
+        .filter(|&r| r < slice.len())
+    else {
+        return Vec::new();
+    };
+    let mut start = rel;
+    while start > 0 && slice[start].wrap_continuation {
+        start -= 1;
+    }
+    let mut end = rel;
+    while end + 1 < slice.len() && slice[end].soft_wrapped {
+        end += 1;
+    }
+    let mut cursor = 0usize;
+    let mut out = Vec::new();
+    for (idx, screen_row) in slice[start..=end].iter().enumerate() {
+        let abs_y = win_start + start + idx;
+        let vp_y = abs_y
+            .checked_sub(offset)
+            .filter(|&y| y < usize::from(rows))
+            .map(|y| y as u16);
+        let mut row_min: Option<u16> = None;
+        let mut row_max: Option<u16> = None;
+        for (x, cell) in screen_row.cells.iter().enumerate() {
+            if matches!(cell.wide, hc_vt::Wide::SpacerTail | hc_vt::Wide::SpacerHead) {
+                continue;
+            }
+            let c_start = cursor;
+            let mut wrote = false;
+            for &cp in &cell.graphemes {
+                if cp == hc_vt::KITTY_UNICODE_PLACEHOLDER {
+                    continue;
+                }
+                if let Some(ch) = char::from_u32(cp) {
+                    cursor += ch.len_utf8();
+                    wrote = true;
+                }
+            }
+            if !wrote {
+                cursor += 1;
+            }
+            if cursor > byte_start && c_start < byte_end {
+                let col_u16 = x as u16;
+                row_min = Some(row_min.map_or(col_u16, |m| m.min(col_u16)));
+                let width = if cell.wide == hc_vt::Wide::Wide { 2 } else { 1 };
+                let end_col = col_u16.saturating_add(width - 1);
+                row_max = Some(row_max.map_or(end_col, |m| m.max(end_col)));
+            }
+        }
+        if let (Some(vy), Some(c0), Some(c1)) = (vp_y, row_min, row_max) {
+            out.push((vy, c0, c1));
+        }
+    }
+    out
+}
+
 fn visible_location_at_byte(line: &str, byte_idx: usize) -> Option<ParsedLoc> {
     let (start, end) = token_bounds_at(line, byte_idx)?;
     let (start, end) = trim_token_wrappers(line, start, end);

@@ -18,6 +18,10 @@ pub(crate) struct TempHtmlFile {
 }
 
 impl TempHtmlFile {
+    pub(crate) fn from_path(path: PathBuf) -> Self {
+        Self { path }
+    }
+
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

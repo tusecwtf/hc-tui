@@ -43,6 +43,8 @@ pub struct HostFacts {
     /// `Some` only when the ioctl actually reported an extent; `None`
     /// means "unknown" and is never sent upstream as a measured fact.
     pub cell_px: Option<(u32, u32)>,
+    /// Reported host color scheme (`Some(true)` = dark, `Some(false)` = light).
+    pub dark: Option<bool>,
 }
 
 /// A host-terminal reply routed out of the input stream by the single
@@ -88,9 +90,8 @@ pub fn apply_reply(reply: HostReply, facts: &mut HostFacts) {
         HostReply::Foreground(c) => facts.theme.foreground = Some(c),
         HostReply::Background(c) => facts.theme.background = Some(c),
         HostReply::Palette(i, c) => facts.theme.palette[usize::from(i)] = Some(c),
-        // Appearance drives no M2 surface yet; parsed so it never leaks
-        // into the key path.
-        HostReply::Dark | HostReply::Light => {}
+        HostReply::Dark => facts.dark = Some(true),
+        HostReply::Light => facts.dark = Some(false),
         HostReply::CellSize {
             width_px,
             height_px,
@@ -110,7 +111,7 @@ pub fn apply_reply(reply: HostReply, facts: &mut HostFacts) {
 const CAPABILITY_QUERY: &str =
     "\x1b[?1016$p\x1b[?u\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
 /// `HOST_COLOR_QUERY_SEQUENCE` — default fg/bg queries.
-const COLOR_QUERY: &str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
+pub(crate) const COLOR_QUERY: &str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
 /// `HOST_COLOR_SCHEME_QUERY_SEQUENCE` — dark/light appearance query.
 pub(crate) const SCHEME_QUERY: &str = "\x1b[?996n";
 
@@ -134,6 +135,7 @@ pub fn unprobed_facts() -> HostFacts {
     HostFacts {
         theme: HostTheme::default(),
         cell_px: ioctl_cell_px(),
+        dark: None,
     }
 }
 

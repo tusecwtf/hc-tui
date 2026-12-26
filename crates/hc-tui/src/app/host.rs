@@ -266,6 +266,7 @@ mod tests {
     async fn scheme_and_focus_refresh_only_their_reference_queries() {
         let mut app = app(&crate::config::Config::default());
         let writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let writes_check = writes.clone();
         let sink = writes.clone();
         app.set_host_control(Box::new(move |bytes| {
             sink.lock().unwrap().push(bytes.to_vec());
@@ -275,11 +276,17 @@ mod tests {
         assert_eq!(app.shell.theme_name, "catppuccin"); // manual theme remains selected
         app.on_input(crate::app::UiEvent::Focus(true), 80);
         app.on_input(crate::app::UiEvent::Focus(false), 80);
-        let writes = writes.lock().unwrap();
-        assert_eq!(writes.len(), 2);
-        assert!(writes[0].starts_with(b"\x1b]10;?"));
-        assert!(!writes[0].windows(7).any(|w| w == b"\x1b[?996n"));
-        assert_eq!(writes[1], b"\x1b[?996n");
+        let guard = writes.lock().unwrap();
+        assert_eq!(guard.len(), 3);
+        assert!(guard[0].starts_with(b"\x1b]10;?"));
+        assert!(!guard[0].windows(7).any(|w| w == b"\x1b[?996n"));
+        assert!(guard[1].starts_with(b"\x1b[?996n"));
+        assert!(guard[1].ends_with(crate::host::COLOR_QUERY.as_bytes()));
+        assert!(guard[2].windows(8).any(|w| w == b"\x1b[?1000h"));
+        drop(guard);
+        // Immediate repeated Focus(true) throttles color/mode reassertion (< 1s).
+        app.on_input(crate::app::UiEvent::Focus(true), 80);
+        assert_eq!(writes_check.lock().unwrap().len(), 4);
     }
 
     #[tokio::test]

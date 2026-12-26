@@ -46,7 +46,32 @@ impl App {
             UiEvent::Focus(focused) => {
                 self.outer_focused = Some(focused);
                 if focused {
-                    let _ = (self.host_control)(crate::host::SCHEME_QUERY.as_bytes());
+                    let now = Instant::now();
+                    let due = self.last_focus_reassert.is_none_or(|last| {
+                        now.saturating_duration_since(last) >= std::time::Duration::from_secs(1)
+                    });
+                    if due {
+                        self.last_focus_reassert = Some(now);
+                        let mut query = Vec::with_capacity(
+                            crate::host::SCHEME_QUERY.len() + crate::host::COLOR_QUERY.len(),
+                        );
+                        query.extend_from_slice(crate::host::SCHEME_QUERY.as_bytes());
+                        query.extend_from_slice(crate::host::COLOR_QUERY.as_bytes());
+                        let _ = (self.host_control)(&query);
+                        if self.host_mouse_capture_active
+                            && let Ok(seq) = crate::terminal_modes::mouse_capture_sequence(
+                                true,
+                                self.host_pixel_mouse_active,
+                            )
+                        {
+                            let _ = (self.host_control)(&seq);
+                        }
+                        if self.host_reports_all_keys {
+                            let _ = (self.host_control)(b"\x1b[<u\x1b[>31u");
+                        }
+                    } else {
+                        let _ = (self.host_control)(crate::host::SCHEME_QUERY.as_bytes());
+                    }
                     self.mark_active_seen();
                 } else {
                     self.release_pane_leases();

@@ -260,7 +260,7 @@ impl App {
             .find(|hit| hit.inner_rect.contains(Position::new(mouse.col, mouse.row)))
             .and_then(|hit| {
                 let vt = self.displayed_pane(&hit.pane_id)?.vt_ref()?;
-                let resolved = self.resolve_pane_link_at(
+                let (resolved, spans) = self.resolve_pane_link_spans_at(
                     &hit.pane_id,
                     vt,
                     mouse.col.saturating_sub(hit.inner_rect.x),
@@ -268,6 +268,8 @@ impl App {
                 )?;
                 Some(match resolved {
                     ResolvedLink::Web(url) => LinkHover {
+                        pane_id: hit.pane_id.clone(),
+                        spans,
                         label: url,
                         hint: if copy_mod {
                             "ctrl+shift+click copy url"
@@ -326,7 +328,12 @@ impl App {
                                 FileLinkAction::External => "ctrl+click open",
                             }
                         };
-                        LinkHover { label, hint }
+                        LinkHover {
+                            pane_id: hit.pane_id.clone(),
+                            spans,
+                            label,
+                            hint,
+                        }
                     }
                 })
             });

@@ -220,6 +220,8 @@ impl App {
             A::RenameTab => self.rename_tab(),
             A::RenamePane => self.rename_pane(),
             A::ClosePane | A::CloseTab => self.close_layout(action == A::CloseTab),
+            A::ClearPane => self.clear_focused_pane(),
+            A::EditScrollback => self.edit_focused_scrollback(),
             _ => {}
         }
         self.refresh_projection();

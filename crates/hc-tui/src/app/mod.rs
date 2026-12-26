@@ -84,6 +84,7 @@ mod reload;
 mod routing;
 mod runtime;
 mod sched;
+mod scrollback_actions;
 mod seen;
 mod selection_copy;
 mod settings;
@@ -580,6 +581,10 @@ pub struct App {
     viewport_dirty: std::collections::HashMap<String, Instant>,
     viewport_last_applied: std::collections::HashMap<String, u64>,
     next_idle_compress: Option<Instant>,
+    last_focus_reassert: Option<Instant>,
+    tab_cmd_cache: std::collections::HashMap<String, tab_status::TabCommandCache>,
+    tab_cmd_tx: mpsc::Sender<tab_status::TabCommandResult>,
+    tab_cmd_rx: mpsc::Receiver<tab_status::TabCommandResult>,
     outer_focused: Option<bool>,
     probe: Arc<Probe>,
 }

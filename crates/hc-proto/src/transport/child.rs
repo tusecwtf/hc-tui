@@ -113,6 +113,8 @@ impl PipeChild {
             program: display,
             source,
         })?;
+        #[cfg(windows)]
+        attach_to_kill_on_close_job(&child);
         let read = Box::pin(child.stdout.take().expect("stdout piped")) as ReadHalf;
         let write = Box::pin(child.stdin.take().expect("stdin piped")) as WriteHalf;
         let mut stderr = child.stderr.take().expect("stderr piped");
@@ -207,6 +209,46 @@ impl Drop for PipeChild {
                     let _ = child.wait().await;
                 });
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_to_kill_on_close_job(child: &Child) {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    static JOB: OnceLock<isize> = OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if handle.is_null() {
+            return 0;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            handle,
+            JobObjectExtendedLimitInformation,
+            (&raw const info).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+            return 0;
+        }
+        handle as isize
+    });
+    if job != 0
+        && let Some(raw_handle) = child.raw_handle()
+    {
+        // Best-effort: older nested jobs or restricted hosts may refuse assignment.
+        unsafe {
+            let _ = AssignProcessToJobObject(job as HANDLE, raw_handle as HANDLE);
         }
     }
 }

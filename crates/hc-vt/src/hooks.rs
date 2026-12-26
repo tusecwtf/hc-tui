@@ -28,6 +28,8 @@ pub(crate) struct Hooks {
     pub(crate) replies_overflowed: bool,
     /// Reported cell geometry in pixels.
     pub(crate) cell: (u32, u32),
+    /// Host dark/light scheme for `CSI ? 996 n` queries (`None` = ignore).
+    pub(crate) color_scheme_dark: Option<bool>,
     /// BEL characters seen since the last `take_bell_count`.
     pub(crate) bells: u64,
     /// Text programs copied since the last `take_clipboard_writes`.
@@ -180,6 +182,28 @@ pub(crate) extern "C" fn on_size(
             columns: cols,
             cell_width: hooks.cell.0,
             cell_height: hooks.cell.1,
+        };
+        true
+    }
+}
+
+pub(crate) extern "C" fn on_color_scheme(
+    _: ffi::Terminal,
+    ud: *mut c_void,
+    out_scheme: *mut i32,
+) -> bool {
+    if ud.is_null() || out_scheme.is_null() {
+        return false;
+    }
+    unsafe {
+        let hooks = &*(ud as *const Hooks);
+        let Some(dark) = hooks.color_scheme_dark else {
+            return false;
+        };
+        *out_scheme = if dark {
+            ffi::COLOR_SCHEME_DARK
+        } else {
+            ffi::COLOR_SCHEME_LIGHT
         };
         true
     }

@@ -38,6 +38,7 @@ impl App {
         let (path_copy_tx, path_copy_req_rx) = mpsc::channel(8);
         let (path_copy_res_tx, path_copy_rx) = mpsc::channel(8);
         let (external_open_res_tx, external_open_res_rx) = mpsc::channel(8);
+        let (tab_cmd_tx, tab_cmd_rx) = mpsc::channel(16);
         let view = View::default();
         let projection = crate::project::project_with_options(
             &view,
@@ -353,6 +354,10 @@ impl App {
             viewport_dirty: Default::default(),
             viewport_last_applied: Default::default(),
             next_idle_compress: None,
+            last_focus_reassert: None,
+            tab_cmd_cache: Default::default(),
+            tab_cmd_tx,
+            tab_cmd_rx,
             outer_focused: None,
             probe,
         }

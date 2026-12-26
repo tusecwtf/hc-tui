@@ -388,3 +388,18 @@ fn detects_html_paths_bare_names_and_sandbox_html_links() {
         Some("index.htm".into())
     );
 }
+
+#[test]
+fn wrapped_url_hover_spans_cover_both_viewport_rows() {
+    let mut vt = hc_vt::Vt::new(16, 4, 1024);
+    vt.feed(b"see https://example.com/long/path ok");
+    let (link, spans) = resolve_pane_link_spans_with_hosts(&vt, 6, 0, &[]).expect("wrapped url");
+    assert_eq!(
+        link,
+        ResolvedLink::Web("https://example.com/long/path".into())
+    );
+    assert!(spans.len() >= 2, "expected multi-row spans, got {spans:?}");
+    assert_eq!(spans[0].0, 0);
+    assert_eq!(spans[0].1, 4);
+    assert_eq!(spans[1].0, 1);
+}

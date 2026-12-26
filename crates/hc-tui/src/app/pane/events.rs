@@ -414,6 +414,7 @@ pub(super) fn apply_host_facts(
     if let Some((width, height)) = host.cell_px {
         vt.set_cell_px(width, height);
     }
+    vt.set_color_scheme(host.dark);
     let mut baseline = initial.clone();
     if let Some(fg) = host.theme.foreground {
         baseline.foreground = fg;
@@ -441,6 +442,7 @@ pub(super) fn apply_host_facts(
 pub(super) fn seed_host(vt: &mut Vt, host: &crate::host::HostFacts) -> Option<hc_vt::Colors> {
     let (w, h) = host.cell_px.unwrap_or((8, 16));
     vt.set_cell_px(w, h);
+    vt.set_color_scheme(host.dark);
     let palette = vt
         .colors()
         .ok()

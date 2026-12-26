@@ -28,6 +28,8 @@ pub(super) const PREVIEW_GRAPHICS_PANE: &str = "\0file-preview";
 /// Hover feedback shown on the bottom row while holding `Ctrl`/`Super` over a link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LinkHover {
+    pub pane_id: String,
+    pub spans: Vec<(u16, u16, u16)>,
     pub label: String,
     pub hint: &'static str,
 }
@@ -274,20 +276,38 @@ impl App {
         col: u16,
         row: u16,
     ) -> Option<crate::file_links::ResolvedLink> {
-        let mut allowed_hosts: Vec<&str> = Vec::new();
+        let allowed = self.allowed_link_hosts(pane_id);
+        let refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
+        crate::file_links::resolve_pane_link_with_hosts(vt, col, row, &refs)
+    }
+
+    pub(super) fn resolve_pane_link_spans_at(
+        &self,
+        pane_id: &str,
+        vt: &hc_vt::Vt,
+        col: u16,
+        row: u16,
+    ) -> Option<crate::file_links::ResolvedLinkSpans> {
+        let allowed = self.allowed_link_hosts(pane_id);
+        let refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
+        crate::file_links::resolve_pane_link_spans_with_hosts(vt, col, row, &refs)
+    }
+
+    fn allowed_link_hosts(&self, pane_id: &str) -> Vec<String> {
+        let mut allowed_hosts: Vec<String> = Vec::new();
         let machine = crate::project::machine_of(pane_id);
         if let Some(m) = machine {
-            allowed_hosts.push(m);
+            allowed_hosts.push(m.to_owned());
             if let Some(machines) = self.view.machines.as_deref()
                 && let Some(entry) = machines.iter().find(|entry| entry.name == m)
             {
                 if let Some(hostname) = entry.hostname.as_deref()
                     && !hostname.is_empty()
                 {
-                    allowed_hosts.push(hostname);
+                    allowed_hosts.push(hostname.to_owned());
                 }
                 if !entry.host.is_empty() {
-                    allowed_hosts.push(entry.host.as_str());
+                    allowed_hosts.push(entry.host.clone());
                 }
             }
         } else {
@@ -295,19 +315,19 @@ impl App {
                 if let Some(hostname) = core.hostname.as_deref()
                     && !hostname.is_empty()
                 {
-                    allowed_hosts.push(hostname);
+                    allowed_hosts.push(hostname.to_owned());
                 }
                 if !core.name.is_empty() {
-                    allowed_hosts.push(core.name.as_str());
+                    allowed_hosts.push(core.name.clone());
                 }
             }
             if let Some(remote) = self.remote_core_target.as_deref()
                 && !remote.is_empty()
             {
-                allowed_hosts.push(remote);
+                allowed_hosts.push(remote.to_owned());
             }
         }
-        crate::file_links::resolve_pane_link_with_hosts(vt, col, row, &allowed_hosts)
+        allowed_hosts
     }
 
     /// Resolves the pure absolute path in the source pane's filesystem namespace

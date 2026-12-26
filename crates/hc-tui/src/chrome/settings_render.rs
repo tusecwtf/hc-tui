@@ -377,6 +377,16 @@ fn render_integrations(
             " no integration targets available",
             Style::default().fg(palette.overlay1).bg(bg),
         );
+        if area.height > 4 {
+            put_text(
+                buffer,
+                area.x,
+                area.y + 4,
+                area.width,
+                " integrations are managed on the hc host",
+                Style::default().fg(palette.overlay0).bg(bg),
+            );
+        }
         return;
     }
     for (index, integration) in settings.integrations.iter().enumerate() {

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Rgb;
 use crate::ffi;
-use crate::hooks::{Hooks, on_bell, on_clipboard_write, on_size, on_write_pty};
+use crate::hooks::{Hooks, on_bell, on_clipboard_write, on_color_scheme, on_size, on_write_pty};
 use crate::key::{Key, Mods, VtKeyEvent};
 
 /// Cell size reported for XTWINOPS pixel queries. There is no real font;
@@ -114,6 +114,7 @@ impl Vt {
                 replies: Vec::new(),
                 replies_overflowed: false,
                 cell: CELL,
+                color_scheme_dark: None,
                 bells: 0,
                 clipboard_writes: Vec::new(),
             }),
@@ -173,6 +174,10 @@ impl Vt {
                 on_clipboard_write as ffi::ClipboardWriteFn as *const c_void,
             );
             set(ffi::OPT_SIZE, on_size as ffi::SizeFn as *const c_void);
+            set(
+                ffi::OPT_COLOR_SCHEME,
+                on_color_scheme as ffi::ColorSchemeFn as *const c_void,
+            );
         }
         vt
     }
@@ -449,6 +454,12 @@ impl Vt {
         }
     }
 
+    /// Configures the host dark/light scheme answered for `CSI ? 996 n`
+    /// queries (`None` ignores the query).
+    pub fn set_color_scheme(&mut self, dark: Option<bool>) {
+        self.hooks.color_scheme_dark = dark;
+    }
+
     /// Current pixel pitch, measured by the host or the VT fallback.
     pub fn cell_px(&self) -> (u32, u32) {
         self.hooks.cell
@@ -523,5 +534,16 @@ mod compress_tests {
         assert_eq!(vt.total_rows().unwrap(), rows_before);
         let first_after = vt.screen_line_window(0, 2).unwrap();
         assert_eq!(first_after, first_before);
+    }
+
+    #[test]
+    fn color_scheme_query_reports_configured_scheme() {
+        let mut vt = Vt::new(80, 24, 1024);
+        vt.set_color_scheme(Some(true));
+        vt.feed(b"\x1b[?996n");
+        assert_eq!(vt.take_replies().unwrap(), b"\x1b[?997;1n");
+        vt.set_color_scheme(Some(false));
+        vt.feed(b"\x1b[?996n");
+        assert_eq!(vt.take_replies().unwrap(), b"\x1b[?997;2n");
     }
 }
