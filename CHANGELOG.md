@@ -15,6 +15,7 @@ All notable changes to hc-tui are documented here. The format follows
 
 ### Fixed
 
+- Passive viewing keeps local font metrics and in-band geometry reports out of the program's input. Taking control advertises the most recently measured cell size.
 - Returning to a background pane consumes its pending local output before drawing when no preceding event is outstanding. Background panes flush at most 100 ms after small updates arrive.
 - A small local pane now follows the live cursor and can scroll through a wider or taller program grid without resizing the application. Selection, links, inline images and copy mode follow that viewport.
 - Tiled pane and tab navigation now keeps the program grid stable by default, including first visits on hc 0.1.23 and returns after a local window or sidebar change. A focus click or hover over a passive mouse-reporting pane no longer takes size control. Clicking the size notice resizes only its pane.

@@ -114,6 +114,14 @@ async fn passive_viewport_changes_never_register_a_preferred_grid() {
     let (mut pane, mut rx, mut accept) = rig();
     pane.set_host_facts(HostFacts {
         cell_px: Some((9, 18)),
+        theme: crate::host::HostTheme {
+            foreground: Some(Rgb {
+                r: 17,
+                g: 34,
+                b: 51,
+            }),
+            ..Default::default()
+        },
         ..HostFacts::default()
     });
     pane.allocate(80, 24, SizeIntent::Passive);
@@ -123,7 +131,8 @@ async fn passive_viewport_changes_never_register_a_preferred_grid() {
     send_size_control(&mut pane, &mut rx, &mut core, 100, 30, false).await;
     let initial_facts = read_kind(&mut core, CH, Kind::Facts).await;
     let initial_json: serde_json::Value = serde_json::from_slice(&initial_facts.payload).unwrap();
-    assert_eq!(initial_json["cell"], json!([9, 18]));
+    assert_eq!(initial_json["fg"], "#112233");
+    assert!(initial_json.get("cell").is_none());
     assert!(initial_json.get("size").is_none());
 
     pane.allocate(120, 36, SizeIntent::Passive);

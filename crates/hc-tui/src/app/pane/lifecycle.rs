@@ -76,7 +76,7 @@ impl Pane {
             cols,
             rows,
             display: if spec.role != Role::Observe {
-                self.host.display()
+                sizing::display_facts(&self.host, intent.size == SizeIntent::Claim, None)
             } else {
                 None
             },

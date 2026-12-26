@@ -2,6 +2,26 @@
 use super::*;
 
 impl Live {
+    /// Publish the latest measured pitch before the first ownership event.
+    /// A blocked writer retries this ahead of the same key or resize. An
+    /// explicit RESIZE supplies the grid, so no stale preference rides along.
+    fn send_claim_pitch(&mut self, host: &HostFacts) -> bool {
+        let Some((w, h)) = host.cell_px else {
+            return true;
+        };
+        if self.sent_facts.as_ref().and_then(|f| f.cell) == Some([w, h]) {
+            return true;
+        }
+        let facts = host
+            .display()
+            .expect("measured cell pitch is a display fact");
+        if self.out.try_send(Out::Facts(facts.clone())).is_err() {
+            return false;
+        }
+        self.sent_facts = Some(facts);
+        true
+    }
+
     /// The writer accepted this resize. Both explicit and input-driven
     /// claims use the same registration and echo bookkeeping. Legacy
     /// inventory updates can lag behind output at the new grid.
@@ -126,6 +146,11 @@ impl Pane {
             {
                 break;
             }
+            if matches!(front, Pending::Control(Out::Resize(..) | Out::Focus(true)))
+                && !live.send_claim_pitch(&self.host)
+            {
+                break;
+            }
             let item = self.pending.pop_front().expect("front exists");
             let cost = charge(&item);
             match item {
@@ -160,6 +185,12 @@ impl Pane {
                         }
                         Ok(bytes) => {
                             let claiming = !Out::is_release(&item);
+                            if claiming && !live.send_claim_pitch(&self.host) {
+                                let frozen = freeze_pending(item, bytes);
+                                self.pending_bytes += charge(&frozen);
+                                self.pending.push_front(frozen);
+                                break;
+                            }
                             let needs_resize = live.registered_grid != self.allocated
                                 || (!live.size_owned && live.core_grid != self.allocated);
                             if claiming && needs_resize {

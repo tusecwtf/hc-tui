@@ -5,7 +5,7 @@ impl Pane {
     /// The attach landed: the writer spawns and buffered input stays
     /// parked — the retained screen still shows until the first DATA
     /// builds a fresh VT at the reply's authoritative grid (input
-    /// encodes under that fresh VT, not the old modes). A
+    /// encodes under the fresh VT's modes).
     /// A claiming attach (`SizeIntent::Claim`) claims the allocated size when
     /// the core grid disagrees; a passive attach (`SizeIntent::Passive`) never
     /// synthesizes ownership activity — a differing grid is surfaced instead.
@@ -66,7 +66,7 @@ impl Pane {
         let negotiated = attach.resize_notifications();
         let size_control = attach.size_control();
         let desired_facts = if spec.role != Role::Observe {
-            sizing::display_facts(&self.host, requested_grid, size_control && !passive)
+            sizing::display_facts(&self.host, !passive, size_control.then_some(requested_grid))
         } else {
             None
         };
@@ -81,6 +81,7 @@ impl Pane {
         let silent = spec.role != Role::Active;
         let recovered_ownership = intent.wire == WireOpen::Recovery
             && self.owned_incarnation == Some(incarnation)
+            && requested_grid == core_grid
             && core_grid == self.allocated;
         let size_owned = !passive || self.allocation_changed_disconnected || recovered_ownership;
         if size_owned {
@@ -108,7 +109,7 @@ impl Pane {
             force_size_claim: false,
             resize_echoes: Default::default(),
             desired_size: None,
-            desired_focus: if silent || !size_owned {
+            desired_focus: if silent || (passive && !self.allocation_changed_disconnected) {
                 None
             } else {
                 Some(self.outer_focus.unwrap_or(true))

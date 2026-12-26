@@ -200,3 +200,95 @@ async fn an_observer_applies_host_defaults_without_sending_facts_or_input() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn passive_cell_pitch_is_local_until_input_or_an_explicit_fit() {
+    for fit in [false, true] {
+        let (mut pane, mut rx, mut accept) = rig();
+        pane.set_kitty_graphics(true);
+        let host = |width| HostFacts {
+            cell_px: Some((width, 20)),
+            ..HostFacts::default()
+        };
+        pane.set_host_facts(host(9));
+        pane.want_with_intent(Some(spec(Role::Active)), OpenIntent::PASSIVE);
+        let (mut core, params) = timeout(T, accept.recv()).await.unwrap().unwrap();
+        assert!(params.resumed);
+        assert!(params.display.is_none_or(|facts| facts.cell.is_none()));
+        core.serve_attach(testcore::attach_result(
+            CH,
+            testcore::minimal_terminal(),
+            true,
+        ))
+        .await;
+        step_until_live(&mut pane, &mut rx).await;
+        paint(&mut pane, &mut rx, &mut core, b"\x1b[?2048h").await;
+        pane.set_host_facts(host(11));
+        pane.allocate(90, 34, SizeIntent::Passive);
+        assert_eq!(pane.vt_ref().unwrap().cell_px(), (11, 20));
+        assert_eq!(pane.vt_ref().unwrap().size().unwrap(), (80, 24));
+        no_kind(
+            &mut core,
+            CH,
+            &[
+                Kind::Facts,
+                Kind::Resize,
+                Kind::Focus,
+                Kind::AutomaticInput,
+                Kind::Data,
+            ],
+            30,
+        )
+        .await;
+
+        if fit {
+            pane.take_control();
+        } else {
+            pane.key(&key('k'));
+        }
+        let facts = read_kind(&mut core, CH, Kind::Facts).await;
+        let data: serde_json::Value = serde_json::from_slice(&facts.payload).unwrap();
+        assert_eq!(data["cell"], json!([11, 20]));
+        assert_eq!(
+            read_kind(&mut core, CH, Kind::Resize).await.payload,
+            [90, 0, 34, 0]
+        );
+        if !fit {
+            assert_eq!(read_kind(&mut core, CH, Kind::Data).await.payload, b"k");
+        }
+        pane.key(&key('x'));
+        assert_eq!(read_kind(&mut core, CH, Kind::Data).await.payload, b"x");
+        no_kind(&mut core, CH, &[Kind::Facts, Kind::Resize], 30).await;
+    }
+}
+
+#[tokio::test]
+async fn changing_displays_while_a_pane_is_hidden_does_not_publish_its_new_pitch() {
+    let (mut pane, mut rx, mut accept) = rig();
+    pane.want(Some(spec(Role::Active)));
+    let mut core = serve(&mut accept, true).await;
+    step_until_live(&mut pane, &mut rx).await;
+    paint(&mut pane, &mut rx, &mut core, b"ready").await;
+    assert_eq!(read_kind(&mut core, CH, Kind::Focus).await.payload, [1]);
+    assert!(pane.demote_to_standby());
+    assert_eq!(read_kind(&mut core, CH, Kind::Focus).await.payload, [0]);
+    pane.set_host_facts(HostFacts {
+        cell_px: Some((12, 24)),
+        ..HostFacts::default()
+    });
+    assert!(pane.promote_to_active((80, 24), OpenIntent::PASSIVE, None));
+    no_kind(
+        &mut core,
+        CH,
+        &[Kind::Facts, Kind::Resize, Kind::Focus, Kind::Data],
+        30,
+    )
+    .await;
+    pane.key(&key('a'));
+    let facts = read_kind(&mut core, CH, Kind::Facts).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&facts.payload).unwrap()["cell"],
+        json!([12, 24])
+    );
+    assert_eq!(read_kind(&mut core, CH, Kind::Data).await.payload, b"a");
+}

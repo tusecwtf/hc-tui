@@ -11,8 +11,8 @@ impl Pane {
             && live.spec.role != Role::Observe
             && let Some(display) = sizing::display_facts(
                 &self.host,
-                live.registered_grid,
-                live.size_control && live.size_owned,
+                live.size_owned && live.spec.role != Role::Standby,
+                live.size_control.then_some(live.registered_grid),
             )
             && live.sent_facts.as_ref() != Some(&display)
         {

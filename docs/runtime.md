@@ -165,9 +165,11 @@ The terminal guard restores raw mode, keyboard/mouse reporting and cursor
 policy on normal exit and error paths.
 
 Host queries are accepted only in their corresponding reply windows.
-Measured cell pitch is reported as FACTS; the reference's local 8x16
-fallback is used for encoding when no pitch is measured, without claiming
-that approximation as a measured core fact. See [parity](parity.md) for
+A passive viewer applies measured cell pitch locally for input and images.
+It omits that pitch on attach and in display facts and filters unsolicited
+mode 2048 geometry reports. Taking control sends the latest measured pitch
+before the first resize, positive focus or human input. An unmeasured
+fallback of 8x16 is used only locally. See [parity](parity.md) for
 initial-paint facts that the tested core revisions cannot supply.
 
 All automated real-core validation creates random `hctui-test-*` sessions

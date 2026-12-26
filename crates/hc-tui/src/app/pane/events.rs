@@ -351,6 +351,16 @@ impl Pane {
         let State::Live(live) = &mut self.state else {
             return;
         };
+        // Passive views must not tell the program to re-layout for this
+        // monitor. Preserve unrelated query answers in the same packet.
+        let bytes = if live.size_owned || live.size_control {
+            bytes
+        } else {
+            tasks::without_mode_2048_replies(&bytes)
+        };
+        if bytes.is_empty() {
+            return;
+        }
         match live.out.try_send(Out::Reply(bytes)) {
             Ok(()) => {}
             Err(e) => {

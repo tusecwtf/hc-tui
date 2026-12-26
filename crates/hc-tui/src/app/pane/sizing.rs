@@ -1,17 +1,21 @@
 //! Pane allocation, registered-grid tracking, and host-focus control.
 use super::*;
 
+/// A passive viewer's measured cell pitch belongs to its own display.
+/// Keep appearance facts separate from geometry, including on initial attach.
 pub(super) fn display_facts(
     host: &HostFacts,
-    allocated: (u16, u16),
-    include_size: bool,
+    owns_size: bool,
+    grid: Option<(u16, u16)>,
 ) -> Option<hc_proto::terminal::Display> {
     let mut display = host.display()?;
-    if include_size {
-        display.size = Some(hc_proto::terminal::InitialSize {
-            cols: allocated.0,
-            rows: allocated.1,
-        });
+    if !owns_size {
+        display.cell = None;
+        if display.fg.is_none() && display.bg.is_none() && display.cursor.is_none() {
+            return None;
+        }
+    } else if let Some((cols, rows)) = grid {
+        display.size = Some(hc_proto::terminal::InitialSize { cols, rows });
     }
     Some(display)
 }
