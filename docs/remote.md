@@ -17,9 +17,10 @@ JSON-RPC payloads stay compact over slow or jittery links.
 Logins use your normal SSH setup, including keys, your agent and `ProxyJump`. hc-tui never asks for or stores a
 password. It runs ssh with prompts turned off, so a login that needs one fails right away.
 
-All connections to a target share one SSH login, through a control socket in `$XDG_RUNTIME_DIR/hc-tui-ssh`, or
+On Unix, all connections to a target share one SSH login, through a control socket in `$XDG_RUNTIME_DIR/hc-tui-ssh`, or
 `/tmp/hc-tui-ssh-<uid>` if that variable isn't set. The login stays open for 10 minutes after the last connection
-closes.
+closes. SSH `ControlMaster` multiplexing is Unix-only: on Windows, `control_options` is disabled and each stream opens
+its own SSH login unless your SSH config arranges multiplexing.
 
 ## `hc-tui --remote docker://` (Docker containers, hc-tui only)
 
@@ -79,10 +80,12 @@ itself running inside an SSH session, take the same route: the core moves the fi
 `put_chunks` keeps one `terminal.put`. On a plain local endpoint `Ctrl+V` is left alone. Local programs read the
 clipboard themselves.
 
-On Linux the clipboard read needs `wl-paste` under Wayland or `xclip` under X11. PNG, JPEG, GIF, WebP and BMP are
-recognized, up to the 8 MB `terminal.put` limit. A copied image file counts as well: file managers offer
-`x-special/gnome-copied-files` or `text/uri-list`, and a `text/plain` holding one absolute image path resolves the
-same way a drop does.
+On Linux the clipboard read needs `wl-paste` under Wayland or `xclip` under X11 (under WSL, `powershell.exe` is tried
+first). PNG, JPEG, GIF, WebP and BMP are recognized, up to the 8 MB `terminal.put` limit. A copied image file counts as
+well: file managers offer `x-special/gnome-copied-files` or `text/uri-list`, and a `text/plain` holding one absolute
+image path resolves the same way a drop does. On Windows, a short-lived helper subprocess reads `PNG`, `image/png`,
+`CF_DIB`/`CF_DIBV5`, or a single Explorer-copied PNG/JPEG/BMP file via `CF_HDROP`, re-encoding to PNG up to the 8 MB
+limit.
 
 The gesture never fails silently. No image and no image file means the key still reaches the program, with a notice
 saying so. No display, no tool or a hung clipboard owner means the notice tells you why nothing could be read. The key is

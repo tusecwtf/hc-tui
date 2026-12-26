@@ -40,7 +40,7 @@ specific core that you manage yourself.
 | `docker exec on dev-box exited with exit status …` | The container isn't running, the Docker daemon/context is unreachable, or `hc` isn't on the container's default `PATH` (check with `docker exec -i dev-box hc -V`; start a core inside the container with `hc server start`). |
 | `cannot run docker: …` | There's no `docker` CLI on this machine's `PATH`. |
 | `error: endpoint: bad ssh target …` or `bad docker target …` | For SSH, targets can't start with `-` or contain spaces or control characters. For Docker, use `docker://[user@]<container>` with valid container (`[a-zA-Z0-9][a-zA-Z0-9_.-]*`) and user (`[a-zA-Z0-9_][a-zA-Z0-9_.-]*[:...]`) names. |
-| Every connection logs in separately | hc-tui couldn't create a private directory for its control socket (see [Remote use](remote.md)). Everything still works, but it's slower. |
+| Every connection logs in separately | On Unix, hc-tui couldn't create a private directory for its control socket (or the path exceeded `sun_path` bounds); see [Remote use](remote.md). On Windows, SSH `ControlMaster` multiplexing is unavailable (Unix-only), so each stream opens its own SSH login. Everything still works, though logins take longer. |
 
 ## Inside the UI
 
@@ -71,11 +71,19 @@ specific core that you manage yourself.
 - **A transcript pauses after Fit.** Some programs clear the screen and print their history again on
   resize. hc-tui keeps the last readable cells visible until the old text reappears. If it never returns,
   the view catches up after one quiet second or ten seconds of continuous output. See [Runtime](runtime.md).
-- **`Ctrl+V` says `No image to paste` or `Image paste unavailable` though you copied an image.** The clipboard read
+- **`Ctrl+V` says `No image to paste` or `Image paste unavailable` though you copied an image.** On Linux, the clipboard read
   needs `wl-paste` under Wayland or `xclip` under X11; install whichever your display uses. When both displays are
   reachable (Wayland with XWayland) both tools are tried, so an image only reachable through X11 still pastes.
   `The clipboard owner stopped answering` means a tool hit its deadline — the clipboard owner or the XWayland
   bridge is wedged. Check `wl-paste --list-types` and `xclip -selection clipboard -t TARGETS -o` by hand.
+- **Windows clipboard image paste (`The Windows clipboard could not be read` or `The Windows clipboard read timed out`).**
+  On Windows, clipboard images are read by a short-lived helper invocation (`--internal-windows-clipboard-image`) with
+  a 2-second deadline so a blocked `GetClipboardData` cannot stall the UI. Supported formats are `PNG`, `image/png`,
+  `CF_DIB`/`CF_DIBV5`, and a single Explorer-copied PNG/JPEG/BMP file via `CF_HDROP`, re-encoded to PNG up to 8 MiB
+  (images over 8192 px per side or 16 MP, and files over 32 MiB, are rejected).
+- **Windows notifications.** Native desktop notifications (`notify-send` on Linux, `osascript` on macOS) are not
+  spawned on Windows to avoid flashing a console window; `[ui.toast] delivery = "system"` falls back to OSC 9/99
+  terminal notifications.
 - **Shortcuts do nothing and every key goes to the program.** The keyboard lock is on. Press `Ctrl+G` to turn it off.
   The tab bar shows when it's on.
 - **On macOS, `Ctrl+B q` doesn't exit.** Known issue. Automated tests on macOS see hc-tui keep running after this key

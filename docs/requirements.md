@@ -191,8 +191,6 @@ Unofficial. Not affiliated with or endorsed by the Herdr project.
 
 ## Out of scope for v1
 - herdr mods and plugins, and the file panel.
-- Writing the herdr-app document.
-- Inline images (kitty graphics) beyond the first version, which needs a host terminal that supports them: images behind
-  popups and floating panes, Unicode-placeholder images, and hosts without shared-file
-  transport. See [runtime](runtime.md#inline-images-kitty-graphics).
-- Windows.
+- Writing the `herdr-app` document by default (`herdrdev/herdr-app#43` remains unresolved; opt-in `[experimental] register_herdr_app_terminals = true` enables surgical CAS reconciliation).
+- Inline images (kitty graphics) beyond what the host terminal supports: images inside popup, peek, and floating pane terminals remain unrendered, and hosts without shared-file transport are not supported. (`U=1` virtual placeholder decoding, proportional cropping, and orphan `U+10EEEE` blanking are now implemented.) See [runtime](runtime.md#inline-images-kitty-graphics).
+- Windows is supported via OpenConsole cross-builds (`x86_64-pc-windows-gnu`, adaptive scheduler, Win32 clipboard/input, Job Object cleanup, and console-close detach), though Unix SSH `ControlMaster` multiplexing and native desktop toast popups remain unavailable on Windows.
