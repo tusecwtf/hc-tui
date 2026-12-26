@@ -651,7 +651,10 @@ async fn remote_resize_burst_coalesces_conpty_cursor_hide_redraw_and_flushes_on_
     pane.key(&key('x'));
     assert!(vt_text(&mut pane).contains("pre-key"));
 
-    // 4. Synchronized ?2026h chunk passes straight through to SyncOutput.
+    // 4. Multi-frame synchronized ?2026h ... ?2026l burst after resize stays
+    //    held across closing ?2026l / ?25h markers until 250 ms idle settle,
+    //    then commits atomically. Once Idle, a normal ?2026h frame passes
+    //    straight through to SyncOutput with zero ResizeBurst delay.
     let t3 = t2 + Duration::from_millis(500);
     core.send_stream(CH, Kind::Resize, &[103, 0, 30, 0]).await;
     timeout(T, async {
@@ -665,14 +668,56 @@ async fn remote_resize_burst_coalesces_conpty_cursor_hide_redraw_and_flushes_on_
         &mut pane,
         &mut rx,
         &mut core,
-        b"\x1b[?2026h\x1b[H\x1b[2Jsync-body",
+        b"\x1b[?2026h\x1b[?25l\x1b[H\x1b[2Jsync-f1\x1b[?25h\x1b[?2026l",
         t3,
+    )
+    .await;
+    assert!(!vt_text(&mut pane).contains("sync-f1"));
+    assert!(pane.resize_burst.wake().is_some());
+    raw_paint_at(
+        &mut pane,
+        &mut rx,
+        &mut core,
+        b"\x1b[?2026h\x1b[H\x1b[2Jsync-f2\x1b[?2026l",
+        t3 + Duration::from_millis(100),
+    )
+    .await;
+    assert!(!vt_text(&mut pane).contains("sync-f2"));
+    raw_paint_at(
+        &mut pane,
+        &mut rx,
+        &mut core,
+        b"\x1b[?2026h\x1b[H\x1b[2Jsync-final\x1b[?2026l",
+        t3 + Duration::from_millis(200),
+    )
+    .await;
+    assert!(!vt_text(&mut pane).contains("sync-final"));
+    assert!(!pane.fire_resize_burst(t3 + Duration::from_millis(449)));
+    assert!(!vt_text(&mut pane).contains("sync-final"));
+    assert!(pane.fire_resize_burst(t3 + Duration::from_millis(450)));
+    assert!(vt_text(&mut pane).contains("sync-final"));
+    assert!(pane.resize_burst.wake().is_none());
+
+    // Subsequent ordinary synchronized frame bypasses ResizeBurst -> SyncOutput.
+    raw_paint_at(
+        &mut pane,
+        &mut rx,
+        &mut core,
+        b"\x1b[?2026h\x1b[H\x1b[2Jsync-normal",
+        t3 + Duration::from_millis(500),
     )
     .await;
     assert!(pane.sync_output.is_holding());
     assert!(pane.resize_burst.wake().is_none());
-    raw_paint_at(&mut pane, &mut rx, &mut core, b"\x1b[?2026l", t3).await;
-    assert!(vt_text(&mut pane).contains("sync-body"));
+    raw_paint_at(
+        &mut pane,
+        &mut rx,
+        &mut core,
+        b"\x1b[?2026l",
+        t3 + Duration::from_millis(500),
+    )
+    .await;
+    assert!(vt_text(&mut pane).contains("sync-normal"));
 
     // 5. Local pane passes non-?25l output through immediately, while coalescing
     //    cursor-hide-framed (?25l ... ?25h) redraw bursts after a size change.
@@ -727,4 +772,68 @@ async fn remote_resize_burst_coalesces_conpty_cursor_hide_redraw_and_flushes_on_
     )
     .await;
     assert!(vt_text(&mut local_pane).contains("local-top local-bottom"));
+}
+
+#[tokio::test]
+async fn local_resize_burst_coalesces_multi_frame_sync_redraws_and_flushes_on_input() {
+    let (mut local_pane, mut rx, mut accept) = rig();
+    local_pane.allocated(100, 30);
+    local_pane.want(Some(spec(Role::Active)));
+    let mut core = serve(&mut accept, true).await;
+    step_until_live(&mut local_pane, &mut rx).await;
+    let t0 = Instant::now();
+    raw_paint_at(
+        &mut local_pane,
+        &mut rx,
+        &mut core,
+        b"\x18\x1b[!p\x1b[H\x1b[2Jlocal-old\x1b[?9001l",
+        t0,
+    )
+    .await;
+
+    // Multi-frame ?2026h ... ?2026l burst stays held until LOCAL_IDLE_SETTLE (120 ms).
+    raw_paint_at(
+        &mut local_pane,
+        &mut rx,
+        &mut core,
+        b"\x1b[?2026h\x1b[H\x1b[2Jlocal-f1\x1b[?2026l",
+        t0 + Duration::from_millis(20),
+    )
+    .await;
+    assert!(vt_text(&mut local_pane).contains("local-old"));
+    assert!(!vt_text(&mut local_pane).contains("local-f1"));
+    raw_paint_at(
+        &mut local_pane,
+        &mut rx,
+        &mut core,
+        b"\x1b[?2026h\x1b[H\x1b[2Jlocal-f2\x1b[?2026l",
+        t0 + Duration::from_millis(80),
+    )
+    .await;
+    assert!(!vt_text(&mut local_pane).contains("local-f2"));
+    assert!(!local_pane.fire_retry(t0 + Duration::from_millis(199)));
+    assert!(local_pane.fire_retry(t0 + Duration::from_millis(200)));
+    assert!(vt_text(&mut local_pane).contains("local-f2"));
+
+    // User input flushes a held local synchronized burst immediately.
+    let t1 = t0 + Duration::from_millis(500);
+    core.send_stream(CH, Kind::Resize, &[102, 0, 30, 0]).await;
+    timeout(T, async {
+        while !matches!(&local_pane.state, State::Live(live) if live.core_grid == (102, 30)) {
+            step(&mut local_pane, &mut rx).await;
+        }
+    })
+    .await
+    .unwrap();
+    raw_paint_at(
+        &mut local_pane,
+        &mut rx,
+        &mut core,
+        b"\x1b[?2026h\x1b[H\x1b[2Jlocal-pre-key\x1b[?2026l",
+        t1,
+    )
+    .await;
+    assert!(!vt_text(&mut local_pane).contains("local-pre-key"));
+    local_pane.key(&key('k'));
+    assert!(vt_text(&mut local_pane).contains("local-pre-key"));
 }

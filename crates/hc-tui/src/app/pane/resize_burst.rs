@@ -1,34 +1,43 @@
-//! Offscreen coalescer for unbracketed remote post-resize redraws (such as
-//! Windows ConPTY `ResizePseudoConsole` repaints that strip `CSI ? 2026 h/l`).
+//! Offscreen coalescer for unbracketed and multi-frame synchronized remote/local
+//! post-resize redraws (such as Windows ConPTY `ResizePseudoConsole` repaints
+//! that strip `CSI ? 2026 h/l`, and Ink/React TUIs that emit bursts of
+//! `CSI ? 2026 h ... l` frames after `SIGWINCH`).
 //!
-//! After a remote pane changes size, arming the burst watcher waits passively
+//! After a pane changes size, arming the burst watcher waits passively
 //! (with no wake timer) for the first redraw chunk inside `ARM_WINDOW`. Once
-//! output begins (and is neither a synchronized `2026h` frame nor a tiny
-//! plain-text echo), chunks stage offscreen until a complete cursor-hide ->
-//! cursor-show pair (`\x1b[?25l` ... `\x1b[?25h`), `IDLE_SETTLE`, `MAX_HOLD`,
-//! `MAX_BYTES`, or immediate flush on user input / lifecycle transition.
+//! output begins (and is neither already held by `SyncOutput` nor a tiny
+//! plain-text echo), chunks stage offscreen until:
+//! - For classic single-frame cursor-hide redraws without `?2026h`: a complete
+//!   `\x1b[?25l` ... `\x1b[?25h` pair lands.
+//! - For synchronized multi-frame redraws (`?2026h ... ?2026l`): `IDLE_SETTLE`
+//!   (`LOCAL_IDLE_SETTLE` locally) elapses with no new chunks, coalescing all
+//!   consecutive frames into a single atomic VT commit.
+//! - Or `MAX_HOLD`, `MAX_BYTES`, or immediate flush on user input / lifecycle
+//!   transition.
 
 use std::time::{Duration, Instant};
 
 /// Window after resize/paint completion during which a redraw chunk starts staging.
-pub(super) const ARM_WINDOW: Duration = Duration::from_millis(450);
+pub(super) const ARM_WINDOW: Duration = Duration::from_millis(800);
 /// Idle gap between chunks before promoting an incomplete remote burst.
 pub(super) const IDLE_SETTLE: Duration = Duration::from_millis(250);
 /// Hard total hold ceiling from the first staged remote chunk.
-pub(super) const MAX_HOLD: Duration = Duration::from_millis(1500);
+pub(super) const MAX_HOLD: Duration = Duration::from_millis(4000);
 /// Idle gap between chunks before promoting an incomplete local burst.
 pub(super) const LOCAL_IDLE_SETTLE: Duration = Duration::from_millis(120);
 /// Hard total hold ceiling from the first staged local chunk.
-pub(super) const LOCAL_MAX_HOLD: Duration = Duration::from_millis(600);
+pub(super) const LOCAL_MAX_HOLD: Duration = Duration::from_millis(1500);
 /// Maximum buffered bytes before flushing immediately.
-pub(super) const MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Plain-text chunks shorter than this bypass staging so interactive echoes stay instant.
 const TINY_PLAIN_LEN: usize = 32;
 
 const CURSOR_PREFIX: &[u8] = b"\x1b[?25";
 const CURSOR_HIDE: &[u8] = b"\x1b[?25l";
 const CURSOR_MARKER_LEN: usize = 6;
+const SYNC_PREFIX: &[u8] = b"\x1b[?2026";
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_MARKER_LEN: usize = 8;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum BurstAction {
@@ -57,6 +66,9 @@ enum BurstState {
         saw_hide_cursor: bool,
         cursor_hidden_now: bool,
         tail: Vec<u8>,
+        saw_sync: bool,
+        sync_open: bool,
+        sync_tail: Vec<u8>,
     },
 }
 
@@ -131,13 +143,9 @@ impl ResizeBurst {
                 let ineligible = if self.remote {
                     !bytes.contains(&0x1b) && bytes.len() < TINY_PLAIN_LEN
                 } else {
-                    !contains_subslice(bytes, CURSOR_HIDE)
+                    !contains_subslice(bytes, CURSOR_HIDE) && !contains_subslice(bytes, SYNC_BEGIN)
                 };
-                if now > *until
-                    || sync_holding
-                    || contains_subslice(bytes, SYNC_BEGIN)
-                    || ineligible
-                {
+                if now > *until || sync_holding || ineligible {
                     self.state = BurstState::Idle;
                     return BurstAction::PassThrough;
                 }
@@ -150,8 +158,14 @@ impl ResizeBurst {
                     &mut saw_hide_cursor,
                     &mut cursor_hidden_now,
                 );
+                let mut saw_sync = false;
+                let mut sync_open = false;
+                let mut sync_tail = Vec::new();
+                scan_sync_output(&mut sync_tail, bytes, &mut saw_sync, &mut sync_open);
                 let staged = bytes.to_vec();
-                if (saw_hide_cursor && !cursor_hidden_now) || staged.len() >= MAX_BYTES {
+                let single_cursor_frame_done =
+                    !saw_sync && !sync_open && saw_hide_cursor && !cursor_hidden_now;
+                if single_cursor_frame_done || staged.len() >= MAX_BYTES {
                     self.state = BurstState::Idle;
                     return BurstAction::Commit(staged);
                 }
@@ -162,6 +176,9 @@ impl ResizeBurst {
                     saw_hide_cursor,
                     cursor_hidden_now,
                     tail,
+                    saw_sync,
+                    sync_open,
+                    sync_tail,
                 };
                 BurstAction::Held
             }
@@ -172,10 +189,16 @@ impl ResizeBurst {
                 saw_hide_cursor,
                 cursor_hidden_now,
                 tail,
+                saw_sync,
+                sync_open,
+                sync_tail,
             } => {
                 scan_cursor_visibility(tail, bytes, saw_hide_cursor, cursor_hidden_now);
+                scan_sync_output(sync_tail, bytes, saw_sync, sync_open);
                 staged.extend_from_slice(bytes);
-                if (*saw_hide_cursor && !*cursor_hidden_now)
+                let single_cursor_frame_done =
+                    !*saw_sync && !*sync_open && *saw_hide_cursor && !*cursor_hidden_now;
+                if single_cursor_frame_done
                     || staged.len() >= MAX_BYTES
                     || now >= *started_at + max_hold
                 {
@@ -236,5 +259,44 @@ fn scan_cursor_visibility(
     }
     tail.clear();
     let keep = data.len().min(CURSOR_MARKER_LEN - 1);
+    tail.extend_from_slice(&data[data.len() - keep..]);
+}
+
+fn scan_sync_output(tail: &mut Vec<u8>, bytes: &[u8], saw_sync: &mut bool, sync_open: &mut bool) {
+    let combined;
+    let data = if tail.is_empty() {
+        bytes
+    } else {
+        combined = [tail.as_slice(), bytes].concat();
+        &combined
+    };
+    let mut i = 0;
+    if let Some(limit) = data.len().checked_sub(SYNC_MARKER_LEN) {
+        while i <= limit {
+            let Some(rel) = data[i..=limit].iter().position(|&b| b == SYNC_PREFIX[0]) else {
+                break;
+            };
+            i += rel;
+            if &data[i..i + SYNC_PREFIX.len()] == SYNC_PREFIX {
+                match data[i + SYNC_PREFIX.len()] {
+                    b'h' => {
+                        *saw_sync = true;
+                        *sync_open = true;
+                        i += SYNC_MARKER_LEN;
+                        continue;
+                    }
+                    b'l' => {
+                        *sync_open = false;
+                        i += SYNC_MARKER_LEN;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+    }
+    tail.clear();
+    let keep = data.len().min(SYNC_MARKER_LEN - 1);
     tail.extend_from_slice(&data[data.len() - keep..]);
 }
