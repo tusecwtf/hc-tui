@@ -358,11 +358,13 @@ impl SizingState {
 
     /// Consumes geometry authorization after a settled draw pass once no
     /// creation focus is still waiting to land.
-    pub(super) fn finish_geometry_pass(&mut self, settling: bool) {
+    pub(super) fn finish_geometry_pass(&mut self, settling: bool, has_focus: bool) {
         if !settling && !self.awaits_creation() {
             self.local_geometry = false;
             self.local_layout_geometry = false;
-            self.bootstrapped = true;
+            if has_focus {
+                self.bootstrapped = true;
+            }
         }
     }
 

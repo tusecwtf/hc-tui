@@ -86,7 +86,8 @@ impl App {
                 pane.allocate(cols, rows, alloc_intent);
             }
         }
-        self.sizing.finish_geometry_pass(settling);
+        self.sizing
+            .finish_geometry_pass(settling, self.focused.is_some());
         self.sync_popup_geometry();
         for lease in self.size_leases.values_mut() {
             lease.on_view(&self.view);

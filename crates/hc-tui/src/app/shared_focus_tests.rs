@@ -1073,6 +1073,13 @@ async fn auto_claim_size_claims_on_startup_focus_gain_and_tab_switch_without_pin
 async fn auto_claim_size_claims_on_view_sync_startup_fallback() {
     let (mut app, mut requests) = test_app(vec![make_term("t1", "tab1", 1, 150, 45)]);
     app.shell.auto_claim_size = true;
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+    // Simulate an initial empty draw before the watcher delivers inventory.
+    let saved_inventory = std::mem::take(&mut app.view.inventory);
+    draw_now(&mut app, &mut term);
+    assert!(!app.sizing.is_bootstrapped());
+    app.view.inventory = saved_inventory;
 
     app.reconcile_published_view();
     assert_eq!(app.focused.as_deref(), Some("t1"));
@@ -1080,6 +1087,26 @@ async fn auto_claim_size_claims_on_view_sync_startup_fallback() {
     assert!(
         !params.resumed,
         "auto_claim_size must claim PTY size when view_sync picks the initial startup fallback"
+    );
+}
+
+#[tokio::test]
+async fn auto_claim_size_claims_when_shared_focus_restores_startup_target() {
+    let (mut app, mut requests) = test_app(vec![make_term("t1", "tab1", 1, 150, 45)]);
+    app.shell.auto_claim_size = true;
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+    let saved_inventory = std::mem::take(&mut app.view.inventory);
+    draw_now(&mut app, &mut term);
+    app.view.inventory = saved_inventory;
+
+    set_layout_doc(&mut app, 1, json!({"schema": 1, "focus": "t1"}));
+    app.reconcile_published_view();
+    assert_eq!(app.focused.as_deref(), Some("t1"));
+    let (_active, params) = serve_until(&mut requests, &app, "t1", false).await;
+    assert!(
+        !params.resumed,
+        "auto_claim_size must claim PTY size when shared focus restores the initial target"
     );
 }
 

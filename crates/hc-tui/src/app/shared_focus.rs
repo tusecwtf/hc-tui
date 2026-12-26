@@ -101,8 +101,13 @@ impl App {
                 if self.view.inventory.get(&focus).is_none() {
                     return;
                 }
-                self.sizing.mark_passive_focus();
-                self.sizing.mark_bootstrapped();
+                if self.shell.auto_claim_size {
+                    self.sizing.authorize_local_focus();
+                    self.sizing.authorize_local_layout_geometry();
+                } else {
+                    self.sizing.mark_passive_focus();
+                    self.sizing.mark_bootstrapped();
+                }
                 self.focused = Some(focus);
             }
             self.layout_seen = Some(stamp);
