@@ -578,7 +578,7 @@ pub struct App {
     herdr_app_backoff: Arc<std::sync::Mutex<herdr_app_sync::BackoffState>>,
     viewport_sync_tx: Option<mpsc::Sender<viewport_sync::ViewportWrite>>,
     viewport_sync_task: Option<tokio::task::JoinHandle<()>>,
-    viewport_local_interacted: std::collections::HashSet<String>,
+    viewport_local_interacted: std::collections::HashMap<String, viewport_sync::LocalViewportLatch>,
     viewport_dirty: std::collections::HashMap<String, Instant>,
     viewport_last_applied: std::collections::HashMap<String, u64>,
     next_idle_compress: Option<Instant>,

@@ -362,3 +362,116 @@ async fn alt_screen_and_unchanged_tail_skip_redundant_viewport_sync_writes() {
         "unchanged Tail must not emit redundant hc-tui-viewport writes"
     );
 }
+
+#[tokio::test]
+async fn local_interaction_latch_releases_only_when_idle_at_tail_with_newer_remote_pin() {
+    let mut app = crate::app::tests::app();
+    app.shell.viewport_sync = true;
+    app.focused = Some("t1".into());
+    app.area = (80, 24);
+    let mut vt_src = hc_vt::Vt::new(80, 24, 1_000_000);
+    for i in 0..300 {
+        vt_src.feed(format!("line-{i:04}\r\n").as_bytes());
+    }
+    vt_src.scroll_to_row(100);
+    let now = Instant::now();
+    let base_ms = current_epoch_ms();
+
+    let (accepted, mut reqs) = tokio::sync::mpsc::channel(4);
+    let open: OpenAttach = Arc::new(move |params| {
+        let accepted = accepted.clone();
+        Box::pin(async move {
+            let (core, read, write) = crate::testcore::pair(64 * 1024);
+            accepted.send((core, params.clone())).await.unwrap();
+            hc_proto::client::Attach::open(read, write, None, &params).await
+        })
+    });
+    let mut pane = crate::app::pane::Pane::new(app.pane_tx.clone(), open);
+    pane.want(Some(crate::app::pane::Spec {
+        terminal: "t1".into(),
+        role: crate::app::pane::Role::Active,
+    }));
+    let (mut core, _) = tokio::time::timeout(crate::testcore::DEADLINE, reqs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let term = crate::sidebar::fixture::term("t1");
+    core.serve_attach(crate::testcore::attach_result(
+        1,
+        serde_json::to_value(&term).unwrap(),
+        true,
+    ))
+    .await;
+    let mut payload = String::new();
+    for i in 0..300 {
+        payload.push_str(&format!("line-{i:04}\r\n"));
+    }
+    payload.push_str("\x1b[?9001l");
+    core.send_stream(1, hc_proto::frame::Kind::Data, payload.as_bytes())
+        .await;
+    tokio::time::timeout(crate::testcore::DEADLINE, async {
+        while !pane.has_fresh_paint() {
+            let ev = app.pane_rx.recv().await.unwrap();
+            pane.on_event(ev, now);
+        }
+    })
+    .await
+    .unwrap();
+    app.pane = pane;
+
+    let set_doc = |app: &mut App, anchor: ViewportAnchor, updated_ms: u64| {
+        let mut doc = ViewportDoc::default();
+        doc.entries
+            .insert("t1".into(), ViewportDocEntry { anchor, updated_ms });
+        app.view.documents_mut().insert(
+            DocKey {
+                machine: None,
+                name: VIEWPORT_DOC_NAME.into(),
+            },
+            Arc::new(Document {
+                value: serde_json::to_value(&doc).unwrap(),
+                version: updated_ms,
+                read: true,
+                fetching: false,
+                error: None,
+            }),
+        );
+    };
+
+    app.viewport_local_interacted.insert(
+        "t1".into(),
+        LocalViewportLatch {
+            at: now,
+            epoch_ms: base_ms,
+        },
+    );
+    let newer_anchor = sample_pinned(&vt_src, None, base_ms + 500);
+    set_doc(&mut app, newer_anchor.clone(), base_ms + 500);
+
+    // 1. Before idle release window expires, latch stays active.
+    assert!(!app.apply_remote_viewport_anchors_at(now + Duration::from_secs(2)));
+    assert!(app.viewport_local_interacted.contains_key("t1"));
+
+    // 2. While pending local write exists, latch stays active.
+    app.viewport_dirty.insert("t1".into(), now);
+    assert!(!app.apply_remote_viewport_anchors_at(now + VIEWPORT_LATCH_IDLE_RELEASE));
+    app.viewport_dirty.clear();
+
+    // 3. While local pane is scrolled away from Tail, latch stays active.
+    assert!(app.pane.scroll_view_by(-20, 24));
+    assert!(!app.apply_remote_viewport_anchors_at(now + VIEWPORT_LATCH_IDLE_RELEASE));
+    app.pane.follow_live_tail();
+
+    // 4. Stale remote Pinned (updated_ms <= latch.epoch_ms) keeps latch active.
+    let stale_anchor = sample_pinned(&vt_src, None, base_ms);
+    set_doc(&mut app, stale_anchor, base_ms);
+    assert!(!app.apply_remote_viewport_anchors_at(now + VIEWPORT_LATCH_IDLE_RELEASE));
+    assert!(app.viewport_local_interacted.contains_key("t1"));
+
+    // 5. Idle at live tail with no dirty write and newer remote Pinned releases and applies.
+    set_doc(&mut app, newer_anchor, base_ms + 500);
+    assert!(app.apply_remote_viewport_anchors_at(now + VIEWPORT_LATCH_IDLE_RELEASE));
+    assert!(!app.viewport_local_interacted.contains_key("t1"));
+    let bar = app.pane.vt_ref().unwrap().scrollbar().unwrap();
+    assert!(bar.offset + bar.len < bar.total);
+}

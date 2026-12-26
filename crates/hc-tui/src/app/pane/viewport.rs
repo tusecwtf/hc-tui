@@ -103,6 +103,17 @@ impl Pane {
         }
     }
 
+    pub(crate) fn is_at_live_tail(&self) -> bool {
+        self.has_fresh_paint()
+            && self.tracked_anchor.is_none()
+            && self.vt_ref().is_some_and(|vt| {
+                vt.alt_screen() == Ok(false)
+                    && vt
+                        .scrollbar()
+                        .is_some_and(|bar| bar.offset + bar.len >= bar.total)
+            })
+    }
+
     pub(crate) fn follow_live_tail(&mut self) -> bool {
         let height = self.allocated.1;
         let before = self.viewport(height).scroll;

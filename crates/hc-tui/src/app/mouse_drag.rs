@@ -174,6 +174,7 @@ impl App {
         self.refresh_projection();
         self.mark_active_seen();
         self.sync_target();
+        self.apply_remote_viewport_anchors();
     }
 
     /// Workspace row click: its active tab's first pane.

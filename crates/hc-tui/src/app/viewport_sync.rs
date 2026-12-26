@@ -28,8 +28,24 @@ pub(crate) const VIEWPORT_DOC_NAME: &str = "hc-tui-viewport";
 pub(crate) const MAX_VIEWPORT_DOC_ENTRIES: usize = 64;
 /// Debounce window before writing local scroll updates to the core.
 pub(crate) const VIEWPORT_SYNC_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Idle duration at live tail after which a newer remote pin can release
+/// the local viewport suppression latch.
+pub(crate) const VIEWPORT_LATCH_IDLE_RELEASE: Duration = Duration::from_secs(5);
 /// Per-RPC timeout for background `doc.get` / `doc.set` calls.
 const VIEWPORT_SYNC_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LocalViewportLatch {
+    pub(super) at: Instant,
+    pub(super) epoch_ms: u64,
+}
+
+fn current_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ViewportDocEntry {
@@ -267,14 +283,20 @@ impl App {
     }
 
     /// Marks `terminal` as having local scroll/input interaction so remote
-    /// L3 updates will no longer overwrite the user's position.
+    /// L3 updates pause until the user returns to live tail and stays idle.
     pub(super) fn note_viewport_local_interaction(
         &mut self,
         terminal: &str,
         publish: bool,
         now: Instant,
     ) {
-        self.viewport_local_interacted.insert(terminal.to_owned());
+        self.viewport_local_interacted.insert(
+            terminal.to_owned(),
+            LocalViewportLatch {
+                at: now,
+                epoch_ms: current_epoch_ms(),
+            },
+        );
         if publish && self.shell.viewport_sync {
             self.viewport_dirty
                 .insert(terminal.to_owned(), now + VIEWPORT_SYNC_DEBOUNCE);
@@ -284,7 +306,7 @@ impl App {
     /// Prunes interaction/applied tracking for terminals no longer in inventory.
     pub(super) fn prune_viewport_tracking(&mut self) {
         self.viewport_local_interacted
-            .retain(|id| self.view.inventory.get(id).is_some());
+            .retain(|id, _| self.view.inventory.get(id).is_some());
         self.viewport_dirty
             .retain(|id, _| self.view.inventory.get(id).is_some());
         self.viewport_last_applied
@@ -331,10 +353,7 @@ impl App {
             };
             let updated_ms = match &anchor {
                 ViewportAnchor::Pinned { updated_ms, .. } => *updated_ms,
-                ViewportAnchor::Tail => std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
-                    .unwrap_or(0),
+                ViewportAnchor::Tail => current_epoch_ms(),
             };
             let machine = crate::project::machine_of(&terminal).map(str::to_owned);
             let local_id = local_terminal_id(&terminal).to_owned();
@@ -374,17 +393,20 @@ impl App {
     }
 
     /// Passively applies synced anchors from `hc-tui-viewport` to displayed
-    /// panes the local user has not interacted with yet. Never claims PTY size.
+    /// panes. A local interaction latch releases only after the user returns
+    /// to live tail and stays idle with no pending write when a newer remote
+    /// `Pinned` anchor exists. Never claims PTY size.
     pub(super) fn apply_remote_viewport_anchors(&mut self) -> bool {
+        self.apply_remote_viewport_anchors_at(Instant::now())
+    }
+
+    pub(super) fn apply_remote_viewport_anchors_at(&mut self, now: Instant) -> bool {
         if !self.shell.viewport_sync {
             return false;
         }
         let targets: Vec<String> = self.visible_panes();
         let mut changed = false;
         for terminal in targets {
-            if self.viewport_local_interacted.contains(&terminal) {
-                continue;
-            }
             let machine = crate::project::machine_of(&terminal).map(str::to_owned);
             let local_id = local_terminal_id(&terminal);
             let key = DocKey {
@@ -403,6 +425,20 @@ impl App {
             let Some(entry) = doc.entries.get(local_id) else {
                 continue;
             };
+            if let Some(&latch) = self.viewport_local_interacted.get(&terminal) {
+                let can_release = now.saturating_duration_since(latch.at)
+                    >= VIEWPORT_LATCH_IDLE_RELEASE
+                    && !self.viewport_dirty.contains_key(&terminal)
+                    && matches!(entry.anchor, ViewportAnchor::Pinned { .. })
+                    && entry.updated_ms > latch.epoch_ms
+                    && self
+                        .displayed_pane(&terminal)
+                        .is_some_and(pane::Pane::is_at_live_tail);
+                if !can_release {
+                    continue;
+                }
+                self.viewport_local_interacted.remove(&terminal);
+            }
             if self.viewport_last_applied.get(&terminal) == Some(&entry.updated_ms) {
                 continue;
             }
