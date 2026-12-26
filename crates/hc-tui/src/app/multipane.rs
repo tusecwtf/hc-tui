@@ -438,7 +438,7 @@ impl App {
         if self.pane.owns_route(route) {
             let is_opened = matches!(&event, PaneEv::Opened { generation, .. } if *generation == self.pane.generation());
             self.adopt_cached_screen(&event);
-            let dirty = visible_pane_event(&mut self.pane, event, now);
+            let mut dirty = visible_pane_event(&mut self.pane, event, now);
             if is_opened && self.shell.auto_claim_size && self.outer_focused != Some(false) {
                 let (cols, rows) = self.pane.allocated_size();
                 self.pane.allocate(cols, rows, pane::SizeIntent::Claim);
@@ -478,7 +478,7 @@ impl App {
             }
             if self.pane.has_fresh_paint() {
                 self.pane.mark_displayed(now);
-                self.apply_remote_viewport_anchors();
+                dirty |= self.apply_remote_viewport_anchors();
             }
             if self.pane.has_fresh_paint()
                 && let Some(id) = self.pane.target().map(str::to_owned)
@@ -573,6 +573,7 @@ impl App {
         for pane in self.size_leases.values_mut() {
             pane.fire_retry(now);
         }
+        dirty |= self.apply_remote_viewport_anchors();
         dirty
     }
 

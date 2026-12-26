@@ -81,6 +81,9 @@ impl Pane {
             return false;
         };
         let applied = viewport_anchor::restore_anchor(vt, anchor);
+        if applied {
+            self.render_cache = None;
+        }
         self.saved_anchor = Some(anchor.clone());
         self.tracked_anchor = match anchor {
             ViewportAnchor::Pinned { .. } => vt

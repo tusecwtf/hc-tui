@@ -205,7 +205,9 @@ impl App {
         }
         self.sync_observers();
         self.prune_viewport_tracking();
-        self.apply_remote_viewport_anchors();
+        if self.apply_remote_viewport_anchors() {
+            self.sched.mark_dirty(Instant::now());
+        }
         self.reconcile_popups();
         self.synthesize_alerts(Instant::now());
         self.share_seen();

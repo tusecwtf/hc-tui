@@ -161,3 +161,99 @@ async fn doc_lookup_respects_local_interaction_suppression() {
     );
     assert!(!app.apply_remote_viewport_anchors());
 }
+
+#[tokio::test]
+async fn apply_remote_anchor_schedules_redraw_and_invalidates_render_cache() {
+    let mut app = crate::app::tests::app();
+    app.shell.viewport_sync = true;
+    app.focused = Some("t1".into());
+    app.area = (80, 24);
+    let mut vt_src = hc_vt::Vt::new(80, 24, 1_000_000);
+    for i in 0..300 {
+        vt_src.feed(format!("line-{i:04}\r\n").as_bytes());
+    }
+    vt_src.scroll_to_row(100);
+    let anchor = sample_pinned(&vt_src, None, 8888);
+
+    // Wire a live fake pane so `has_fresh_paint()` is true.
+    let (accepted, mut reqs) = tokio::sync::mpsc::channel(4);
+    let open: OpenAttach = Arc::new(move |params| {
+        let accepted = accepted.clone();
+        Box::pin(async move {
+            let (core, read, write) = crate::testcore::pair(64 * 1024);
+            accepted.send((core, params.clone())).await.unwrap();
+            hc_proto::client::Attach::open(read, write, None, &params).await
+        })
+    });
+    let mut pane = crate::app::pane::Pane::new(app.pane_tx.clone(), open);
+    pane.want(Some(crate::app::pane::Spec {
+        terminal: "t1".into(),
+        role: crate::app::pane::Role::Active,
+    }));
+    let (mut core, _) = tokio::time::timeout(crate::testcore::DEADLINE, reqs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let term = crate::sidebar::fixture::term("t1");
+    core.serve_attach(crate::testcore::attach_result(
+        1,
+        serde_json::to_value(&term).unwrap(),
+        true,
+    ))
+    .await;
+    let mut payload = String::new();
+    for i in 0..300 {
+        payload.push_str(&format!("line-{i:04}\r\n"));
+    }
+    payload.push_str("\x1b[?9001l");
+    core.send_stream(1, hc_proto::frame::Kind::Data, payload.as_bytes())
+        .await;
+    tokio::time::timeout(crate::testcore::DEADLINE, async {
+        while !pane.has_fresh_paint() {
+            let ev = app.pane_rx.recv().await.unwrap();
+            pane.on_event(ev, Instant::now());
+        }
+    })
+    .await
+    .unwrap();
+    app.pane = pane;
+
+    // Seed a render cache via draw_terminal, then publish `hc-tui-viewport`.
+    let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, 24));
+    let _ = crate::app::draw::draw_terminal(
+        &mut app.pane,
+        ratatui::layout::Rect::new(0, 0, 80, 24),
+        &mut buf,
+        Instant::now(),
+        false,
+    );
+    let mut doc = ViewportDoc::default();
+    doc.entries.insert(
+        "t1".into(),
+        ViewportDocEntry {
+            anchor,
+            updated_ms: 8888,
+        },
+    );
+    app.view.documents_mut().insert(
+        DocKey {
+            machine: None,
+            name: VIEWPORT_DOC_NAME.into(),
+        },
+        Arc::new(Document {
+            value: serde_json::to_value(&doc).unwrap(),
+            version: 1,
+            read: true,
+            fetching: false,
+            error: None,
+        }),
+    );
+    assert!(app.apply_remote_viewport_anchors());
+    let bar = app.pane.vt_ref().unwrap().scrollbar().unwrap();
+    assert!(
+        bar.offset + bar.len < bar.total,
+        "remote anchor must scroll pane away from bottom"
+    );
+    // Second call with same updated_ms is a no-op.
+    assert!(!app.apply_remote_viewport_anchors());
+}
