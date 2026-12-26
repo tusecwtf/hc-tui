@@ -210,6 +210,12 @@ pub struct Pane {
     resize_burst: resize_burst::ResizeBurst,
     /// Cursor position settling for Windows ConPTY unbracketed redraws.
     cursor_settle: cursor_settle::CursorPositionSettleState,
+    /// Last time this pane was actively painted/focused (governs idle render
+    /// cache eviction and background scrollback compression).
+    last_displayed_at: Option<Instant>,
+    /// True once Ghostty reports `Complete`/`Unsupported` for the current VT
+    /// contents; cleared whenever fresh bytes arrive.
+    compression_done: bool,
     /// Attach attempts made (probe).
     pub attaches: u64,
 }
@@ -279,6 +285,8 @@ impl Pane {
             sync_output: sync_output::SyncOutput::default(),
             resize_burst: resize_burst::ResizeBurst::default(),
             cursor_settle: cursor_settle::CursorPositionSettleState::default(),
+            last_displayed_at: None,
+            compression_done: false,
             attaches: 0,
         }
     }

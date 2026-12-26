@@ -217,7 +217,7 @@ impl crate::ansi::FrameCursor for QuietBackend {
     }
 }
 
-fn app() -> App {
+pub(super) fn app() -> App {
     let (accepted, _rx) = mpsc::channel(1);
     let (rpc, sub) = crate::testcore::openers(accepted);
     let watcher = Watcher::with_openers(

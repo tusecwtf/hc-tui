@@ -287,6 +287,44 @@ impl Subscription {
         }
     }
 
+    /// Non-blocking drain of notifications already buffered in `reader`.
+    /// Returns `None` when no complete line is buffered yet. Unknown methods
+    /// are skipped; protocol/codec errors latch the stream end identically to
+    /// [`Subscription::recv`].
+    pub fn try_recv(&mut self) -> Option<Result<ServerNotification, SubscribeError>> {
+        loop {
+            let reader = self.reader.as_mut()?;
+            let line = match reader.try_read_line() {
+                Ok(Some(line)) => line,
+                Ok(None) => return None,
+                Err(e) => return Some(Err(self.end(SubscribeError::Codec(e)))),
+            };
+            let message = match Message::parse(&line) {
+                Ok(message) => message,
+                Err(e) => {
+                    return Some(Err(
+                        self.end(SubscribeError::Protocol(format!("notification: {e}")))
+                    ));
+                }
+            };
+            let Message::Notification(notification) = message else {
+                return Some(Err(self.end(SubscribeError::Protocol(
+                    "subscription wire carried a request or response".into(),
+                ))));
+            };
+            match ServerNotification::from_notification(&notification) {
+                Ok(Some(notification)) => return Some(Ok(notification)),
+                Ok(None) => continue,
+                Err(e) => {
+                    return Some(Err(self.end(SubscribeError::Protocol(format!(
+                        "malformed {} params: {e}",
+                        notification.method
+                    )))));
+                }
+            }
+        }
+    }
+
     /// A terminal failure: drop both codec halves and the owned backend
     /// so a failed subscription can never resume on the untrusted stream,
     /// then hand the caller the error it actually saw.

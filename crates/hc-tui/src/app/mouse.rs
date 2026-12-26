@@ -190,6 +190,7 @@ impl App {
         }
         if contains(self.take_control_hit, (mouse.col, mouse.row)) {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.sizing.authorize_local_layout_geometry();
                 self.pane.take_control();
                 self.sched.mark_dirty(Instant::now());
                 return MouseOutcome::Changed;

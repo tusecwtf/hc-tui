@@ -353,6 +353,29 @@ impl Vt {
         }
     }
 
+    /// Performs one bounded scrollback compression step suitable for idle
+    /// background scheduling. Accessing compressed rows restores them
+    /// transparently.
+    pub fn compress_incremental(&mut self) -> Result<CompressionResult, Error> {
+        self.compress_with_mode(ffi::COMPRESSION_MODE_INCREMENTAL)
+    }
+
+    /// Synchronously inspects every eligible scrollback page for compression.
+    pub fn compress_full(&mut self) -> Result<CompressionResult, Error> {
+        self.compress_with_mode(ffi::COMPRESSION_MODE_FULL)
+    }
+
+    fn compress_with_mode(&mut self, mode: i32) -> Result<CompressionResult, Error> {
+        let mut out = ffi::COMPRESSION_RESULT_UNSUPPORTED;
+        let rc = unsafe { ffi::ghostty_terminal_compress(self.raw, mode, &mut out) };
+        ok(rc)?;
+        Ok(match out {
+            ffi::COMPRESSION_RESULT_PENDING => CompressionResult::Pending,
+            ffi::COMPRESSION_RESULT_COMPLETE => CompressionResult::Complete,
+            _ => CompressionResult::Unsupported,
+        })
+    }
+
     /// Scroll the viewport to the active area — the bottom — from any
     /// position. Unlike `scroll_to_row`, this never pins the top when
     /// the scrollback is empty.
@@ -458,4 +481,47 @@ impl Vt {
 
 fn ok(rc: i32) -> Result<(), Error> {
     (rc == ffi::SUCCESS).then_some(()).ok_or(Error::Ghostty(rc))
+}
+
+/// Scheduling outcome from [`Vt::compress_incremental`] / [`Vt::compress_full`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionResult {
+    /// Scrollback compression is unavailable on this platform/target.
+    Unsupported,
+    /// More eligible pages remain for follow-up incremental steps.
+    Pending,
+    /// The current compression pass finished.
+    Complete,
+}
+
+#[cfg(test)]
+mod compress_tests {
+    use super::*;
+
+    #[test]
+    fn compress_preserves_scrollback_contents() {
+        let mut vt = Vt::new(80, 24, 1_000_000);
+        for i in 0..1200 {
+            vt.feed(format!("line-{i:04} payload for compression test\r\n").as_bytes());
+        }
+        let rows_before = vt.total_rows().unwrap();
+        let first_before = vt.screen_line_window(0, 2).unwrap();
+        let res = vt.compress_full().unwrap();
+        assert!(matches!(
+            res,
+            CompressionResult::Complete
+                | CompressionResult::Pending
+                | CompressionResult::Unsupported
+        ));
+        let inc = vt.compress_incremental().unwrap();
+        assert!(matches!(
+            inc,
+            CompressionResult::Complete
+                | CompressionResult::Pending
+                | CompressionResult::Unsupported
+        ));
+        assert_eq!(vt.total_rows().unwrap(), rows_before);
+        let first_after = vt.screen_line_window(0, 2).unwrap();
+        assert_eq!(first_after, first_before);
+    }
 }

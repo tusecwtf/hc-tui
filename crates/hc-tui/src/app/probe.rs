@@ -58,6 +58,14 @@ pub struct Probe {
     pub stdin_empty_reads: AtomicU64,
     /// Panes the loop held at its last turn, indexed like `PANE_ROLE_NAMES`.
     pub panes: [AtomicU64; PANE_ROLES],
+    /// Failed `herdr-app` background sync attempts.
+    pub herdr_app_sync_errors: AtomicU64,
+    /// Failed `hc-tui-viewport` L3 sync attempts.
+    pub viewport_sync_errors: AtomicU64,
+    /// Incremental Ghostty scrollback compression steps executed.
+    pub vt_compress_steps: AtomicU64,
+    /// Cached off-screen `Standby` / observer panes held at the last turn.
+    pub cached_panes: AtomicU64,
     /// Set when diagnostics are on: the loop then publishes `panes` each turn.
     pub publish_panes: bool,
 }
@@ -105,6 +113,9 @@ impl App {
         for (slot, count) in self.probe.panes.iter().zip(roles) {
             slot.store(count, Relaxed);
         }
+        self.probe
+            .cached_panes
+            .store(self.observers.len() as u64, Relaxed);
     }
 }
 

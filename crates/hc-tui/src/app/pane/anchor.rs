@@ -92,6 +92,53 @@ impl Pane {
         applied
     }
 
+    /// Passively applies a remote client's L3 viewport anchor without ever
+    /// claiming PTY size ownership or emitting `RESIZE`.
+    pub(crate) fn apply_remote_viewport_anchor(&mut self, anchor: &ViewportAnchor) -> bool {
+        self.apply_viewport_anchor(anchor)
+    }
+
+    /// Records that this pane is actively displayed so idle compression and
+    /// render-cache eviction leave visible panes untouched.
+    pub(crate) fn mark_displayed(&mut self, now: Instant) {
+        self.last_displayed_at = Some(now);
+    }
+
+    /// Runs one bounded Ghostty incremental compression step on an idle
+    /// off-screen pane. Returns `true` if a step actually ran.
+    pub(crate) fn compress_idle_step(&mut self, _now: Instant) -> bool {
+        if self.compression_done {
+            return false;
+        }
+        let Some(vt) = self.vt.as_mut() else {
+            self.compression_done = true;
+            return false;
+        };
+        match vt.compress_incremental() {
+            Ok(hc_vt::CompressionResult::Pending) => true,
+            Ok(hc_vt::CompressionResult::Complete | hc_vt::CompressionResult::Unsupported)
+            | Err(_) => {
+                self.compression_done = true;
+                true
+            }
+        }
+    }
+
+    /// Releases cached painted cells on off-screen panes idle past `idle_after`.
+    pub(crate) fn evict_idle_render_cache(
+        &mut self,
+        now: Instant,
+        idle_after: std::time::Duration,
+    ) {
+        if self.render_cache.is_some()
+            && self
+                .last_displayed_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= idle_after)
+        {
+            self.render_cache = None;
+        }
+    }
+
     /// Resizes `vt` in place while trusting Ghostty's `viewport_pin` reflow.
     ///
     /// - When a foreign resize (`!leads`) pushes `.pin` into `.active`, keeps

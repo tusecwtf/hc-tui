@@ -156,3 +156,89 @@ async fn remote_disconnect_holds_publish_until_machine_list_confirms_state() {
     assert_eq!(view.machines.unwrap()[0].state, "connecting");
     server.abort();
 }
+
+#[tokio::test]
+async fn twenty_buffered_events_coalesce_into_one_publish() {
+    use crate::codec::Reader;
+    use crate::events::{EventParams, ServerNotification};
+    use crate::subscribe::Subscription;
+    use tokio::io::AsyncWriteExt;
+
+    let mut actor = actor();
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(server_io);
+        let mut reader = Reader::new(r);
+        // hello
+        let line = reader.read_line().await.unwrap().unwrap();
+        let req: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        let hello = json!({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {
+                "generation": 1,
+                "version": "fake-core 0.0",
+                "framed": false,
+                "core": {"id": "core-1", "name": "local"},
+                "methods": ["events.subscribe"],
+                "features": []
+            }
+        });
+        w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+        // events.subscribe + 19 buffered events packed into the same stream
+        let line = reader.read_line().await.unwrap().unwrap();
+        let req: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        let mut payload = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {"seq": 1, "terminals": []}
+            })
+        );
+        for seq in 3..=21u64 {
+            payload.push_str(&format!(
+                "{}\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {
+                        "seq": seq,
+                        "type": "activity",
+                        "terminal": "t1",
+                        "data": {"activity": null}
+                    }
+                })
+            ));
+        }
+        w.write_all(payload.as_bytes()).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let (cr, cw) = tokio::io::split(client_io);
+    let sub = Subscription::open(
+        Box::pin(cr),
+        Box::pin(cw),
+        None,
+        &crate::events::SubscribeParams::default(),
+    )
+    .await
+    .unwrap();
+    Arc::make_mut(&mut actor.inventory).replace(1, Vec::new());
+    actor.sub_conn = Some(sub);
+    let before = actor.view.lock().unwrap().version;
+    actor.notification(Ok(ServerNotification::Event(EventParams {
+        seq: 2,
+        terminal: Some("t1".into()),
+        kind: "activity".into(),
+        machine: None,
+        data: json!({"activity": null}),
+    })));
+    let after = actor.view.lock().unwrap().version;
+    assert_eq!(
+        after,
+        before + 1,
+        "20 ready events must coalesce into 1 publish"
+    );
+    assert_eq!(actor.inventory.seq(), 21);
+    server.abort();
+}

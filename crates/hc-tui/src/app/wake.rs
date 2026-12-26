@@ -173,6 +173,8 @@ impl App {
             .chain(self.copy_feedback_deadline)
             .chain(self.waiting_due)
             .chain(self.branch.due)
+            .chain(self.viewport_sync_deadline())
+            .chain(self.next_idle_compress)
             .chain(
                 self.worktree_remove_wait
                     .as_ref()
@@ -485,6 +487,8 @@ impl App {
             self.tick_waiting(now);
             self.tick_branch(now);
             self.tick_worktree_remove(now);
+            self.tick_viewport_sync(now);
+            self.tick_idle_compression(now);
         }
         if kind.drains() || serviced_pane {
             self.drain_bells();

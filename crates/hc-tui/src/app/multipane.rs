@@ -86,16 +86,20 @@ impl App {
         let Some(id) = self.focused.clone() else {
             return false;
         };
-        let Some(pane) = self.displayed_pane_mut(&id) else {
-            return false;
+        let scrolled = {
+            let Some(pane) = self.displayed_pane_mut(&id) else {
+                return false;
+            };
+            pane.mark_viewport_tail();
+            let Some(vt) = pane.vt() else {
+                return false;
+            };
+            let before = vt.scrollbar();
+            vt.scroll_to_bottom();
+            vt.scrollbar() != before
         };
-        pane.mark_viewport_tail();
-        let Some(vt) = pane.vt() else {
-            return false;
-        };
-        let before = vt.scrollbar();
-        vt.scroll_to_bottom();
-        vt.scrollbar() != before
+        self.note_viewport_local_interaction(&id, scrolled, Instant::now());
+        scrolled
     }
 
     /// A pane-bound page key pages the *displayed* pane's scrollback —
@@ -108,8 +112,13 @@ impl App {
         let Some(id) = self.pane.target().map(str::to_owned) else {
             return false;
         };
-        self.displayed_pane_mut(&id)
-            .is_some_and(|pane| pane.page_scroll(key))
+        let scrolled = self
+            .displayed_pane_mut(&id)
+            .is_some_and(|pane| pane.page_scroll(key));
+        if scrolled {
+            self.note_viewport_local_interaction(&id, true, Instant::now());
+        }
+        scrolled
     }
     pub(super) fn visible_panes(&self) -> Vec<String> {
         let Some(tab) = self
@@ -230,9 +239,45 @@ impl App {
         // Off-tab standby panes (and background history backfill hydrators)
         // pace their DATA onto the shared flush grid; visible ones stay live.
         let visible = self.visible_panes();
+        let mut has_off_tab = false;
         for (id, pane) in &mut self.observers {
-            pane.set_off_tab(pane.is_history_backfill() || !visible.iter().any(|v| v == id));
+            let off_tab = pane.is_history_backfill() || !visible.iter().any(|v| v == id);
+            pane.set_off_tab(off_tab);
+            if off_tab {
+                has_off_tab = true;
+            } else if pane.has_fresh_paint() {
+                pane.mark_displayed(Instant::now());
+            }
         }
+        if has_off_tab && self.next_idle_compress.is_none() {
+            self.next_idle_compress = Some(Instant::now() + IDLE_COMPRESS_INTERVAL);
+        }
+    }
+
+    /// Periodically compresses one idle off-screen `Standby` pane's scrollback
+    /// incrementally and drops stale `PaneRenderCache` allocations.
+    pub(super) fn tick_idle_compression(&mut self, now: Instant) {
+        if self.next_idle_compress.is_some_and(|due| now < due) {
+            return;
+        }
+        let visible = self.visible_panes();
+        let mut compressed = false;
+        let mut more_work = false;
+        for (id, pane) in &mut self.observers {
+            if visible.iter().any(|v| v == id) {
+                pane.mark_displayed(now);
+                continue;
+            }
+            pane.evict_idle_render_cache(now, RENDER_CACHE_EVICT_IDLE);
+            if !compressed && pane.compress_idle_step(now) {
+                self.probe
+                    .vt_compress_steps
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                compressed = true;
+                more_work = true;
+            }
+        }
+        self.next_idle_compress = more_work.then_some(now + IDLE_COMPRESS_INTERVAL);
     }
 
     /// Seamlessly promotes a completed Phase-2 full-history standby hydrator
@@ -431,6 +476,10 @@ impl App {
                 hydrator.seed_inventory_grid(&self.view);
                 self.observers.insert(id, hydrator);
             }
+            if self.pane.has_fresh_paint() {
+                self.pane.mark_displayed(now);
+                self.apply_remote_viewport_anchors();
+            }
             if self.pane.has_fresh_paint()
                 && let Some(id) = self.pane.target().map(str::to_owned)
                 && !self
@@ -567,6 +616,9 @@ impl App {
         }
     }
 }
+
+const IDLE_COMPRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const RENDER_CACHE_EVICT_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[cfg(test)]
 #[path = "multipane_tests.rs"]

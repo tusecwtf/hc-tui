@@ -347,6 +347,12 @@ impl App {
             herdr_app_sync_task: None,
             herdr_app_synced: Default::default(),
             herdr_app_backoff: Default::default(),
+            viewport_sync_tx: None,
+            viewport_sync_task: None,
+            viewport_local_interacted: Default::default(),
+            viewport_dirty: Default::default(),
+            viewport_last_applied: Default::default(),
+            next_idle_compress: None,
             outer_focused: None,
             probe,
         }

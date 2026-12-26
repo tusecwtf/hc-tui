@@ -10,7 +10,9 @@
 //! for the semantics).
 
 use super::agent_presentation::project_aggregate_status;
-use super::waiting_wire::{HOME_RETRY, HomeCache, exec_stdout, home_of, read_file};
+use super::waiting_wire::{
+    HOME_RETRY, HomeCache, PS_FAIL_BACKOFF, exec_stdout, home_of, read_file,
+};
 use super::*;
 use crate::waiting::{self, Fingerprint, Layer2, ProbePlan, Verdict};
 use hc_proto::client::Client;
@@ -23,8 +25,10 @@ use tokio::task::JoinSet;
 /// Waiting verdict or a `working` word — it must show and clear
 /// quickly.
 const ACTIVE: Duration = Duration::from_secs(3);
-/// The cadence once a listing found nothing for a terminal.
+/// The cadence once a listing found nothing for a local terminal.
 const QUIET: Duration = Duration::from_secs(10);
+/// The cadence once a listing found nothing for a remote terminal.
+const REMOTE_QUIET: Duration = Duration::from_secs(20);
 /// How soon a tick retries after a full request channel.
 const RETRY: Duration = Duration::from_secs(1);
 /// The minimum spacing between a terminal's probes when only its
@@ -38,6 +42,7 @@ const RESPACE: Duration = Duration::from_secs(1);
 pub(super) struct Cycle {
     pub plans: Vec<ProbePlan>,
     pub eligible: std::collections::HashSet<String>,
+    pub core_id: Option<String>,
 }
 
 /// A probe's verdict for one terminal.
@@ -57,11 +62,13 @@ pub(super) struct Outcome {
 /// fast too — the turn key re-probes a moved message at once, but the
 /// sessions file may still say `busy` at that moment, and the turn's
 /// end must not wait the quiet interval to show Waiting.
-fn cadence_of(verdict: &Verdict) -> Duration {
+fn cadence_of(verdict: &Verdict, remote: bool) -> Duration {
     if verdict.reprobe {
         RESPACE
     } else if verdict.waiting || verdict.candidate || verdict.fingerprint.word == "working" {
         ACTIVE
+    } else if remote {
+        REMOTE_QUIET
     } else {
         QUIET
     }
@@ -71,12 +78,14 @@ fn cadence_of(verdict: &Verdict) -> Duration {
 struct LaneCycle {
     plans: Vec<ProbePlan>,
     eligible: HashSet<String>,
+    core_id: Option<String>,
 }
 
 /// The probe dispatcher: routes due probe plans to independent per-machine
 /// lanes (like `branch_probe_worker`) so a slow or unreachable remote host
 /// never stalls local or healthy-remote verdicts, while keeping lazy
-/// connection opening (`no eligible terminal -> no connection`).
+/// connection opening (`no eligible terminal -> no connection`) and pruning
+/// remote lanes that no longer have eligible terminals.
 fn spawn_waiting_worker(
     open: OpenRpc,
     mut requests: mpsc::Receiver<Cycle>,
@@ -89,6 +98,17 @@ fn spawn_waiting_worker(
             while let Ok(newer) = requests.try_recv() {
                 cycle = newer;
             }
+            while tasks.try_join_next().is_some() {}
+            lanes.retain(|machine, tx| {
+                if tx.is_closed() {
+                    return false;
+                }
+                if let Some(name) = machine {
+                    let prefix = format!("{name}/");
+                    return cycle.eligible.iter().any(|addr| addr.starts_with(&prefix));
+                }
+                true
+            });
             let mut by_machine: HashMap<Option<String>, Vec<ProbePlan>> = HashMap::new();
             for plan in cycle.plans {
                 by_machine
@@ -99,15 +119,12 @@ fn spawn_waiting_worker(
             // Forward eligibility-prune updates to already-spawned lanes that
             // have no due plans in this cycle without spawning new lanes.
             for (machine, tx) in &lanes {
-                if !by_machine.contains_key(machine)
-                    && tx
-                        .send(LaneCycle {
-                            plans: Vec::new(),
-                            eligible: cycle.eligible.clone(),
-                        })
-                        .is_err()
-                {
-                    return;
+                if !by_machine.contains_key(machine) {
+                    let _ = tx.send(LaneCycle {
+                        plans: Vec::new(),
+                        eligible: cycle.eligible.clone(),
+                        core_id: cycle.core_id.clone(),
+                    });
                 }
             }
             for (machine, plans) in by_machine {
@@ -116,15 +133,11 @@ fn spawn_waiting_worker(
                     tasks.spawn(run_machine_lane(machine, open.clone(), rx, results.clone()));
                     tx
                 });
-                if lane
-                    .send(LaneCycle {
-                        plans,
-                        eligible: cycle.eligible.clone(),
-                    })
-                    .is_err()
-                {
-                    return;
-                }
+                let _ = lane.send(LaneCycle {
+                    plans,
+                    eligible: cycle.eligible.clone(),
+                    core_id: cycle.core_id.clone(),
+                });
             }
         }
     })
@@ -143,32 +156,42 @@ async fn run_machine_lane(
     // when the same pid shows in two consecutive listings for the same
     // terminal identity — a transient `sh -c` never does.
     let mut seen_once: BTreeMap<String, (Fingerprint, HashSet<u32>)> = BTreeMap::new();
+    let _ = HOME_RETRY;
     while let Some(mut cycle) = rx.recv().await {
         while let Ok(newer) = rx.try_recv() {
             if newer.plans.is_empty() {
                 cycle.eligible = newer.eligible;
+                cycle.core_id = newer.core_id.or(cycle.core_id);
             } else {
                 cycle = newer;
             }
         }
         seen_once.retain(|address, _| cycle.eligible.contains(address));
+        homes.bind_core(cycle.core_id.as_deref());
         if cycle.plans.is_empty() {
             continue;
         }
         if client.as_ref().is_none_or(Client::is_closed) {
-            homes.clear();
             ps_failed_at = None;
             seen_once.clear();
             client = open().await.ok();
+            if let Some(conn) = client.as_ref() {
+                homes.bind_core(Some(&conn.core().id));
+            }
         }
         let Some(conn) = client.clone() else {
             continue;
         };
         let exec = conn.explain_unavailable("machine.exec").is_none();
         let file = conn.explain_unavailable("file.read").is_none();
+        let skip_local_windows_ps = machine.is_none() && cfg!(windows);
         let ps_backed_off = ps_failed_at
-            .is_some_and(|at| Instant::now().saturating_duration_since(at) < HOME_RETRY);
-        let listing = if exec && !ps_backed_off && cycle.plans.iter().any(|p| p.process_tree) {
+            .is_some_and(|at| Instant::now().saturating_duration_since(at) < PS_FAIL_BACKOFF);
+        let listing = if exec
+            && !skip_local_windows_ps
+            && !ps_backed_off
+            && cycle.plans.iter().any(|p| p.process_tree)
+        {
             match exec_stdout(&conn, &machine, waiting::ps::PS_ARGV).await {
                 Some(text) => {
                     ps_failed_at = None;
@@ -296,20 +319,32 @@ impl App {
             // Every eligible address goes with the cycle so the worker
             // keeps this terminal's sighting until its own turn.
             eligible.insert(plan.address.clone());
-            let due = self
-                .waiting
-                .get(&plan.address)
-                .is_none_or(|v| now.duration_since(v.probed_at) >= cadence_of(v));
+            let due = self.waiting.get(&plan.address).is_none_or(|v| {
+                now.duration_since(v.probed_at) >= cadence_of(v, plan.machine.is_some())
+            });
             if due {
                 plans.push(plan);
             }
         }
-        let cycle = Cycle { plans, eligible };
+        let core_id = self.view.core.as_ref().map(|c| c.id.clone());
+        let cycle = Cycle {
+            plans,
+            eligible,
+            core_id,
+        };
         if !cycle.plans.is_empty() && self.waiting_tx.try_send(cycle.clone()).is_err() {
             // A full queue means a cycle is still in flight; retry
             // soon instead of parking on the cadence.
             self.waiting_due = Some(now + RETRY);
             return;
+        }
+        if cycle.plans.is_empty() {
+            // Best-effort prune so removed remote machine lanes release promptly.
+            let _ = self.waiting_tx.try_send(Cycle {
+                plans: Vec::new(),
+                eligible: cycle.eligible,
+                core_id: cycle.core_id,
+            });
         }
         for plan in cycle.plans {
             // The cycle is queued; stamp `probed_at` so the cadence
@@ -336,8 +371,8 @@ impl App {
     /// the ones whose last listing found nothing.
     fn waiting_next_due(&self) -> Option<Instant> {
         self.waiting
-            .values()
-            .map(|v| v.probed_at + cadence_of(v))
+            .iter()
+            .map(|(addr, v)| v.probed_at + cadence_of(v, addr.contains('/')))
             .min()
     }
 

@@ -172,11 +172,12 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
     // local core's socket, or a remote/Docker target + session — so two
     // endpoints never share a file.
     let shell = apply_endpoint_shell(shell, endpoint, env);
-    let params = WatchParams {
+    let mut params = WatchParams {
         core_documents: vec![crate::app::FOCUS_DOC_NAME.into()],
         traversal: Some(crate::project::agent_traversal),
         ..WatchParams::default()
     };
+    params.documents.push(crate::app::VIEWPORT_DOC_NAME.into());
     // One framed RPC wire: the watcher's refreshes and the operations
     // + seen workers' calls all ride clones of this single opener.
     let ssh: Option<OsString> = None;

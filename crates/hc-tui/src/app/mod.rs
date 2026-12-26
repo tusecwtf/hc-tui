@@ -45,6 +45,8 @@ mod float_draw;
 mod float_reconcile;
 mod focus_request;
 pub(crate) use focus_request::FOCUS_DOC_NAME;
+mod viewport_sync;
+pub(crate) use viewport_sync::VIEWPORT_DOC_NAME;
 mod global_menu;
 mod help;
 mod herdr_app_sync;
@@ -572,6 +574,12 @@ pub struct App {
     herdr_app_sync_task: Option<tokio::task::JoinHandle<()>>,
     herdr_app_synced: Arc<std::sync::Mutex<herdr_app_sync::SyncedMap>>,
     herdr_app_backoff: Arc<std::sync::Mutex<herdr_app_sync::BackoffState>>,
+    viewport_sync_tx: Option<mpsc::Sender<viewport_sync::ViewportWrite>>,
+    viewport_sync_task: Option<tokio::task::JoinHandle<()>>,
+    viewport_local_interacted: std::collections::HashSet<String>,
+    viewport_dirty: std::collections::HashMap<String, Instant>,
+    viewport_last_applied: std::collections::HashMap<String, u64>,
+    next_idle_compress: Option<Instant>,
     outer_focused: Option<bool>,
     probe: Arc<Probe>,
 }

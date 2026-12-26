@@ -289,6 +289,7 @@ impl App {
             }
             pane.record_viewport_anchor();
         }
+        self.note_viewport_local_interaction(pane_id, true, Instant::now());
     }
 
     /// Agent-panel sort toggle: flips the runtime sort between the

@@ -82,6 +82,7 @@ impl Pane {
             }
             return sync_output::FeedOutcome::Held;
         }
+        self.compression_done = false;
         self.begin_paint_if_needed();
         let awaiting = matches!(&self.state, State::Live(live) if live.paint_gate.await_paint());
         let outcome = if awaiting {

@@ -185,7 +185,7 @@ pub(super) fn render(app: &mut App, buffer: &mut Buffer, area: Rect, card_offset
     app.take_control_hit = Rect::default();
     app.notification_hit = Rect::default();
     app.update_toast_hit = Rect::default();
-    let pane = app.pane.notice();
+    let pane = app.pane.notice_with_auto_claim(app.shell.auto_claim_size);
     let offline = match &app.view.link {
         hc_proto::watch::Link::Offline { error, .. } => Some(crate::sidebar::clean(error)),
         hc_proto::watch::Link::Stopped => Some("The inventory connection stopped".into()),

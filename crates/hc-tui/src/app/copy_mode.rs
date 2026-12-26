@@ -126,6 +126,7 @@ impl App {
             .map_or((0, false), |vt| {
                 (vt.content_revision(), vt.alt_screen().unwrap_or(false))
             });
+        self.note_viewport_local_interaction(&pane_id, false, Instant::now());
         self.copy_mode = Some(CopyModeState {
             pane_id,
             content_revision,

@@ -204,6 +204,8 @@ impl App {
             peek.pane.on_view(&self.view);
         }
         self.sync_observers();
+        self.prune_viewport_tracking();
+        self.apply_remote_viewport_anchors();
         self.reconcile_popups();
         self.synthesize_alerts(Instant::now());
         self.share_seen();

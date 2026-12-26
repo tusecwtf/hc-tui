@@ -412,6 +412,12 @@ pub struct FormatterTerminalOptions {
     pub selection: *const Selection,
 }
 
+pub const COMPRESSION_MODE_INCREMENTAL: i32 = 0;
+pub const COMPRESSION_MODE_FULL: i32 = 1;
+pub const COMPRESSION_RESULT_UNSUPPORTED: i32 = 0;
+pub const COMPRESSION_RESULT_PENDING: i32 = 1;
+pub const COMPRESSION_RESULT_COMPLETE: i32 = 2;
+
 unsafe extern "C" {
     pub fn ghostty_color_palette_default(out: *mut Rgb);
     pub fn ghostty_terminal_new(
@@ -423,6 +429,7 @@ unsafe extern "C" {
     pub fn ghostty_terminal_free(t: Terminal);
     pub fn ghostty_terminal_set(t: Terminal, opt: i32, value: *const c_void) -> i32;
     pub fn ghostty_terminal_get(t: Terminal, data: i32, out: *mut c_void) -> i32;
+    pub fn ghostty_terminal_compress(t: Terminal, mode: i32, out_result: *mut i32) -> i32;
     pub fn ghostty_terminal_vt_write(t: Terminal, data: *const u8, len: usize);
     pub fn ghostty_terminal_scroll_viewport(t: Terminal, behavior: ScrollViewport);
     pub fn ghostty_terminal_grid_ref(t: Terminal, point: Point, out: *mut GridRef) -> i32;

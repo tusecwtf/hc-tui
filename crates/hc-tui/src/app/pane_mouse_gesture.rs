@@ -333,6 +333,13 @@ impl App {
                         vt.scroll_delta(delta);
                         changed |= vt.scrollbar() != before;
                         pane.record_viewport_anchor();
+                        if changed {
+                            self.note_viewport_local_interaction(
+                                &hit.pane_id,
+                                true,
+                                std::time::Instant::now(),
+                            );
+                        }
                     }
                 } else if reporting {
                     changed |= self.send_pane_mouse(&hit, mouse);
@@ -378,6 +385,13 @@ impl App {
                         vt.scroll_delta(delta);
                         changed |= vt.scrollbar() != before;
                         pane.record_viewport_anchor();
+                        if changed {
+                            self.note_viewport_local_interaction(
+                                &hit.pane_id,
+                                true,
+                                std::time::Instant::now(),
+                            );
+                        }
                     }
                 }
                 if changed {

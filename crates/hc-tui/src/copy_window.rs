@@ -110,8 +110,12 @@ pub(crate) fn paragraph_motion_target(vt: &Vt, row: u32, direction: i8) -> Optio
     None
 }
 
-/// The reference's `Pane::search_text_window`: one pass over the whole
-/// retained buffer (scrollback plus viewport).
+/// Maximum physical rows scanned per fast-filter chunk during scrollback search.
+const SEARCH_CHUNK_ROWS: usize = 2048;
+
+/// The reference's `Pane::search_text_window`: scans the retained buffer in
+/// bounded chunks via `screen_line_window` (reusing one scratch buffer) and
+/// builds `ScreenTextRow`s only for logical lines that match `query`.
 pub(crate) fn search_text_window(
     vt: &Vt,
     query: &str,
@@ -121,17 +125,53 @@ pub(crate) fn search_text_window(
     previous: Option<PaneTextRange>,
     limit: usize,
 ) -> CopySearchWindow {
-    let Ok(rows) = vt.screen_text_rows_range(0, usize::MAX) else {
+    if query.is_empty() || limit == 0 {
+        return CopySearchWindow::default();
+    }
+    let Ok(total_rows) = vt.total_rows() else {
         return CopySearchWindow::default();
     };
-    RetainedTextBuffer::new_search(rows, 0).search_window(
-        query,
-        case_sensitive,
-        direction,
-        cursor,
-        previous,
-        limit,
-    )
+    let Ok(regex) = regex::RegexBuilder::new(&regex::escape(query))
+        .case_insensitive(!case_sensitive)
+        .build()
+    else {
+        return CopySearchWindow::default();
+    };
+    let mut all_matches = Vec::new();
+    let mut carry_start: Option<usize> = None;
+    let mut carry_text = String::new();
+    let mut row_cursor = 0usize;
+
+    while row_cursor < total_rows {
+        let chunk_end = row_cursor.saturating_add(SEARCH_CHUNK_ROWS).min(total_rows);
+        let Ok(lines) = vt.screen_line_window(row_cursor, chunk_end) else {
+            break;
+        };
+        if lines.is_empty() {
+            break;
+        }
+        for (offset, row) in lines.iter().enumerate() {
+            let abs_row = row_cursor + offset;
+            if carry_start.is_none() {
+                carry_start = Some(abs_row);
+            }
+            carry_text.push_str(&row.text);
+            if row.soft_wrapped && abs_row + 1 < total_rows {
+                continue;
+            }
+            let line_start = carry_start.take().unwrap_or(abs_row);
+            let line_end = abs_row + 1;
+            let hit = regex.is_match(carry_text.trim_end());
+            carry_text.clear();
+            if hit && let Ok(rows) = vt.screen_text_rows_range(line_start, line_end) {
+                let frag = RetainedTextBuffer::new_search(rows, line_start as u32);
+                all_matches.extend(frag.collect_matches(query, case_sensitive));
+            }
+        }
+        row_cursor += lines.len();
+    }
+
+    crate::copy_buffer::select_search_window(all_matches, direction, cursor, previous, limit)
 }
 
 #[cfg(test)]
@@ -221,5 +261,39 @@ mod tests {
             .word_motion(0, 0, WordMotion::NextBigEnd)
             .expect("next big end");
         assert_eq!(end, PaneTextPoint { row: 0, col: 6 });
+    }
+
+    #[test]
+    fn chunked_search_matches_across_soft_wraps_on_large_buffer() {
+        let mut vt = Vt::new(10, 24, 1_000_000);
+        for i in 0..2200 {
+            if i == 2047 {
+                // Soft-wrap target spanning the 2048-row chunk boundary.
+                vt.feed(b"12345NEEDLE_HIT\r\n");
+            } else {
+                vt.feed(format!("row-{i:04}\r\n").as_bytes());
+            }
+        }
+        let chunked = search_text_window(
+            &vt,
+            "NEEDLE_HIT",
+            true,
+            CopySearchDirection::Forward,
+            PaneTextPoint { row: 0, col: 0 },
+            None,
+            16,
+        );
+        let full_rows = vt.screen_text_rows_range(0, usize::MAX).unwrap();
+        let full = RetainedTextBuffer::new_search(full_rows, 0).search_window(
+            "NEEDLE_HIT",
+            true,
+            CopySearchDirection::Forward,
+            PaneTextPoint { row: 0, col: 0 },
+            None,
+            16,
+        );
+        assert_eq!(chunked.total, 1);
+        assert_eq!(chunked.matches, full.matches);
+        assert_eq!(chunked.current_global, full.current_global);
     }
 }

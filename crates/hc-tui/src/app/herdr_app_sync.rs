@@ -74,6 +74,7 @@ fn spawn_herdr_app_sync_worker(
     mut requests: mpsc::Receiver<SyncWork>,
     synced: Arc<Mutex<SyncedMap>>,
     backoff: Arc<Mutex<BackoffState>>,
+    probe: Arc<Probe>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut client: Option<Client> = None;
@@ -82,6 +83,9 @@ fn spawn_herdr_app_sync_worker(
                 client = open().await.ok();
             }
             let Some(conn) = client.as_ref() else {
+                probe
+                    .herdr_app_sync_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 backoff
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -91,6 +95,9 @@ fn spawn_herdr_app_sync_worker(
             };
             if conn.core().id != work.marker.0 {
                 client = None;
+                probe
+                    .herdr_app_sync_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 backoff
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -109,6 +116,9 @@ fn spawn_herdr_app_sync_worker(
                     if conn.is_closed() {
                         client = None;
                     }
+                    probe
+                        .herdr_app_sync_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     backoff
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -153,6 +163,7 @@ impl App {
             rx,
             Arc::clone(&self.herdr_app_synced),
             Arc::clone(&self.herdr_app_backoff),
+            Arc::clone(&self.probe),
         ));
     }
 

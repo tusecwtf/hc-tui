@@ -21,53 +21,82 @@ pub(super) struct SeenResult {
     pub result: Result<(), String>,
 }
 
-/// The write worker: one cached client (reopened after any failure or
-/// wire death), a 15s cap per write like the layout store. The returned
-/// handle is the app's to abort — dropping it must never leak the
-/// worker's `Client` clone.
+/// Idle timeout before a per-machine `seen` lane exits and releases its
+/// cached `Client` clone.
+const LANE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The write worker: independent per-machine lanes so a slow remote host
+/// never head-of-line blocks local or healthy-remote `herdr.seen` writes.
+/// Each lane keeps its cached `Client` until `Client::is_closed()` or 60s
+/// of idleness; aborting the returned handle drops the `JoinSet` cleanly.
 fn spawn_seen_worker(
     open: OpenRpc,
     mut requests: mpsc::Receiver<SeenWrite>,
     results: mpsc::Sender<SeenResult>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut client = None;
+        let mut lanes: std::collections::HashMap<Option<String>, mpsc::UnboundedSender<SeenWrite>> =
+            std::collections::HashMap::new();
+        let mut tasks = tokio::task::JoinSet::new();
         while let Some(request) = requests.recv().await {
-            if client.as_ref().is_none_or(Client::is_closed) {
-                client = open().await.ok();
-            }
-            let outcome = match &client {
-                None => Err("core unavailable".to_owned()),
-                Some(client) => tokio::time::timeout(
-                    std::time::Duration::from_secs(15),
-                    client.call(
-                        "terminal.label",
-                        Some(json!({
-                            "terminal": request.terminal,
-                            "labels": {"herdr.seen": request.turn.to_string()},
-                        })),
-                    ),
-                )
-                .await
-                .map_err(|_| "label write timed out".to_owned())
-                .and_then(|result| result.map(|_| ()).map_err(|e| e.to_string())),
-            };
-            if outcome.is_err() {
-                client = None;
-            }
-            if results
-                .send(SeenResult {
-                    terminal: request.terminal,
-                    turn: request.turn,
-                    result: outcome,
-                })
-                .await
-                .is_err()
-            {
-                break;
-            }
+            while tasks.try_join_next().is_some() {}
+            lanes.retain(|_, tx| !tx.is_closed());
+            let machine = crate::project::machine_of(&request.terminal).map(str::to_owned);
+            let lane = lanes.entry(machine).or_insert_with(|| {
+                let (tx, rx) = mpsc::unbounded_channel();
+                tasks.spawn(run_seen_lane(open.clone(), rx, results.clone()));
+                tx
+            });
+            let _ = lane.send(request);
         }
     })
+}
+
+async fn run_seen_lane(
+    open: OpenRpc,
+    mut requests: mpsc::UnboundedReceiver<SeenWrite>,
+    results: mpsc::Sender<SeenResult>,
+) {
+    let mut client: Option<Client> = None;
+    loop {
+        let Ok(Some(request)) = tokio::time::timeout(LANE_IDLE_TIMEOUT, requests.recv()).await
+        else {
+            break;
+        };
+        if client.as_ref().is_none_or(Client::is_closed) {
+            client = open().await.ok();
+        }
+        let outcome = match &client {
+            None => Err("core unavailable".to_owned()),
+            Some(conn) => tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                conn.call(
+                    "terminal.label",
+                    Some(json!({
+                        "terminal": request.terminal,
+                        "labels": {"herdr.seen": request.turn.to_string()},
+                    })),
+                ),
+            )
+            .await
+            .map_err(|_| "label write timed out".to_owned())
+            .and_then(|result| result.map(|_| ()).map_err(|e| e.to_string())),
+        };
+        if outcome.is_err() && client.as_ref().is_some_and(Client::is_closed) {
+            client = None;
+        }
+        if results
+            .send(SeenResult {
+                terminal: request.terminal,
+                turn: request.turn,
+                result: outcome,
+            })
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
 }
 
 impl App {
@@ -167,6 +196,9 @@ impl Drop for App {
             task.abort();
         }
         if let Some(task) = self.herdr_app_sync_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.viewport_sync_task.take() {
             task.abort();
         }
         if let Some(task) = self.image_read_task.take() {

@@ -79,6 +79,7 @@ impl Vt {
         let end_row_exclusive = end_row_exclusive.min(total_rows).max(start_row);
         let (cols, _) = self.size()?;
         let mut rows = Vec::with_capacity(end_row_exclusive.saturating_sub(start_row));
+        let mut scratch: Vec<u32> = Vec::with_capacity(16);
         for y in start_row..end_row_exclusive {
             let Some(y) = u32::try_from(y).ok() else {
                 break;
@@ -90,7 +91,7 @@ impl Vt {
                 grid_ref.x = x;
                 cells.push(ScreenTextCell {
                     wide: grid_ref_wide(&grid_ref)?,
-                    graphemes: grid_ref_graphemes(&grid_ref)?,
+                    graphemes: grid_ref_graphemes(&grid_ref, &mut scratch)?,
                 });
             }
             rows.push(ScreenTextRow {
@@ -118,27 +119,51 @@ impl Vt {
     }
 }
 
-fn grid_ref_graphemes(grid_ref: &ffi::GridRef) -> Result<Vec<u32>, Error> {
+fn grid_ref_graphemes(grid_ref: &ffi::GridRef, scratch: &mut Vec<u32>) -> Result<Vec<u32>, Error> {
     let mut required = 0usize;
-    let result =
-        unsafe { ffi::ghostty_grid_ref_graphemes(grid_ref, ptr::null_mut(), 0, &mut required) };
-    if result != ffi::OUT_OF_SPACE {
-        ok(result)?;
+    if !scratch.is_empty() {
+        let rc = unsafe {
+            ffi::ghostty_grid_ref_graphemes(
+                grid_ref,
+                scratch.as_mut_ptr(),
+                scratch.len(),
+                &mut required,
+            )
+        };
+        if rc == ffi::SUCCESS {
+            return if required == 0 {
+                Ok(Vec::new())
+            } else {
+                Ok(scratch[..required].to_vec())
+            };
+        }
+        if rc != ffi::OUT_OF_SPACE {
+            ok(rc)?;
+        }
+    } else {
+        let result =
+            unsafe { ffi::ghostty_grid_ref_graphemes(grid_ref, ptr::null_mut(), 0, &mut required) };
+        if result != ffi::OUT_OF_SPACE {
+            ok(result)?;
+        }
+        if required == 0 {
+            return Ok(Vec::new());
+        }
     }
-    let mut buffer = vec![0u32; required];
-    if required == 0 {
-        return Ok(buffer);
-    }
+    scratch.resize(required, 0);
     unsafe {
         ok(ffi::ghostty_grid_ref_graphemes(
             grid_ref,
-            buffer.as_mut_ptr(),
-            buffer.len(),
+            scratch.as_mut_ptr(),
+            scratch.len(),
             &mut required,
         ))?;
     }
-    buffer.truncate(required);
-    Ok(buffer)
+    Ok(if required == 0 {
+        Vec::new()
+    } else {
+        scratch[..required].to_vec()
+    })
 }
 
 fn grid_ref_wide(grid_ref: &ffi::GridRef) -> Result<Wide, Error> {

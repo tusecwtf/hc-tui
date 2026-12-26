@@ -7,7 +7,8 @@ impl App {
     /// `true` only when the shown segments or separator actually
     /// changed — an unchanged `%H:%M` minute must not dirty the frame.
     pub(super) fn update_tab_status(&mut self, now: Instant) -> bool {
-        let mut timed = false;
+        let mut timed_seconds = false;
+        let mut timed_minutes = false;
         let hostname =
             super::hostname::for_endpoint(&self.view, &self.projection.active_endpoint_id)
                 .unwrap_or("");
@@ -23,7 +24,11 @@ impl App {
                     }
                     TabBarRightEntryConfig::Hostname => sanitize_status_text(hostname)?,
                     TabBarRightEntryConfig::Datetime { format } => {
-                        timed = true;
+                        if format_needs_second_ticks(format) {
+                            timed_seconds = true;
+                        } else {
+                            timed_minutes = true;
+                        }
                         let format =
                             crate::config::tab_bar::parse_tab_bar_datetime_format(format).ok()?;
                         sanitize_status_text(&local_datetime()?.format(&format).ok()?)?
@@ -59,9 +64,49 @@ impl App {
                 }
             }
         }
-        self.next_tab_status = timed.then(|| now + std::time::Duration::from_secs(1));
+        self.next_tab_status = if timed_seconds {
+            Some(now + std::time::Duration::from_secs(1))
+        } else if timed_minutes {
+            let secs = local_datetime()
+                .map(|dt| (60 - u64::from(dt.second())).clamp(1, 60))
+                .unwrap_or(60);
+            Some(now + std::time::Duration::from_secs(secs))
+        } else {
+            None
+        };
         changed
     }
+}
+
+/// Returns `true` when a strftime datetime format references seconds or
+/// sub-second fields (requiring 1s wake ticks instead of minute alignment).
+pub(super) fn format_needs_second_ticks(format: &str) -> bool {
+    let bytes = format.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'%' {
+                i += 1;
+                continue;
+            }
+            // Skip optional flags/width/precision prefixes (e.g. `%.f`, `%3f`, `%-S`).
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit() || matches!(bytes[i], b'-' | b'_' | b'0' | b'.'))
+            {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'S' | b'T' | b'X' | b's' | b'r' | b'c' | b'f')
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -146,4 +191,21 @@ fn is_unicode_format_control(character: char) -> bool {
             | '\u{e0001}'
             | '\u{e0020}'..='\u{e007f}'
     )
+}
+
+#[cfg(test)]
+mod tick_tests {
+    use super::format_needs_second_ticks;
+
+    #[test]
+    fn datetime_tick_interval_detects_second_specifiers() {
+        assert!(!format_needs_second_ticks("%H:%M"));
+        assert!(!format_needs_second_ticks("%Y-%m-%d %H:%M"));
+        assert!(!format_needs_second_ticks("%%S %H:%M"));
+        assert!(format_needs_second_ticks("%H:%M:%S"));
+        assert!(format_needs_second_ticks("%T"));
+        assert!(format_needs_second_ticks("%s"));
+        assert!(format_needs_second_ticks("%H:%M:%3f"));
+        assert!(format_needs_second_ticks("%.f"));
+    }
 }

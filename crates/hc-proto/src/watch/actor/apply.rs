@@ -9,70 +9,127 @@ use super::Actor;
 use crate::client::Client;
 use crate::events::ServerNotification;
 use crate::inventory::Effect;
-use crate::subscribe::SubscribeError;
+use crate::subscribe::{SubscribeError, Subscription};
 use crate::watch::{DocKey, Link, SubAttempt};
 use std::sync::Arc;
 use tokio::task::JoinError;
 
+/// Maximum consecutive buffered events folded into one `publish()` call.
+const EVENT_COALESCE_LIMIT: usize = 64;
+
 impl Actor {
+    /// Applies a single event notification and returns whether the caller
+    /// should stop coalescing and flush immediately (`resync`, `malformed`,
+    /// or a torn connected-remote removal waiting on `machine.list`).
+    fn apply_event(&mut self, event: crate::events::EventParams) -> (bool, bool) {
+        // A stale or duplicate `seq` is a no-op for `apply` —
+        // skip the copy-on-write clone entirely.
+        let effect = if event.seq <= self.inventory.seq() {
+            Effect::default()
+        } else {
+            Arc::make_mut(&mut self.inventory).apply(&event)
+        };
+        if effect.resync || effect.malformed {
+            self.kill_sub("event stream requires resync");
+            return (true, true);
+        }
+        for doc in &effect.docs {
+            let wanted = self.params.documents.contains(&doc.name)
+                || (doc.machine.is_none() && self.params.core_documents.contains(&doc.name));
+            if wanted {
+                self.request_doc(DocKey {
+                    machine: doc.machine.clone(),
+                    name: doc.name.clone(),
+                });
+            }
+        }
+        // A machine has no event of its own; membership changes
+        // are the closest signal a machine list changed. When an
+        // event removes the last terminals of a connected remote
+        // machine, wait for the immediate `machine.list` refresh
+        // before publishing so downstream caches never see a torn
+        // `(remote terminals gone, machine still "connected")` state.
+        if !effect.created.is_empty() || !effect.removed.is_empty() {
+            self.machines_pending = true;
+        }
+        let emptied_connected_remote = self.client.is_some()
+            && self.machines_enabled
+            && effect
+                .removed
+                .iter()
+                .filter_map(|addr| addr.split_once('/').map(|(m, _)| m))
+                .any(|m| {
+                    self.machines
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|mv| mv.name == m && mv.state == "connected")
+                        && !self
+                            .inventory
+                            .terminals()
+                            .keys()
+                            .any(|k| k.split_once('/').is_some_and(|(km, _)| km == m))
+                });
+        if emptied_connected_remote {
+            self.publish_on_machines = true;
+            return (true, false);
+        }
+        (false, true)
+    }
+
     /// A subscription wire message: apply it through the reviewed
     /// reducer and translate its effects into refreshes. `resync` means
     /// the stream can no longer be trusted — a fresh subscription
-    /// replaces it.
+    /// replaces it. Already-buffered event bursts coalesce (up to 64)
+    /// into a single `publish()`.
     pub(super) fn notification(&mut self, note: Result<ServerNotification, SubscribeError>) {
         match note {
-            Ok(ServerNotification::Event(event)) => {
-                // A stale or duplicate `seq` is a no-op for `apply` —
-                // skip the copy-on-write clone entirely.
-                let effect = if event.seq <= self.inventory.seq() {
-                    Effect::default()
-                } else {
-                    Arc::make_mut(&mut self.inventory).apply(&event)
-                };
-                if effect.resync || effect.malformed {
-                    self.kill_sub("event stream requires resync");
-                }
-                for doc in &effect.docs {
-                    let wanted = self.params.documents.contains(&doc.name)
-                        || (doc.machine.is_none()
-                            && self.params.core_documents.contains(&doc.name));
-                    if wanted {
-                        self.request_doc(DocKey {
-                            machine: doc.machine.clone(),
-                            name: doc.name.clone(),
-                        });
+            Ok(ServerNotification::Event(first)) => {
+                let (stop, mut should_publish) = self.apply_event(first);
+                if !stop {
+                    for _ in 1..EVENT_COALESCE_LIMIT {
+                        let Some(next) = self.sub_conn.as_mut().and_then(Subscription::try_recv)
+                        else {
+                            break;
+                        };
+                        match next {
+                            Ok(ServerNotification::Event(event)) => {
+                                let (ev_stop, ev_pub) = self.apply_event(event);
+                                should_publish &= ev_pub;
+                                if ev_stop {
+                                    break;
+                                }
+                            }
+                            Ok(ServerNotification::Heartbeat(heartbeat)) => {
+                                let effect = if heartbeat.seq > self.inventory.seq()
+                                    && !self.inventory.filtered()
+                                {
+                                    Arc::make_mut(&mut self.inventory).heartbeat(&heartbeat)
+                                } else {
+                                    Effect::default()
+                                };
+                                if effect.resync {
+                                    self.kill_sub("heartbeat beyond the observed stream");
+                                    should_publish = true;
+                                    break;
+                                }
+                                self.machines_pending = true;
+                            }
+                            Ok(ServerNotification::Missed(missed)) => {
+                                Arc::make_mut(&mut self.inventory).missed(&missed);
+                                self.refresh_docs();
+                                self.machines_pending = true;
+                                should_publish = true;
+                            }
+                            Err(e) => {
+                                self.kill_sub(&e.to_string());
+                                should_publish = true;
+                                break;
+                            }
+                        }
                     }
                 }
-                // A machine has no event of its own; membership changes
-                // are the closest signal a machine list changed. When an
-                // event removes the last terminals of a connected remote
-                // machine, wait for the immediate `machine.list` refresh
-                // before publishing so downstream caches never see a torn
-                // `(remote terminals gone, machine still "connected")` state.
-                if !effect.created.is_empty() || !effect.removed.is_empty() {
-                    self.machines_pending = true;
-                }
-                let emptied_connected_remote = self.client.is_some()
-                    && self.machines_enabled
-                    && effect
-                        .removed
-                        .iter()
-                        .filter_map(|addr| addr.split_once('/').map(|(m, _)| m))
-                        .any(|m| {
-                            self.machines
-                                .as_deref()
-                                .unwrap_or_default()
-                                .iter()
-                                .any(|mv| mv.name == m && mv.state == "connected")
-                                && !self
-                                    .inventory
-                                    .terminals()
-                                    .keys()
-                                    .any(|k| k.split_once('/').is_some_and(|(km, _)| km == m))
-                        });
-                if emptied_connected_remote {
-                    self.publish_on_machines = true;
-                } else {
+                if should_publish {
                     self.publish();
                 }
             }

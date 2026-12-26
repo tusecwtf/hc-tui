@@ -64,12 +64,18 @@ impl Sources {
             },
             "panes": {
                 "by_role": named(&PANE_ROLE_NAMES, &probe.panes),
+                "cached_panes": probe.cached_panes.load(Relaxed),
+                "vt_compress_steps": probe.vt_compress_steps.load(Relaxed),
                 "attach_calls_in_flight": gauges.calls_in_flight,
                 "channels": {
                     "live": gauges.channels_live,
                     "held": gauges.channels_held,
                     "dead": gauges.channels_dead,
                 },
+            },
+            "workers": {
+                "herdr_app_sync_errors": probe.herdr_app_sync_errors.load(Relaxed),
+                "viewport_sync_errors": probe.viewport_sync_errors.load(Relaxed),
             },
             "endpoints": [{"index": 0, "transport": self.transport}],
             "connections": [

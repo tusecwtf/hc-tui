@@ -121,6 +121,36 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         }
     }
 
+    /// Reads one complete plain-mode line already buffered in memory without
+    /// awaiting the underlying stream. Returns `Ok(None)` when no full line is
+    /// buffered yet.
+    pub fn try_read_line(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        let buffered = self.buffered();
+        let Some(rel) = buffered[self.scanned..].iter().position(|b| *b == b'\n') else {
+            if buffered.len() > self.max_line {
+                return Err(FormatError::OversizedLine {
+                    limit: self.max_line,
+                }
+                .into());
+            }
+            self.scanned = buffered.len();
+            return Ok(None);
+        };
+        let at = self.scanned + rel;
+        if at > self.max_line {
+            return Err(FormatError::OversizedLine {
+                limit: self.max_line,
+            }
+            .into());
+        }
+        let mut line = buffered[..at].to_vec();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        self.consume(at + 1);
+        Ok(Some(line))
+    }
+
     /// Reads one plain-mode line, without its newline. `Ok(None)` is a clean
     /// end of stream between messages; an end inside a line is
     /// [`Error::Truncated`]. Lines longer than the configured limit

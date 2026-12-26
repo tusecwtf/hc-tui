@@ -120,6 +120,10 @@ pub struct UiConfig {
     /// startup, tab/pane switches, window focus gain, local layout resizes, and
     /// pane clicks (without fighting incoming foreign resizes). Default: false.
     pub auto_claim_size: bool,
+    /// hc-tui only: sync width-independent scrollback viewport anchors across
+    /// clients via the `hc-tui-viewport` document (passive, never claims PTY
+    /// size). Default: true.
+    pub viewport_sync: bool,
     /// Expanded sidebar row composition.
     pub sidebar: SidebarConfig,
     /// Accent color for highlights, borders, and navigation UI.
@@ -173,6 +177,7 @@ impl Default for UiConfig {
             file_link_action: FileLinkAction::Preview,
             file_link_opener: Vec::new(),
             auto_claim_size: false,
+            viewport_sync: true,
             sidebar: SidebarConfig::default(),
             accent: "cyan".into(),
         }

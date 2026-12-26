@@ -190,6 +190,7 @@ impl RetainedTextBuffer {
         Self { lines, atoms }
     }
 
+    #[cfg(test)]
     pub(crate) fn search_window(
         &self,
         query: &str,
@@ -287,6 +288,44 @@ impl RetainedTextBuffer {
             current_global: Some(target),
             total,
         }
+    }
+
+    /// Collects every literal match in this buffer fragment for chunked
+    /// whole-buffer search.
+    pub(crate) fn collect_matches(&self, query: &str, case_sensitive: bool) -> Vec<PaneTextRange> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let Ok(regex) = regex::RegexBuilder::new(&regex::escape(query))
+            .case_insensitive(!case_sensitive)
+            .build()
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in &self.lines {
+            for found in regex.find_iter(&line.text) {
+                let Some(start_index) = line
+                    .spans
+                    .binary_search_by_key(&found.start(), |span| span.byte_start)
+                    .ok()
+                else {
+                    continue;
+                };
+                let Some(end_index) = line
+                    .spans
+                    .binary_search_by_key(&found.end(), |span| span.byte_end)
+                    .ok()
+                else {
+                    continue;
+                };
+                out.push(PaneTextRange {
+                    start: line.spans[start_index].start,
+                    end: line.spans[end_index].end,
+                });
+            }
+        }
+        out
     }
 
     pub(crate) fn word_motion(
@@ -465,6 +504,51 @@ impl RetainedTextBuffer {
             .rev()
             .find(|atom| atom.point.is_some())
             .is_some_and(|atom| atom.point == Some(point))
+    }
+}
+
+/// Builds a bounded [`CopySearchWindow`] from pre-collected ordered matches.
+pub(crate) fn select_search_window(
+    all_matches: Vec<PaneTextRange>,
+    direction: CopySearchDirection,
+    cursor: PaneTextPoint,
+    previous: Option<PaneTextRange>,
+    limit: usize,
+) -> CopySearchWindow {
+    let total = all_matches.len();
+    if total == 0 || limit == 0 {
+        return CopySearchWindow::default();
+    }
+    let origin = match direction {
+        CopySearchDirection::Forward => previous.map_or(cursor, |range| range.end),
+        CopySearchDirection::Backward => previous.map_or(cursor, |range| range.start),
+    };
+    let mut target = None;
+    for (idx, text_match) in all_matches.iter().enumerate() {
+        match direction {
+            CopySearchDirection::Forward if target.is_none() && text_match.start > origin => {
+                target = Some(idx);
+            }
+            CopySearchDirection::Backward if text_match.end < origin => {
+                target = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    let target = target.unwrap_or(match direction {
+        CopySearchDirection::Forward => 0,
+        CopySearchDirection::Backward => total - 1,
+    });
+    let retained = limit.min(total);
+    let start = target
+        .saturating_sub(retained / 2)
+        .min(total.saturating_sub(retained));
+    let end = start.saturating_add(retained);
+    CopySearchWindow {
+        matches: all_matches[start..end].to_vec(),
+        current: Some(target - start),
+        current_global: Some(target),
+        total,
     }
 }
 

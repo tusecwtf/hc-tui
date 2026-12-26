@@ -273,20 +273,23 @@ impl App {
                 }
                 ToastDelivery::Herdr => {}
                 ToastDelivery::Terminal | ToastDelivery::System if !suppress_external => {
-                    // `System` falls back to the terminal OSC path — hc-tui
-                    // has no desktop notification surface (docs/parity.md).
                     let message = format!(
                         "{}: {}",
                         pending.event.title,
                         pending.event.body.as_deref().unwrap_or_default()
                     );
                     let (title, body) = crate::terminal_notify::split_message(&message);
-                    if let Some(bytes) = crate::terminal_notify::notification_bytes(
-                        self.notify_backend,
-                        self.in_tmux,
-                        title,
-                        body.filter(|body| !body.is_empty()),
-                    ) {
+                    let body = body.filter(|body| !body.is_empty());
+                    let handled_native = self.shell.toast_delivery == ToastDelivery::System
+                        && crate::terminal_notify::dispatch_system_notification(title, body);
+                    if !handled_native
+                        && let Some(bytes) = crate::terminal_notify::notification_bytes(
+                            self.notify_backend,
+                            self.in_tmux,
+                            title,
+                            body,
+                        )
+                    {
                         let _ = (self.host_control)(&bytes);
                     }
                 }

@@ -65,6 +65,8 @@ pub(super) async fn read_file(
 /// How long a failed home lookup is trusted before the next try: an
 /// offline machine must not cost an exec deadline on every cycle.
 pub(super) const HOME_RETRY: Duration = Duration::from_secs(30);
+/// How long a failed `ps` exec (e.g. non-POSIX remote host) backs off.
+pub(super) const PS_FAIL_BACKOFF: Duration = Duration::from_secs(300);
 
 /// One machine's home lookup: a found home lasts for the connection,
 /// a failure only until its retry time.
@@ -73,16 +75,28 @@ enum Home {
     FailedAt(Instant),
 }
 
-/// Home directories per machine, cleared when the connection is
-/// reopened. A pure value so the retry rule is testable without a client.
+/// Home directories per machine, cleared when the connection moves to a
+/// different core. A pure value so the retry rule is testable without a client.
 #[derive(Default)]
 pub(super) struct HomeCache {
+    core_id: Option<String>,
     homes: BTreeMap<Option<String>, Home>,
 }
 
 impl HomeCache {
+    #[cfg(test)]
     pub(super) fn clear(&mut self) {
+        self.core_id = None;
         self.homes.clear();
+    }
+
+    pub(super) fn bind_core(&mut self, core_id: Option<&str>) {
+        if let Some(id) = core_id
+            && self.core_id.as_deref() != Some(id)
+        {
+            self.homes.clear();
+            self.core_id = Some(id.to_owned());
+        }
     }
 
     /// Whether the machine must be probed now: never looked up, or the

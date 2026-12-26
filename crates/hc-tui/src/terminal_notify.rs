@@ -113,13 +113,16 @@ fn wrap_tmux_passthrough(sequence: &[u8]) -> Vec<u8> {
 }
 
 const BELL_CHUNK: [u8; 64] = [b'\x07'; 64];
+/// Maximum BEL bytes emitted in a single drain so a bell flood cannot stall
+/// the outer terminal.
+pub const MAX_BELL_BURST: u64 = 8;
 
-/// The reference `write_terminal_bells`: BEL bytes in 64-byte chunks.
-/// Returns the bytes for the caller's sink (u64 count — pane BEL counts
-/// can exceed u16 under a flood).
+/// The reference `write_terminal_bells`: BEL bytes capped to
+/// [`MAX_BELL_BURST`] per drain so flooding apps cannot wedge the host.
 pub fn terminal_bells(count: u64) -> Vec<u8> {
-    let full_chunks = usize::try_from(count / BELL_CHUNK.len() as u64).unwrap_or(usize::MAX);
-    let remainder = usize::try_from(count % BELL_CHUNK.len() as u64).unwrap_or(BELL_CHUNK.len());
+    let capped = count.min(MAX_BELL_BURST);
+    let full_chunks = usize::try_from(capped / BELL_CHUNK.len() as u64).unwrap_or(usize::MAX);
+    let remainder = usize::try_from(capped % BELL_CHUNK.len() as u64).unwrap_or(BELL_CHUNK.len());
     let mut bytes = Vec::with_capacity(
         full_chunks
             .saturating_mul(BELL_CHUNK.len())
@@ -130,6 +133,64 @@ pub fn terminal_bells(count: u64) -> Vec<u8> {
     }
     bytes.extend_from_slice(&BELL_CHUNK[..remainder.min(BELL_CHUNK.len())]);
     bytes
+}
+
+/// Attempts to dispatch a native desktop notification without blocking the
+/// event loop. Returns `false` inside tests, over SSH (so remote sessions
+/// keep using OSC 9/99), or when no native notifier is available.
+pub fn dispatch_system_notification(title: &str, body: Option<&str>) -> bool {
+    if cfg!(test)
+        || std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_TTY").is_some()
+    {
+        return false;
+    }
+    let title = sanitize_text(title);
+    let body = body.map(sanitize_text).filter(|b| !b.is_empty());
+    spawn_native_notification(&title, body.as_deref())
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_native_notification(title: &str, body: Option<&str>) -> bool {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("notify-send");
+    cmd.arg("--app-name=hc-tui").arg("--").arg(title);
+    if let Some(body) = body {
+        cmd.arg(body);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_native_notification(title: &str, body: Option<&str>) -> bool {
+    use std::process::{Command, Stdio};
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = match body {
+        Some(body) => format!(
+            "display notification \"{}\" with title \"{}\"",
+            esc(body),
+            esc(title)
+        ),
+        None => format!("display notification \"\" with title \"{}\"", esc(title)),
+    };
+    Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn spawn_native_notification(_title: &str, _body: Option<&str>) -> bool {
+    // Fall back to OSC 9/99 on Windows so we never flash a console window.
+    false
 }
 
 #[cfg(test)]
@@ -174,8 +235,10 @@ mod tests {
     }
 
     #[test]
-    fn bells_write_the_exact_count() {
-        assert_eq!(terminal_bells(130), vec![b'\x07'; 130]);
+    fn bells_are_capped_per_drain() {
+        assert_eq!(terminal_bells(3), vec![b'\x07'; 3]);
+        assert_eq!(terminal_bells(8), vec![b'\x07'; 8]);
+        assert_eq!(terminal_bells(130), vec![b'\x07'; MAX_BELL_BURST as usize]);
         assert!(terminal_bells(0).is_empty());
     }
 }

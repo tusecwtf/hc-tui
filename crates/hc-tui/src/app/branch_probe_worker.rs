@@ -14,9 +14,14 @@ use std::collections::{BTreeSet, HashMap};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+/// Idle timeout before a per-machine branch probe lane exits and releases
+/// its cached `Client` clone.
+const LANE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The dispatcher: routes each queued ask to its machine's lane, starting
-/// the lane on its first ask. Aborting it drops the lanes' `JoinSet`,
-/// which aborts every lane, hung calls included.
+/// the lane on its first ask and pruning idle/closed lanes cleanly.
+/// Aborting it drops the lanes' `JoinSet`, which aborts every lane, hung
+/// calls included.
 pub(super) fn spawn_worker(
     open: OpenRpc,
     mut requests: mpsc::Receiver<Vec<Ask>>,
@@ -26,6 +31,8 @@ pub(super) fn spawn_worker(
         let mut lanes: HashMap<Option<String>, mpsc::UnboundedSender<Ask>> = HashMap::new();
         let mut tasks = JoinSet::new();
         while let Some(asks) = requests.recv().await {
+            while tasks.try_join_next().is_some() {}
+            lanes.retain(|_, tx| !tx.is_closed());
             for ask in asks {
                 let lane = lanes.entry(ask.machine.clone()).or_insert_with(|| {
                     // Unbounded so a hung lane never blocks the dispatcher;
@@ -34,10 +41,7 @@ pub(super) fn spawn_worker(
                     tasks.spawn(run_lane(open.clone(), rx, results.clone()));
                     tx
                 });
-                if lane.send(ask).is_err() {
-                    // The lane ended: the app stopped taking replies.
-                    return;
-                }
+                let _ = lane.send(ask);
             }
         }
     })
@@ -45,7 +49,7 @@ pub(super) fn spawn_worker(
 
 /// One machine's asks, one at a time: queued asks merge and dedupe, the
 /// first opens the shared opener, one cached client afterwards, reopened
-/// on death with a fresh refusal memory.
+/// on death with a fresh refusal memory; exits after 60s idle.
 async fn run_lane(
     open: OpenRpc,
     mut asks: mpsc::UnboundedReceiver<Ask>,
@@ -53,7 +57,10 @@ async fn run_lane(
 ) {
     let mut client: Option<Client> = None;
     let mut refused = false;
-    while let Some(first) = asks.recv().await {
+    loop {
+        let Ok(Some(first)) = tokio::time::timeout(LANE_IDLE_TIMEOUT, asks.recv()).await else {
+            break;
+        };
         let mut batch = BTreeSet::from([first]);
         while let Ok(more) = asks.try_recv() {
             batch.insert(more);
