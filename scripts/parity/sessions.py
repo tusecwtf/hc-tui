@@ -121,6 +121,29 @@ def pin_one_shot_popup(env):
     path.write_text('\n'.join(lines) + '\n')
 
 
+def pin_auto_claim_size(env):
+    """Pin single-user PTY sizing in the candidate's private config.
+
+    hc-tui defaults to `ui.auto_claim_size = false` for multi-viewer safety;
+    herdr 0.9.5 always claims the focused pane's PTY size on startup, focus,
+    and navigation. herdr reports an unknown key as a config diagnostic, so
+    this goes into the candidate's copy only.
+    """
+    path = Path(env['XDG_CONFIG_HOME']) / 'herdr/config.toml'
+    text = path.read_text()
+    header = re.search(r'(?m)^\s*\[\s*ui\s*\]\s*(?:#.*)?$', text)
+    if header:
+        begin = header.end()
+        following = re.search(r'(?m)^\s*\[', text[begin:])
+        end = begin + following.start() if following else len(text)
+        body = re.sub(r'(?m)^\s*auto_claim_size\s*=.*$', '', text[begin:end])
+        text = text[:begin] + body + '\nauto_claim_size = true\n' + text[end:]
+    else:
+        text += '\n[ui]\nauto_claim_size = true\n'
+    assert tomllib.loads(text)['ui']['auto_claim_size'] is True
+    path.write_text(text)
+
+
 class Owned:
     def __init__(self, binary, original_config, out, kind, cwd=None):
         self.binary = Path(binary).resolve(strict=True)

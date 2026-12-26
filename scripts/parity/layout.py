@@ -8,7 +8,7 @@ from pathlib import Path
 from checks import text, verify_restored
 from fixtures import Program, wait_program
 from pty_host import Pty
-from sessions import Core, Reference
+from sessions import Core, Reference, pin_auto_claim_size
 
 DEFAULT = {'split_vertical':'prefix+v', 'split_horizontal':'prefix+minus',
            'reload_config':'prefix+shift+r', 'settings':'prefix+s', 'help':'prefix+?',
@@ -98,7 +98,9 @@ def run(args,size,binary):
     expected_input={name:b'' for name in ('alpha','beta','gamma')}
     try:
         fixture=out/'fixture';fixture.mkdir()
-        core=Core(args.hc,args.config,out,cwd=fixture);core.start()
+        core=Core(args.hc,args.config,out,cwd=fixture)
+        pin_auto_claim_size(core.env)
+        core.start()
         alpha=Program(core,'alpha')
         terminal=core.rpc('terminal.run',{'argv':alpha.argv,'cwd':str(core.cwd),'labels':{'herdr.space':'work','herdr.tab':'main'},'no_parent':True,'no_notify':True})['address']
         alpha.terminal=terminal;wait_program(core,alpha);programs['core']=[alpha]

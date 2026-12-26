@@ -57,11 +57,14 @@ send. Command text is never printed or executed. The mouse byte fixtures additio
 their recorded neutral mouse modifier/scroll settings on the private copy.
 
 The candidate's private copy additionally pins the audited popup binding to a
-one-shot popup (`persistent = false`): hc-tui's documented choice treats a
+one-shot popup (`persistent = false`) and enables single-user PTY sizing
+(`auto_claim_size = true` under `[ui]`): hc-tui's documented choices treat a
 `type = "popup"` binding that only starts a shell as its per-tab persistent
-float, while the reference always runs a one-shot popup. The key goes into the
-candidate's copy only, because herdr reports an unknown key as a config
-diagnostic (a toast over row 0).
+float and default to passive multi-viewer sizing (`auto_claim_size = false`),
+while herdr always runs a one-shot popup and claims focused pane size. Both
+keys go into the candidate's copy only, because herdr reports an unknown key
+as a config diagnostic (a toast over row 0). `ownership.py` leaves the default
+`auto_claim_size = false` in place to verify passive recovery.
 
 Screen checkpoints include prefix/help/filtering, navigation, switching,
 sidebar dragging/collapse, live cursor/mouse modes, status transitions,

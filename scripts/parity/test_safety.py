@@ -31,6 +31,24 @@ class ConfigSafety(unittest.TestCase):
     def test_unrelated_but_unaudited_command_is_rejected(self):
         self.check_rejected('[[keys.command]]\nkey="ctrl+x"\ncommand="fixture"\n')
 
+    def test_pin_auto_claim_size_sets_candidate_flag_only(self):
+        import tomllib
+        from sessions import pin_auto_claim_size
+        cases = [
+            'onboarding = false\n',
+            '[ui]\nagent_panel_sort = "spaces"\n',
+            '[ui]\nauto_claim_size = false\n[ui.sound]\nenabled = false\n',
+            '[ui]\nauto_claim_size = true\n',
+        ]
+        for contents in cases:
+            with self.subTest(contents=contents), tempfile.TemporaryDirectory(prefix='hctui-pin-') as directory:
+                cfg = Path(directory) / 'herdr/config.toml'
+                cfg.parent.mkdir(parents=True)
+                cfg.write_text(contents)
+                pin_auto_claim_size({'XDG_CONFIG_HOME': directory})
+                parsed = tomllib.loads(cfg.read_text())
+                self.assertIs(parsed['ui']['auto_claim_size'], True)
+
 
 
 class AttachRequestCapture(unittest.TestCase):
@@ -391,7 +409,7 @@ class PopupDepthParity(unittest.TestCase):
                 '............',
                 '............',
             ],
-            overrides={(2, 1): {'wide': 'Head'}, (2, 2): {'text': '', 'wide': 'SpacerTail'}},
+            overrides={(2, 1): {'wide': 'Wide'}, (2, 2): {'text': '', 'wide': 'SpacerTail'}},
         )
         cand_rows = [
             '............',

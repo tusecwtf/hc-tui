@@ -78,7 +78,6 @@ def run(owners, config, compare, size, decoder, out, result):
             owner.ui.send(data)
     def edit(changes):
         parsed = []
-        copies = []
         for owner in owners:
             path = Path(owner.env['XDG_CONFIG_HOME']) / 'herdr/config.toml'
             assert path.is_relative_to(owner.root)
@@ -87,8 +86,14 @@ def run(owners, config, compare, size, decoder, out, result):
             temporary.write_text(contents)
             temporary.replace(path)
             parsed.append(tomllib.loads(contents))
-            copies.append(contents)
-        assert copies[0] == copies[1], 'both clients must reload the same config'
+        assert 'auto_claim_size' not in parsed[0].get('ui', {})
+        assert parsed[1].get('ui', {}).get('auto_claim_size') is True
+        cand_without_pin = {
+            section: ({k: v for k, v in values.items() if k != 'auto_claim_size'}
+                      if section == 'ui' else values)
+            for section, values in parsed[1].items()
+        }
+        assert parsed[0] == cand_without_pin, 'both clients must reload the same config'
         return parsed[0]
     def click(frames, label):
         rows = [(row['y'], ''.join(c['text'] for c in row['cells'])) for row in frames[0]['cells']]

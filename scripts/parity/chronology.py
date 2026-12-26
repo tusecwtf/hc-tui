@@ -10,7 +10,7 @@ from configuration import update
 from fixtures import Program, wait_program
 from layout import binding, chord, grids
 from pty_host import Pty
-from sessions import Core, Reference
+from sessions import Core, Reference, pin_auto_claim_size
 
 NAMES = ('alpha', 'beta', 'gamma')
 
@@ -78,6 +78,7 @@ def run(args, size, binary):
             path = Path(owner.env['XDG_CONFIG_HOME']) / 'herdr/config.toml'
             path.write_text(update(path.read_text(), {'ui': {'agent_panel_sort': 'priority'}}))
             config = tomllib.loads(path.read_text())
+        pin_auto_claim_size(core.env)
         core.start()
         programs['core'] = []
         tabs = []

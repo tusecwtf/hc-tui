@@ -8,7 +8,7 @@ from fixtures import prepare_core, prepare_reference, wait_program
 from pty_host import Pty
 from run import REFERENCE, REPO, detach, checkpoint
 from checks import text
-from sessions import Core, Reference, digest
+from sessions import Core, Reference, digest, pin_auto_claim_size
 from tails import teardown_equivalent
 
 FIXTURES = REPO / 'crates/hc-tui/tests/fixtures'
@@ -49,6 +49,7 @@ def replay(args, fixture, reference=False):
             core.ready()
             programs = prepare_reference(core)
         else:
+            pin_auto_claim_size(core.env)
             core.start()
             programs = prepare_core(core)
         setup = (b'\x1b[?2004h' if expected.get('inner_bracketed_paste') else b'')
