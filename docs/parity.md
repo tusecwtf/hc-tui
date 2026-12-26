@@ -404,7 +404,7 @@ or title are masked. These are documented core-policy differences, not passes.
 | Layout/tab navigation and lock | M3a implements indexed workspace/tab/agent selection, previous/next, directional pane focus/swap, cycle/last pane, zoom/resize and Ctrl+G lock with default/configured bindings. With multiple sidebar endpoints, previous/next workspace and previous/next/focus agent cross every Online machine in sidebar order (the reference's `handle_endpoint_navigation`); indexed workspace selection stays on the active endpoint and tab previous/next stays in the focused workspace. |
 | Reload config binding/menu | M3a.1 rereads local herdr config, rebuilds bindings/theme/chrome and reallocates panes. Invalid sections keep their old values while valid siblings apply; parse/read failures retain the current config. Manual sidebar width and agent sorting survive. |
 | Settings binding/menu | M4 implements the reference overlay: the five sections (theme, indicators, sound, toast, integrations), live theme preview, `write_edit` saves and the same config-reload path as the reload binding. The Integrations section has no `integration.list`/`integration.install` core methods in hc, so it renders the reference's empty state `no integration targets available` and applying it is inert — the reference renders its built-in target list instead, so that one checkpoint differs by the missing core methods (Known differences). |
-| Mutation actions | M3a includes new tabs, both split axes, close tab/pane and rename tab/pane, with matching dialogs. M4s1 adds the right-click context menu (workspace/tab/pane targets, reference items/geometry/highlight), workspace new/rename/close including the mobile `+ new workspace` row, and machine dialogs (add/connect/rename/remove). The machine menu also carries `New workspace`, so a workspace can be created on any connected machine, including an empty one. Scrollback editing/clear (`EditScrollback`/`ClearPane`) and desktop/terminal toast notifications are implemented; custom commands remain covered under Slice 5. |
+| Mutation actions | M3a includes new tabs, both split axes, close tab/pane and rename tab/pane, with matching dialogs. M4s1 adds the right-click context menu (workspace/tab/pane targets, reference items/geometry/highlight), workspace new/rename/close including the mobile `+ new workspace` row, and machine dialogs (add/connect/rename/remove). The machine menu also carries `New workspace`, so a workspace can be created on any connected machine, including an empty one. Scrollback editing/clear (`EditScrollback` in a local zoomed overlay pane or local external opener on `--remote`; `ClearPane` without injecting `Ctrl+L`) and desktop/terminal toast notifications are implemented; custom commands remain covered under Slice 5. |
 | Copy mode/selection/clipboard help entries | M5 implements the binding (`keys.copy_mode`, default `prefix+[`), the copy cursor/mode bar/search prompt visuals, motions, search and visual/linewise selection, plus mouse and popup selection through OSC 52. The help overlay lists the same entries as the reference. |
 | Create/open/remove worktree help entries | Listed for source help fidelity. All three act (issue #129): `new_worktree` (default `prefix+shift+g`) and `open_worktree` through the reference's overlays, `remove_worktree` through the reference's confirmation with herdr-app's safety checks, every git command via `machine.exec`. Read-only Git/worktree presentation remains required. |
 
@@ -578,7 +578,10 @@ Everything else on the compared surfaces still diffs normally.
   user explicitly set `kitty_graphics = true`. Setting `kitty_graphics = false` disables inline images even on capable
   hosts. Everything painted over the pane surface occludes the images behind it — popups, floating panes, menus, modals,
   notices, the mode bar and the copy-mode marks — by cropping each placement at cell boundaries, the same rule as
-  herdr; `U=1` virtual placeholder cells are decoded with orphan `U+10EEEE` cells blanked, leaving per-client history open from the parity plan. It does not set
+  herdr; popup and floating pane terminals render Kitty graphics (matching
+  herdr, while `peek` overlays remain unrendered), and `U=1` virtual placeholder
+  cells are decoded with orphan `U+10EEEE` cells blanked, leaving per-client
+  history open from the parity plan. It does not set
   `TERM_PROGRAM` for panes, which `hc` owns. Without host support or with `kitty_graphics = false`, a pane's VT stores
   no images and answers image queries as unsupported. See [runtime](runtime.md#inline-images-kitty-graphics).
 
@@ -824,21 +827,22 @@ Everything else on the compared surfaces still diffs normally.
   spans, count and highlight cells are identical; only the transport
   differs. Popup selection likewise reads the popup's own VT frame
   instead of a server surface snapshot, producing the same copied text.
-- **No host clipboard read for the copy search prompt.** In the
-  reference, `Ctrl+V`/`Ctrl+Shift+V` inside an open copy search prompt
-  (or a focused overlay query) reads the host clipboard and inserts the
-  text. hc-tui has no clipboard-read surface, so the key is consumed
-  with no insert. Bracketed-paste events do reach the prompt's query
-  through `insert_copy_search_text`, exactly like the reference's Paste
-  arm; the image-paste key is also consumed inside copy mode rather
-  than pasting into the pane.
+- **Host clipboard read for the copy search prompt and modal dialogs.**
+  `Ctrl+V`/`Ctrl+Shift+V` (and `Cmd+V` on macOS) inside copy-mode search,
+  Rename dialogs, Worktree create/open, Navigator search, and Help search reads
+  the host clipboard with bounded timeouts (`wl-paste --no-newline`/`xclip` on
+  Linux, `pbpaste` on macOS, single-flight Win32 `read_text` on Windows) and
+  inserts text directly. Bracketed-paste events continue reaching the prompt
+  through `insert_copy_search_text`; the image-paste key stays consumed inside
+  copy mode rather than pasting into the pane.
 - **`system` delivery uses native notifiers when available.** On local Linux
   (`notify-send`) and macOS (`osascript`) sessions outside tests,
-  `delivery = "system"` dispatches a detached native desktop notification. Over
-  SSH, in tests, on Windows (to avoid flashing a console window), or when no
-  native notifier is available, it falls back to writing the same OSC 9/99
-  sequence as `terminal`. `off` still synthesizes (and suppresses output),
-  `herdr` renders the card/banner.
+  `delivery = "system"` dispatches a detached native desktop notification; in
+  Windows Terminal (`WT_SESSION`), it emits OSC 9. Over SSH, in tests, on other
+  Windows hosts (to avoid flashing a console window), or when no native
+  notifier is available, it falls back to writing the same OSC 9/99 sequence as
+  `terminal`. `off` still synthesizes (and suppresses output), `herdr` renders
+  the card/banner.
 - **`[ui.toast.clipboard]` and extra kinds.** The clipboard toast section
   is implemented: a successful nonempty copy shows the `copied to
   clipboard` card at the configured `position` for the reference's fixed

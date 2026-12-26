@@ -84,8 +84,8 @@ On Linux the clipboard read needs `wl-paste` under Wayland or `xclip` under X11 
 first). PNG, JPEG, GIF, WebP and BMP are recognized, up to the 8 MB `terminal.put` limit. A copied image file counts as
 well: file managers offer `x-special/gnome-copied-files` or `text/uri-list`, and a `text/plain` holding one absolute
 image path resolves the same way a drop does. On Windows, a short-lived helper subprocess reads `PNG`, `image/png`,
-`CF_DIB`/`CF_DIBV5`, or a single Explorer-copied PNG/JPEG/BMP file via `CF_HDROP`, re-encoding to PNG up to the 8 MB
-limit.
+`JFIF`/`image/jpeg`, `CF_DIB`/`CF_DIBV5`, or a single Explorer-copied PNG/JPEG/BMP file via `CF_HDROP`, re-encoding to
+PNG up to the 8 MB limit.
 
 The gesture never fails silently. No image and no image file means the key still reaches the program, with a notice
 saying so. No display, no tool or a hung clipboard owner means the notice tells you why nothing could be read. The key is

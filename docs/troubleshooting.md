@@ -79,11 +79,11 @@ specific core that you manage yourself.
 - **Windows clipboard image paste (`The Windows clipboard could not be read` or `The Windows clipboard read timed out`).**
   On Windows, clipboard images are read by a short-lived helper invocation (`--internal-windows-clipboard-image`) with
   a 2-second deadline so a blocked `GetClipboardData` cannot stall the UI. Supported formats are `PNG`, `image/png`,
-  `CF_DIB`/`CF_DIBV5`, and a single Explorer-copied PNG/JPEG/BMP file via `CF_HDROP`, re-encoded to PNG up to 8 MiB
-  (images over 8192 px per side or 16 MP, and files over 32 MiB, are rejected).
-- **Windows notifications.** Native desktop notifications (`notify-send` on Linux, `osascript` on macOS) are not
-  spawned on Windows to avoid flashing a console window; `[ui.toast] delivery = "system"` falls back to OSC 9/99
-  terminal notifications.
+  `JFIF`/`image/jpeg`, `CF_DIB`/`CF_DIBV5`, and a single Explorer-copied PNG/JPEG/BMP file via `CF_HDROP`, re-encoded
+  to PNG up to 8 MiB (images over 8192 px per side or 16 MP, and files over 32 MiB, are rejected).
+- **Windows notifications.** In Windows Terminal (`WT_SESSION` set and non-empty), `[ui.toast] delivery = "system"`
+  emits OSC 9 notifications. On other Windows hosts, native desktop toast helpers are not spawned to avoid flashing a
+  console window, so `delivery = "system"` falls back to OSC 9/99 terminal notifications.
 - **Shortcuts do nothing and every key goes to the program.** The keyboard lock is on. Press `Ctrl+G` to turn it off.
   The tab bar shows when it's on.
 - **On macOS, `Ctrl+B q` doesn't exit.** Known issue. Automated tests on macOS see hc-tui keep running after this key

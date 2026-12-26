@@ -42,8 +42,10 @@ redundant writes. Other viewers ignore mismatched incarnations and passively
 reposition without claiming PTY size ownership or emitting `RESIZE`. Local
 interaction latches the pane against remote overwrites until the viewer returns
 to live tail and remains idle for 5 seconds (`VIEWPORT_LATCH_IDLE_RELEASE`),
-allowing a newer remote `Pinned` anchor to release the latch. Cross-client
-`workspace_order` synchronization is pending and not yet implemented.
+allowing a newer remote `Pinned` anchor to release the latch. Workspace
+ordering (`workspace_order`) is stored in the `hc-tui` document, updated via
+sidebar drag-and-drop (`Change::MoveWorkspaceBlock`), and merged across remote
+owner documents.
 
 **External focus requests (hc-tui only).** A program in the session can move
 focus by writing a `schema: 1` request with a new, non-empty string `id` to the
@@ -114,12 +116,16 @@ so clients whose clocks differ by more than that can still create one workspace
 each when they act at the same moment.
 
 Closing records a tombstone and prunes the tree in the same CAS write. Focus
-stays in a surviving pane, then moves to the adjacent tab. Close confirmation
-captures membership and core identity; submission checks the current view,
-and the worker reads the terminal and foreign membership again before kill.
-These are separate protocol calls, not an atomic core transaction. Partial
-close or an ambiguous transport failure is reported; mutation requests are
-never automatically replayed on a replacement connection.
+stays in a surviving pane, then moves to the adjacent tab; remote closes
+preserve the remote core's `document.focus` and `document.active` while keeping
+`local_effect.close_next` local. Close confirmation captures membership and core
+identity; submission checks the current view, and the worker reads the terminal
+and foreign membership again before kill. These are separate protocol calls,
+not an atomic core transaction. Partial close or an ambiguous transport failure
+is reported; mutation requests are never automatically replayed on a
+replacement connection. Background operations run on three separate FIFO store
+lanes (`interactive`, `worktree`, and `upload`) so slow git worktree or image
+upload calls cannot head-of-line block interactive layout mutations.
 
 Each client restores the shared `document.focus` once at startup when
 unfocused. It then keeps its own focus, cell dimensions and viewport while
