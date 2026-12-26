@@ -192,8 +192,6 @@ pub(super) struct Live {
     /// for a `herdr-core` replacement paint (`\x18\x1b[!p`) without arming any
     /// idle timer.
     pub(super) expect_core_repaint: bool,
-    /// Arms `Pane::resize_burst` once the current paint/repaint finishes.
-    pub(super) arm_resize_burst_after_paint: bool,
     /// The size currently registered with the core for this viewer wire
     /// (attach request → accepted `RESIZE` sends). Differs from `allocated`
     /// after passive local allocation changes.

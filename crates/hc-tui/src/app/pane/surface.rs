@@ -253,16 +253,6 @@ impl Pane {
             if grid != live.core_grid {
                 live.core_grid = grid;
                 self.vt_grid = grid;
-                if live.spec.role != Role::SizeLease {
-                    if live.paint_gate.await_paint()
-                        || live.repaint.is_some()
-                        || live.expect_core_repaint
-                    {
-                        live.arm_resize_burst_after_paint = true;
-                    } else {
-                        self.resize_burst.arm(Instant::now());
-                    }
-                }
                 if let Some(vt) = &mut self.vt
                     && !live.paint_gate.await_paint()
                     && let Err(e) = Self::resize_vt_preserving_anchor(
@@ -361,7 +351,6 @@ impl Pane {
                 live.paint_gate.wake(),
                 live.repaint.as_ref().and_then(repaint::Repaint::deadline),
                 self.sync_output.wake(),
-                self.resize_burst.wake(),
                 live.resize_echoes.wake(),
                 cfg!(windows)
                     .then(|| self.cursor_settle.deadline())
@@ -392,11 +381,7 @@ impl Pane {
         }
         let released = self.fire_paint_fallback(now);
         let settle_due = cfg!(windows) && self.cursor_settle.deadline().is_some_and(|at| at <= now);
-        released
-            | self.fire_sync_output(now)
-            | self.fire_resize_burst(now)
-            | self.settle_resize_notice(now)
-            | settle_due
+        released | self.fire_sync_output(now) | self.settle_resize_notice(now) | settle_due
     }
 
     /// The retained screen, if any — the draw layer clips/pads it.

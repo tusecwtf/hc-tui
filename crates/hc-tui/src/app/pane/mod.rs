@@ -38,7 +38,6 @@ mod pending_lifecycle;
 mod pending_queue;
 mod render_cache;
 mod repaint;
-mod resize_burst;
 mod resize_echo;
 mod role_transition;
 mod sizing;
@@ -196,9 +195,6 @@ pub struct Pane {
     /// held here until the frame closes, so the VT never shows half of
     /// one.
     sync_output: sync_output::SyncOutput,
-    /// Offscreen coalescer for unbracketed remote post-resize redraws (e.g.
-    /// Windows ConPTY `ResizePseudoConsole` repaints without `?2026h/l`).
-    resize_burst: resize_burst::ResizeBurst,
     /// Cursor position settling for Windows ConPTY unbracketed redraws.
     cursor_settle: cursor_settle::CursorPositionSettleState,
     /// Last time this pane was actively painted/focused (governs idle render
@@ -271,7 +267,6 @@ impl Pane {
             attach_history: crate::config::DEFAULT_ATTACH_HISTORY_LINES,
             kitty_graphics: false,
             sync_output: sync_output::SyncOutput::default(),
-            resize_burst: resize_burst::ResizeBurst::default(),
             cursor_settle: cursor_settle::CursorPositionSettleState::default(),
             last_displayed_at: None,
             compression_done: false,

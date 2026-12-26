@@ -229,7 +229,7 @@ impl Pane {
             false
         };
         if gate_fired {
-            self.promote_staging(true, now);
+            self.promote_staging(true);
         }
         let repaint_fired = {
             let State::Live(live) = &mut self.state else {
@@ -246,9 +246,6 @@ impl Pane {
                     repaint.finish_without_marker(vt);
                 }
                 live.paint_fallback = Some(PAINT_FALLBACK_REASON);
-                if std::mem::take(&mut live.arm_resize_burst_after_paint) {
-                    self.resize_burst.arm(now);
-                }
                 true
             } else {
                 false

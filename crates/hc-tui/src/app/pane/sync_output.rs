@@ -288,12 +288,24 @@ pub(super) fn feed(
     now: Instant,
     max_held: usize,
 ) -> FeedOutcome {
-    let ready = sync.push(bytes, now, max_held);
+    // The common case borrows the wire payload. Only an open or split
+    // synchronization sequence needs to retain any bytes across calls.
+    let buffered;
+    let ready = if !sync.open
+        && sync.buffer.is_empty()
+        && next_marker(bytes, 0).is_none()
+        && partial_marker_len(bytes) == 0
+    {
+        bytes
+    } else {
+        buffered = sync.push(bytes, now, max_held);
+        &buffered
+    };
     if ready.is_empty() {
         return FeedOutcome::Held;
     }
-    apply_ready(live, vt, &ready, now);
-    if ready == BEGIN_MARKER {
+    apply_ready(live, vt, ready, now);
+    if ready == BEGIN_MARKER || live.repaint.is_some() {
         FeedOutcome::Held
     } else {
         FeedOutcome::Applied
@@ -317,12 +329,20 @@ impl Pane {
         if bytes.is_empty() {
             return;
         }
-        let mut replies_to_send = Vec::new();
+        let State::Live(live) = &mut self.state else {
+            return;
+        };
+        apply_ready(live, &mut self.vt, bytes, now);
+        self.drain_live_effects();
+        self.flush_pending();
+    }
+
+    pub(super) fn drain_live_effects(&mut self) {
+        let mut reply = None;
         let (bells, clipboard) = {
             let State::Live(live) = &mut self.state else {
                 return;
             };
-            apply_ready(live, &mut self.vt, bytes, now);
             let Some(vt) = self.vt.as_mut() else {
                 return;
             };
@@ -331,7 +351,7 @@ impl Pane {
             match vt.take_replies() {
                 Ok(replies) if !replies.is_empty() => {
                     if live.spec.role == Role::Active {
-                        replies_to_send.push(replies);
+                        reply = Some(replies);
                     }
                 }
                 Ok(_) => {}
@@ -341,10 +361,9 @@ impl Pane {
         };
         self.pending_bells = self.pending_bells.saturating_add(bells);
         self.pending_clipboard.extend(clipboard);
-        for reply in replies_to_send {
+        if let Some(reply) = reply {
             self.push_reply(reply);
         }
-        self.flush_pending();
     }
 
     /// Feeds a frame whose bounded wait expired. `true` when bytes landed

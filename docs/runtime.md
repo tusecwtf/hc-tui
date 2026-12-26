@@ -81,9 +81,9 @@ and a core-prefixed warm screen repaint (`\x18\x1b[!p…`) buffers across chunk
 boundaries before landing in the continued VT. While a cold history replay
 (`history > 0`, leading `\x18\x1b[!p`) streams chunks, the paint gate scales
 its byte budget with `scrollback_limit_bytes` (clamped between 4 MiB and
-32 MiB) and refreshes its 200 ms idle deadline up to a 5 s ceiling, while
-screen-only paints and non-core streams keep the tighter 256 KiB / 200 ms
-fallback.
+32 MiB). A recognized replay allows gaps of up to 2.5 s, bounded by 15 s
+for history or 5 s for a screen-only replay. Other streams use the tighter
+256 KiB / 200 ms fallback.
 
 Each tiled pane has a local viewport and a separate program grid. On the
 default path (`ui.auto_claim_size = false`), selecting a pane, tab or workspace
@@ -108,7 +108,11 @@ Locally
 generated mode 2048 (`CSI 48;...t`) replies are suppressed because the core
 emits geometry from the leader's display facts.
 
-Synchronized output (DECSET 2026) is honored per pane: a program that brackets a
+Live output updates the VT as it arrives. A resize, a cursor-hide sequence
+or a run of complete frames never starts a separate timer or byte queue.
+The draw scheduler coalesces visible damage at the normal frame rate.
+
+Synchronized output (DECSET 2026) is honored per pane. A program that brackets a
 redraw in `CSI ? 2026 h` … `CSI ? 2026 l` has that frame's bytes held until the
 reset, so the pane's VT — and every paint of it, focused or observer, tab or
 split — only ever holds a complete frame. The mode set itself is fed

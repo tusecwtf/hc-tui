@@ -1,6 +1,28 @@
 //! Semantic input and viewer controls retain one event order under backpressure.
 use super::*;
 
+impl Live {
+    /// The writer accepted this resize. Both explicit and input-driven
+    /// claims use the same registration and echo bookkeeping. Legacy
+    /// inventory updates can lag behind output at the new grid.
+    fn sent_resize(&mut self, vt: &mut Option<Vt>, grid: (u16, u16)) {
+        self.registered_grid = grid;
+        self.size_owned = true;
+        if matches!(self.spec.role, Role::Active | Role::Standby) {
+            self.resize_echoes
+                .sent(grid, self.core_grid, Instant::now());
+        }
+        if !self.size_control
+            && !self.paint_gate.await_paint()
+            && let Some(vt) = vt
+            && vt.size() != Ok(grid)
+            && let Err(error) = vt.resize(grid.0, grid.1)
+        {
+            self.vt_broken = Some(error.to_string());
+        }
+    }
+}
+
 impl Pane {
     fn queue_control(&mut self, out: Out) -> Result<(), Out> {
         let same_kind = |a: &Out, b: &Out| {
@@ -112,33 +134,8 @@ impl Pane {
                         Out::Facts(facts) => live.sent_facts = Some(facts),
                         Out::Focus(focused) => live.positive_focus_sent = focused,
                         Out::Resize(cols, rows) => {
-                            live.registered_grid = (cols, rows);
-                            live.size_owned = true;
+                            live.sent_resize(&mut self.vt, (cols, rows));
                             self.owned_incarnation = self.incarnation;
-                            if live.spec.role != Role::SizeLease && (cols, rows) != live.core_grid {
-                                if live.paint_gate.await_paint()
-                                    || live.repaint.is_some()
-                                    || live.expect_core_repaint
-                                {
-                                    live.arm_resize_burst_after_paint = true;
-                                } else {
-                                    self.resize_burst.arm(Instant::now());
-                                }
-                            }
-                            if matches!(live.spec.role, Role::Active | Role::Standby) {
-                                live.resize_echoes.sent(
-                                    (cols, rows),
-                                    live.core_grid,
-                                    Instant::now(),
-                                );
-                            }
-                            if !live.size_control
-                                && !live.paint_gate.await_paint()
-                                && let Some(vt) = &mut self.vt
-                                && let Err(error) = vt.resize(cols, rows)
-                            {
-                                live.vt_broken = Some(error.to_string());
-                            }
                         }
                         _ => {}
                     },
@@ -169,34 +166,8 @@ impl Pane {
                                 let (cols, rows) = self.allocated;
                                 match live.out.try_send(Out::Resize(cols, rows)) {
                                     Ok(()) => {
-                                        live.registered_grid = (cols, rows);
-                                        live.size_owned = true;
-                                        if live.spec.role != Role::SizeLease
-                                            && (cols, rows) != live.core_grid
-                                        {
-                                            if live.paint_gate.await_paint()
-                                                || live.repaint.is_some()
-                                                || live.expect_core_repaint
-                                            {
-                                                live.arm_resize_burst_after_paint = true;
-                                            } else {
-                                                self.resize_burst.arm(Instant::now());
-                                            }
-                                        }
-                                        if matches!(live.spec.role, Role::Active | Role::Standby) {
-                                            live.resize_echoes.sent(
-                                                (cols, rows),
-                                                live.core_grid,
-                                                Instant::now(),
-                                            );
-                                        }
-                                        if !live.size_control
-                                            && !live.paint_gate.await_paint()
-                                            && let Some(vt) = &mut self.vt
-                                            && let Err(error) = vt.resize(cols, rows)
-                                        {
-                                            live.vt_broken = Some(error.to_string());
-                                        }
+                                        live.sent_resize(&mut self.vt, (cols, rows));
+                                        self.owned_incarnation = self.incarnation;
                                     }
                                     Err(_) => {
                                         let frozen = freeze_pending(item, bytes);

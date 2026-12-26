@@ -67,7 +67,6 @@ impl Pane {
             return false;
         }
         self.sweep_parked();
-        self.flush_resize_burst(Instant::now());
         match &mut self.state {
             State::Live(live) => {
                 let painted = !live.paint_gate.await_paint() && self.vt.is_some();
@@ -191,7 +190,6 @@ impl Pane {
         if !self.accepts_route(route) || key.input.action != hc_vt::Action::Release {
             return false;
         }
-        self.flush_resize_burst(Instant::now());
         self.push_controls();
         if matches!(self.state, State::Gone { .. })
             || self

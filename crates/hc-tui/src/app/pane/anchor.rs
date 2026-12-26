@@ -177,7 +177,12 @@ impl Pane {
             }
         }
 
-        vt.resize(grid.0, grid.1)?;
+        // A legacy writer may have applied the grid before the echo.
+        // Even a same-size VT resize can end synchronized output. Still
+        // resolve a saved anchor if this confirmation restores ownership.
+        if vt.size() != Ok(grid) {
+            vt.resize(grid.0, grid.1)?;
+        }
 
         let after = vt.scrollbar();
         let is_pinned = after.is_some_and(|b| b.total > b.len && b.offset + b.len < b.total);
