@@ -845,3 +845,22 @@
   a new upload.
 - Gates: fmt, all-target clippy with denied warnings and the full suite
   pass on every commit (9074eea, merged with docs in 57a0d22).
+
+## Independent pane viewports and incremental display
+
+- Each tiled pane keeps one ordered attach and a local cell buffer.
+  Switching among current and recent panes preserves the program grid.
+  A real size takeover can keep the last readable transcript visible
+  while the program reprints it. See [Runtime](runtime.md) for limits.
+- Two isolated clients at 150×42 and 80×24 each switched splits 12 times
+  without extra SIGWINCH, attach DATA or VT cell reads. A separate tab
+  test observed one resize on input and none on 12 switches. During a
+  1200-line replay, both clients retained the checkpoint at a forced
+  intermediate draw and then displayed the new prompt.
+- In the four-pane fixture the initial draw read 2728 cells. Repainting
+  one pane read 704 cells and changed three. A text append read 88 cells.
+  Four off-tab panes received 100 chunks without a background draw.
+- Linux checks passed, including the isolated real-core suite. The Windows
+  build passed focused tests under Wine. Native Windows interactive
+  behavior still needs verification. A program that reprints history
+  can still send all of it through the core.

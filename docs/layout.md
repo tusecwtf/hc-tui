@@ -100,17 +100,16 @@ These are separate protocol calls, not an atomic core transaction. Partial
 close or an ambiguous transport failure is reported; mutation requests are
 never automatically replayed on a replacement connection.
 
-Current-tab VTs stay attached; 32 off-tab VTs form an LRU. Every geometrically
-visible pane also holds a silent size lease, and covered zoom panes plus
-cached off-tab LRU panes retain their existing size lease so returning does
-not resize the program. Observers and silent size holders never send human
-input or focus. Each client restores the last shared `document.focus` once at
-startup when unfocused, then keeps its own independent focus while sharing
-workspace, tab, split, order, and zoom structure. Size ownership is tracked
-per terminal automatically: locally created or claimed terminals resize
-seamlessly, while unowned terminals, transport recoveries, and remote layout
-updates stay passive (`resumed: true`, suppressing standalone `FOCUS(true)`)
-until the user types or clicks to take control. Already forwarded held-key
-releases can still drain on their original parked input wire. See
+Each client restores the shared `document.focus` once at startup when
+unfocused. It then keeps its own focus, cell dimensions and viewport while
+sharing workspace, tab, split, order and zoom structure.
+
+Current-tab panes and up to 64 recently visited off-tab panes keep a VT and
+one ordered stream each. Moving focus changes which stream accepts input.
+Switching back to a cached pane reuses its screen and preserves the program
+grid by default, even if the local window changed while the pane was hidden.
+Only hidden persistent floats need a separate size lease. Releases for keys
+pressed before a switch can still drain on their original stream. See
+[runtime](runtime.md) for size takeover and local display behavior and
 [parity](parity.md) for appearance limitations and the client-local
 acknowledgement/older-stream stall race.

@@ -72,8 +72,8 @@ earlier at 64 KiB. No clock runs for an empty queue. Becoming visible consumes
 the pending local batch before drawing when earlier events have landed.
 On focus, the client first processes any earlier output already queued
 for that terminal. This preserves the order of control frames and output
-before encoding the first key or paste. A wire recovery after transport/stream loss, a changed terminal incarnation, or a
-revisit after LRU eviction falls back to a cold attach with
+before encoding the first key or paste. A lost connection or stream, a
+changed terminal incarnation or a revisit after LRU eviction falls back to a cold attach with
 `attach_history_lines`. A standby pane evicted past the LRU drops its attach
 immediately — receiving zero background feeds while evicted.
 
@@ -96,8 +96,8 @@ even when this client previously sized it and the local window changed while
 the pane was hidden. A passive attach advertises the last known program grid
 because hc 0.1.23 can choose a resumed viewer when nobody has taken control.
 A focus click, hover or first wheel event over a passive mouse-reporting
-pane stays local.
-A subsequent click in the focused pane reaches the program as usual.
+pane stays local. A subsequent click in the focused pane reaches the
+program as usual.
 `ui.auto_claim_size = true` retains automatic takeover on local navigation.
 
 A small local viewport follows the program cursor. A wide program keeps its
@@ -109,9 +109,9 @@ works when a program leaves its cursor above that row. Copy mode, selection,
 links and image placement use the same local window into the program grid.
 
 When the program grid differs from the pane, **Fit** appears in the tab
-bar or mobile header (hc-tui only). It takes no space from the terminal.
-If the tab bar is hidden, use **Fit terminal to pane** in the focused pane's
-context menu. Typing or choosing Fit synchronizes `RESIZE`, delivers any
+bar or mobile header if space permits. It takes no space from the terminal.
+If the bar is hidden or too narrow, use **Fit terminal to pane** in the
+focused pane's menu. Typing or choosing Fit synchronizes `RESIZE`, delivers any
 deferred `FOCUS(true)` and takes control of just that pane. A mismatch alone
 does not identify another viewer. When the connected core confirms
 ordered `size_control` on `terminal.attach`, incoming `SIZE_CONTROL` notices
@@ -189,30 +189,25 @@ Tiled panes hold geometry directly on their single `Active` or `Standby`
 hidden persistent floating terminals (`floats`) keep dedicated silent
 `Role::SizeLease` connections while hidden so their programs never collapse to
 headless size, consuming output credit inside the attach actor without
-allocating a VT. Each client tracks per-terminal PTY
-size ownership automatically without configuration: locally created terminals
-and terminals claimed through human input or `take control` resize seamlessly
-on outer window resizes and sidebar drags while visible as long as no other
-client changed their size, while terminals owned by another client (or opened
-passively after startup, recovery, or remote layout updates) attach with
-`resumed: true`, suppress standalone `FOCUS(true)`, and stay passive until the
-user types or clicks to take control. A foreign size report drops local
-ownership so an idle client never fights back on later window focus or resize.
-When an active viewer detaches, the remaining viewers restore their size
-automatically. If an authorized allocation change arrives during attach, the
-requested size is synchronized before focus even when another viewer already
-has that grid.
-The active pane's core grid comes from inventory size events, a round trip
-behind its resize requests. The pane keeps a list of the sizes it expects the
-inventory to report: each resize request, and after an attach, the grid the
-attach claimed or the reply carried. Every new inventory grid is a report, even
+allocating a VT. Locally created terminals and terminals claimed through
+input or **Fit** follow window and sidebar changes while visible and
+owned. A foreign size report drops local ownership so an idle client
+never fights back on later window focus or resize. When the active viewer
+detaches, the core can select another viewer's registered size. A passive
+viewer may have registered the existing program grid. An authorized
+allocation change during attach is synchronized before focus.
+
+On cores without ordered size control, the active pane learns the grid
+from inventory updates a round trip after its resize requests. The pane
+tracks each requested size and the grid claimed or returned at attach.
+Every new inventory grid is a report, even
 when the reply already showed it. A report that matches an entry settles that
 entry and every earlier one, because the core applies requests in order and an
 earlier report may never be published. The first match wins, so a drag that
 returns to an earlier size waits for both reports. A repeated publication of the
-same grid is not a new report. The size ownership warning shows only once the
-list is empty. If a report never arrives, the list expires one second after the
-last request it recorded. A retarget takes its starting inventory grid from the
+same grid is not a new report. The **Fit** action waits for outstanding
+requests to settle. The list expires one second after the last recorded
+request if a report never arrives. A retarget takes its starting inventory grid from the
 current view, since the attach reply can arrive before the next publication.
 A foreign grid is flagged at once when nothing is outstanding.
 
@@ -272,9 +267,9 @@ How it works:
   section keeps the running value.
 - Popups, floating panes, peeks and size leases never draw images, so their programs get the answer of a terminal
   without image support whatever the setting says.
-- A warm attach (switching back to a split whose VT stayed live) and the repaint an observer gets after a resize keep
-  the images the program still shows, shown or only uploaded: hc-tui rewrites the core's screen replay so it erases
-  without deleting them. A VT already on the alternate screen does not enter it again, which keeps mode 1049 set.
+- Switching back to a cached split keeps its VT and images. When the core sends a replacement screen to a
+  retained VT, hc-tui rewrites the replay so it erases text without deleting displayed or uploaded images.
+  A VT already on the alternate screen does not enter it again, which keeps mode 1049 set.
   When the replay resets the screen modes first (leave the alternate screen, repaint the primary one, enter the
   alternate screen again), that VT switches with `?47l`/`?47h` instead, resetting the pen and erasing the text but
   keeping the images, so a full-screen app's pictures survive a tab switch, whether the app entered the alternate

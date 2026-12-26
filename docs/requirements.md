@@ -100,22 +100,24 @@ Unofficial. Not affiliated with or endorsed by the Herdr project.
 - **Narrow terminals:** follow herdr's collapse/toggle behavior and retain access to selection.
 
 ### R5 Panes
-- Each visible pane retains an observe `terminal.attach` stream in framed mode,
-  plus a silent size holder. The focused pane also has its input connection.
-  - It has VT emulation. Prefer the `ghostty-vt` crate that herdr-core and herdr use.
-  - It renders into a ratatui buffer.
+- Each tiled pane keeps a single framed `terminal.attach` stream, a VT and
+  a local cell buffer. Focus changes which stream accepts human input.
+  - Parse at the program grid and project into the client's own viewport.
+  - Compare dirty rows with the local buffer and update changed cells.
+  - Preserve the last readable position during a resize-induced transcript
+    replay, with a bounded fallback if the text never returns.
 - **Size ownership follows hc's rules:**
   - the focused pane attaches as the active viewer;
-  - visible background panes hold size leases, with no human input or focus claims;
-  - transport recovery, remotely induced shared-layout updates, and viewing terminals not currently
-    owned by this client stay passive (`resumed: true`, warm-VT eligible on fresh switches,
-    suppressing standalone `FOCUS(true)`), including visible size holders; locally created terminals
-    and terminals claimed by human input or explicit take-control resize seamlessly while this
-    client owns their size;
-    ordinary navigation preserves the current PTY grid, even for a previously owned pane.
-    The single-user `ui.auto_claim_size` option can reclaim size on navigation;
-  - off-tab recent panes display through `observe` wires and keep the size lease they had while visible, so a program
-    isn't resized when you switch away and back (user decision, 2026-11-09); peek panes stay strictly `observe`; the worker popup is interactive;
+  - background panes stay on standby without claiming focus or sending new human input;
+  - passive opens use `resumed: true` and suppress standalone `FOCUS(true)`.
+    A remote layout update or transport recovery alone never claims size.
+    Keep measured cell dimensions local until takeover;
+  - locally created or explicitly claimed terminals follow local window changes
+    while owned and visible. Ordinary navigation preserves the current PTY grid,
+    even for a previously owned pane. The single-user `ui.auto_claim_size`
+    option can reclaim size on navigation;
+  - keep up to 64 recent off-tab panes on standby. Peeks remain read-only
+    and the worker popup stays interactive;
   - when the grid differs, offer an explicit Fit action in the client chrome;
   - respond to RESIZE, FOCUS and FACTS.
 - **Scrollback:** history from the first paint, plus local history. A copy mode with keyboard and

@@ -422,20 +422,20 @@ match. Reporter state labels remain deferred.
 
 ## Cross-viewer sizing and passive recovery
 
-The tested core chooses the most recently active non-observe viewer. A phone
-attaching to a pane visible on the desktop therefore takes size; desktop
-observers follow the authoritative grid. A size holder and the input wire
-reconnect with `resumed: true`, without focus or human-input activity. Merely
-recovering the desktop transport does not displace the phone. When the phone
-detaches, the remaining passive desktop viewers restore the desktop allocation.
+The tested core chooses the most recently active non-observe viewer.
+A phone taking control of a pane can therefore change the program grid
+seen on the desktop. Recovering the desktop transport with `resumed: true`
+does not displace the phone. When the phone detaches, the core can choose
+the size another viewer registered. A passive open registers the existing
+grid, which may differ from the desktop viewport.
 
-Entering a tab creates size holders for panes that have none; a revisit reuses
-the ones still cached, and a reused holder doesn't reclaim size from another
-client by itself. Moving focus opens
-that pane's active input wire, and a real allocation change sends a resize.
-Those local activities, input and explicit take-control may reclaim sizing;
-unchanged allocation or a mismatching core grid does not trigger a reclaim loop.
-Alternating genuine activity can legitimately cause repeated reflows.
+By default, entering a tab or moving focus preserves each existing
+program's grid. Typing or choosing **Fit** takes control of that pane.
+Changing the local window size can resize a visible program this client
+owns. Alternating genuine activity can still cause repeated reflows.
+During a primary-screen replay after a resize, hc-tui keeps the last
+readable cells visible until the transcript catches up or the bounded
+[display timeout](runtime.md) expires.
 
 This differs from pinned herdr's direct-attach resize lock, which protects the
 direct viewer from TUI layout resizes until detach. hc-tui follows hc's current
