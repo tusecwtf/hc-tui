@@ -116,7 +116,7 @@ Unofficial. Not affiliated with or endorsed by the Herdr project.
     The single-user `ui.auto_claim_size` option can reclaim size on navigation;
   - off-tab recent panes display through `observe` wires and keep the size lease they had while visible, so a program
     isn't resized when you switch away and back (user decision, 2026-11-09); peek panes stay strictly `observe`; the worker popup is interactive;
-  - when another client owns the size, show a banner and offer "take control";
+  - when the grid differs, offer an explicit Fit action in the client chrome;
   - respond to RESIZE, FOCUS and FACTS.
 - **Scrollback:** history from the first paint, plus local history. A copy mode with keyboard and
   mouse selection copies through OSC 52.

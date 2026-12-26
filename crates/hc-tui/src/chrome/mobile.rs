@@ -12,10 +12,10 @@ use super::render::{ClientMobileTarget, ShellHitMap, display_width, put_segment,
 use super::snapshot::{ClientEndpointStatus, ClientShellSnapshot, ClientShellWorkspace};
 use super::status::{AgentStatus, status_color, status_icon};
 
-pub(super) const MOBILE_BUTTON_WIDTH: u16 = 10;
+pub(crate) const MOBILE_BUTTON_WIDTH: u16 = 10;
 /// The narrowest status area that still reads — below it the version
 /// badge stays undrawn rather than squeezing the workspace label.
-const MOBILE_STATUS_MIN: u16 = 8;
+pub(crate) const MOBILE_STATUS_MIN: u16 = 8;
 
 pub(crate) struct MobileItem {
     pub(crate) lines: Vec<Line<'static>>,

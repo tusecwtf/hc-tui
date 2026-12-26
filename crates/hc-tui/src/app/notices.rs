@@ -182,10 +182,14 @@ impl App {
 /// painted) — the draw pass counts it as overlay damage over the pane
 /// surfaces and crops images behind it.
 pub(super) fn render(app: &mut App, buffer: &mut Buffer, area: Rect, card_offset: u16) -> Rect {
-    app.take_control_hit = Rect::default();
     app.notification_hit = Rect::default();
     app.update_toast_hit = Rect::default();
-    let pane = app.pane.notice_with_auto_claim(app.shell.auto_claim_size);
+    // A different program grid is a normal local viewport. Its action
+    // lives in the header and must not block notifications or cover cells.
+    let pane = app
+        .pane
+        .notice()
+        .filter(|n| !n.take_control || app.shell.auto_claim_size);
     let offline = match &app.view.link {
         hc_proto::watch::Link::Offline { error, .. } => Some(crate::sidebar::clean(error)),
         hc_proto::watch::Link::Stopped => Some("The inventory connection stopped".into()),

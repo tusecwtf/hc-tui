@@ -481,7 +481,7 @@ impl Pane {
                     live.spec.terminal.clone()
                 };
                 if self.has_size_mismatch() {
-                    s.push_str(" · size may be owned by another viewer — click the size notice to take control");
+                    s.push_str(" · size may be owned by another viewer — type or choose Fit to take control");
                 }
                 if let Some(why) = self.paint_fallback() {
                     s.push_str(&format!(" · {why}"));

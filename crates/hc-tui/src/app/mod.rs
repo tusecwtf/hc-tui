@@ -70,6 +70,7 @@ mod notices;
 pub(crate) mod notifications;
 mod notifications_focus;
 mod pane;
+mod pane_fit;
 mod pane_geometry;
 mod pane_mouse;
 mod pane_mouse_gesture;

@@ -102,11 +102,12 @@ program grid one row at a time, then continue into history. A scrolled view
 stays on its pinned line as output arrives. Copy mode, selection, links and
 image placement use the same local window into the program grid.
 
-When the authoritative core grid persistently differs from the local allocation,
-a source-style notice offers typing or clicking to take control. Core does not
-identify the other owner, so the message stays neutral. Human input or clicking
-the notice synchronizes `RESIZE`, delivers any deferred `FOCUS(true)`, and
-transfers local size ownership to this client. When the connected core confirms
+When the program grid differs from the pane, **Fit** appears in the tab
+bar or mobile header (hc-tui only). It takes no space from the terminal.
+If the tab bar is hidden, use **Fit terminal to pane** in the focused pane's
+context menu. Typing or choosing Fit synchronizes `RESIZE`, delivers any
+deferred `FOCUS(true)` and takes control of just that pane. A mismatch alone
+does not identify another viewer. When the connected core confirms
 ordered `size_control` on `terminal.attach`, incoming `SIZE_CONTROL` notices
 drive grid resizes in place and authoritative leadership (`leads`) in exact
 stream order (including same-size handoffs). Passive viewport changes do not

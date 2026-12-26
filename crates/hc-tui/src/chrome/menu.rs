@@ -27,6 +27,7 @@ pub(crate) enum ContextMenuAction {
     NewTab,
     RenamePane,
     ClearPaneName,
+    FitPane,
     SwapWithFocusedPane,
     SplitRight,
     SplitDown,
@@ -70,6 +71,7 @@ pub(crate) enum ContextMenuTarget {
         workspace_id: String,
         source_pane_id: Option<String>,
         has_manual_label: bool,
+        can_fit: bool,
         right_click_passthrough: bool,
         select_reporting_panes: bool,
     },
@@ -174,6 +176,7 @@ impl ContextMenu {
             ContextMenuTarget::Pane {
                 source_pane_id,
                 has_manual_label,
+                can_fit,
                 right_click_passthrough,
                 select_reporting_panes,
                 ..
@@ -181,6 +184,9 @@ impl ContextMenu {
                 let mut items = vec![item("Rename pane", Action::RenamePane)];
                 if *has_manual_label {
                     items.push(item("Clear pane name", Action::ClearPaneName));
+                }
+                if *can_fit {
+                    items.push(item("Fit terminal to pane", Action::FitPane));
                 }
                 if source_pane_id.is_some() {
                     items.push(item("Swap with focused pane", Action::SwapWithFocusedPane));

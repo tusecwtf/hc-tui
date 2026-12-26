@@ -154,6 +154,7 @@ impl App {
                     .filter(|focused| *focused != pane_id)
                     .map(str::to_owned),
                 has_manual_label: pane.label.is_some(),
+                can_fit: self.can_fit_pane(pane_id),
                 right_click_passthrough: self.right_click_panes.contains(pane_id),
                 select_reporting_panes: self.shell.select_reporting_panes,
             },
@@ -286,6 +287,9 @@ impl App {
                     .map(|p| p.tab_id.clone());
                 match action {
                     ContextMenuAction::RenamePane => self.rename_pane_for(pane_id),
+                    ContextMenuAction::FitPane if self.can_fit_pane(pane_id) => {
+                        self.pane.take_control()
+                    }
                     ContextMenuAction::ClearPaneName => {
                         if let Some(term) = self.view.inventory.get(pane_id) {
                             self.submit_action(Action::RenamePane {

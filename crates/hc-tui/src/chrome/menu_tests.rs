@@ -96,6 +96,7 @@ fn pane_items_match_reference() {
         workspace_id: "s".into(),
         source_pane_id: None,
         has_manual_label: false,
+        can_fit: false,
         right_click_passthrough: false,
         select_reporting_panes: false,
     });
@@ -116,6 +117,7 @@ fn pane_items_match_reference() {
         workspace_id: "s".into(),
         source_pane_id: Some("q".into()),
         has_manual_label: true,
+        can_fit: false,
         right_click_passthrough: true,
         select_reporting_panes: true,
     });

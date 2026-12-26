@@ -89,6 +89,7 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
         focused_tab_count(app),
         app.sidebar_width,
     );
+    let chrome_layout = app.reserve_fit_action(layout);
     let update_latest = app.update_ready_version().map(str::to_owned);
     let restart_ready = app.restart_ready.clone();
     let update_badge =
@@ -131,12 +132,13 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
     };
     app.hit_map = crate::chrome::render::render_shell(
         buf,
-        layout,
+        chrome_layout,
         &app.projection.snapshot,
         &app.shell,
         state,
     );
 
+    app.draw_fit_action(buf);
     let pane_infos = pane_infos(app, layout.pane_surface);
     // Resolved before the cache borrow: the border/title lookups read
     // `app` while `border_cache` mutably borrows `shell_state`.

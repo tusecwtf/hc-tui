@@ -8,6 +8,7 @@ All notable changes to hc-tui are documented here. The format follows
 
 ### Changed
 
+- A passive size mismatch now offers **Fit** in the tab bar or mobile header and **Fit terminal to pane** in the focused pane's menu. The action leaves terminal cells and notifications visible.
 - Each pane compares dirty VT rows against its local cell buffer, including styles and wide glyphs. Repeating an identical screen no longer clears the buffer. Diagnostics report actual cell changes in `loop.cells_updated`.
 - Live pane output no longer waits for a post-resize idle timer. Completed synchronized frames appear on the next draw, and hiding the cursor no longer delays ordinary output.
 - Remote panes now receive history and live updates on one ordered attach. The first screen waits for that history once. A second snapshot can no longer replace the active pane during use.

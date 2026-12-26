@@ -190,8 +190,10 @@ impl App {
         }
         if contains(self.take_control_hit, (mouse.col, mouse.row)) {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                // The notice belongs to the focused pane, not its siblings.
-                self.pane.take_control();
+                // A size event may have arrived since this button was drawn.
+                if self.pane.has_size_mismatch() {
+                    self.pane.take_control();
+                }
                 self.sched.mark_dirty(Instant::now());
                 return MouseOutcome::Changed;
             }

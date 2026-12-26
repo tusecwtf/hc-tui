@@ -52,10 +52,6 @@ impl Pane {
     }
 
     pub(crate) fn notice(&self) -> Option<PaneNotice> {
-        self.notice_with_auto_claim(true)
-    }
-
-    pub(crate) fn notice_with_auto_claim(&self, auto_claim_size: bool) -> Option<PaneNotice> {
         let (title, body, take_control) = if let Some(error) = &self.close_error {
             ("Input drain failed", error.clone(), false)
         } else if let Some(dropped) = &self.dropped_drain {
@@ -74,12 +70,7 @@ impl Pane {
                 ),
                 State::Live(_) if self.has_size_mismatch() => (
                     "Terminal size",
-                    if auto_claim_size {
-                        "Terminal uses a different size. Type or click to take control."
-                    } else {
-                        "Terminal uses a different size. Type or click Take control to resize."
-                    }
-                    .into(),
+                    "Terminal uses a different size. Type or click to take control.".into(),
                     true,
                 ),
                 State::Down { reason, .. } => ("Terminal disconnected", reason.clone(), false),

@@ -12,7 +12,7 @@ use super::render::{
 use super::snapshot::{ClientShellSnapshot, ClientShellTab};
 use super::status::panel_contrast_fg;
 
-const MIN_TAB_STRIP_WIDTH: u16 =
+pub(crate) const MIN_TAB_STRIP_WIDTH: u16 =
     MIN_TAB_WIDTH + NEW_TAB_WIDTH + TAB_SCROLL_BUTTON_WIDTH.saturating_mul(2);
 
 #[allow(clippy::too_many_arguments)]

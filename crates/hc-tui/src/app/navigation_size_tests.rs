@@ -90,3 +90,76 @@ async fn taking_control_of_one_split_does_not_resize_its_sibling() {
     assert_no_claiming_or_focus_frames(&mut right, 30).await;
     assert_eq!(app.observers["t2"].vt_ref().unwrap().size(), Ok((110, 35)));
 }
+
+#[tokio::test]
+async fn size_action_uses_existing_chrome_without_obscuring_the_program_or_switch_button() {
+    let (mut app, mut term, mut left, mut right) = split().await;
+    for width in [120, 80, 65, 64, 40] {
+        term.backend_mut().resize(width, 24);
+        draw_now(&mut app, &mut term);
+        let hit = app.take_control_hit;
+        let buffer = term.backend().buffer();
+        let text = buffer
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(
+            !text.contains("Terminal size"),
+            "card covered the pane at {width}"
+        );
+        assert!(!hit.is_empty(), "missing size action at {width}");
+        let action = (hit.x..hit.right())
+            .map(|x| buffer[(x, hit.y)].symbol())
+            .collect::<String>();
+        assert_eq!(action.trim(), "Fit");
+        assert!(
+            app.hit_map
+                .panes
+                .iter()
+                .all(|pane| !hit.intersects(pane.inner_rect))
+        );
+        assert!(!hit.intersects(app.hit_map.mobile_switch));
+        assert!(
+            app.hit_map
+                .tabs
+                .iter()
+                .all(|(area, _)| !hit.intersects(*area))
+        );
+        assert!(!hit.intersects(app.hit_map.new_tab));
+    }
+    assert_no_claiming_or_focus_frames(&mut left, 30).await;
+    assert_no_claiming_or_focus_frames(&mut right, 30).await;
+}
+
+#[tokio::test]
+async fn hidden_tab_bar_keeps_fit_in_the_focused_panes_menu() {
+    let (mut app, mut term, mut left, mut right) = split().await;
+    app.shell.hide_tab_bar_when_single_tab = true;
+    draw_now(&mut app, &mut term);
+    assert!(app.take_control_hit.is_empty());
+    let area = app
+        .hit_map
+        .panes
+        .iter()
+        .find(|hit| hit.pane_id == "t1")
+        .unwrap()
+        .inner_rect;
+    app.context_menu_press((area.x + 1, area.y + 1));
+    let menu = app.menu.as_mut().unwrap();
+    menu.highlighted = menu
+        .items()
+        .iter()
+        .position(|item| item.label == "Fit terminal to pane")
+        .expect("the size action is still accessible without the tab bar");
+    app.menu_key(&input::TerminalKey::new(KeyInput {
+        key: Key::Enter,
+        mods: Mods::NONE,
+        action: Action::Press,
+    }));
+    assert_eq!(
+        read_kind(&mut left, Kind::Resize).await.payload[0],
+        area.width as u8
+    );
+    assert_no_claiming_or_focus_frames(&mut right, 30).await;
+}

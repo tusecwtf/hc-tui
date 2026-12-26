@@ -101,6 +101,7 @@ pub(super) fn render_overlays_and_cursor(
         })
     };
     if mode_bar == Some(layout.tab_bar) {
+        app.take_control_hit = Rect::default();
         app.hit_map.tabs.clear();
         app.hit_map.new_tab = Rect::default();
         app.hit_map.tab_scroll_left = Rect::default();
