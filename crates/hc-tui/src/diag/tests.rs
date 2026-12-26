@@ -61,6 +61,7 @@ fn snapshot_has_the_documented_shape_and_counts() {
     probe.dirty_marks[1].store(3, Relaxed);
     probe.draws.store(2, Relaxed);
     probe.elided_draws.store(1, Relaxed);
+    probe.cells_updated.store(17, Relaxed);
     probe.terminal_writes.store(5, Relaxed);
     probe.terminal_bytes.store(900, Relaxed);
     probe.stdin_reads.store(6, Relaxed);
@@ -83,6 +84,7 @@ fn snapshot_has_the_documented_shape_and_counts() {
     assert_eq!(snap["loop"]["dirty_marks"]["input"], 3, "{snap}");
     assert_eq!(snap["loop"]["draws"], 2, "{snap}");
     assert_eq!(snap["loop"]["elided_draws"], 1, "{snap}");
+    assert_eq!(snap["loop"]["cells_updated"], 17, "{snap}");
     assert_eq!(snap["loop"]["terminal_writes"], 5, "{snap}");
     assert_eq!(snap["loop"]["terminal_bytes"], 900, "{snap}");
     assert_eq!(snap["loop"]["stdin_reads"], 6, "{snap}");

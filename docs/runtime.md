@@ -108,6 +108,14 @@ Locally
 generated mode 2048 (`CSI 48;...t`) replies are suppressed because the core
 emits geometry from the leader's display facts.
 
+Each pane keeps a single cell buffer for its local view. The renderer
+checks the rows the VT marks dirty against that buffer, including styles
+and wide-character continuations. It updates only changed cells and checks
+link targets independently. An identical repaint changes no cells. The host
+terminal then receives the differences in the composed screen, including
+chrome and overlays. The core still sends ordinary PTY bytes, so a program
+that redraws everything can still generate traffic.
+
 Live output updates the VT as it arrives. A resize, a cursor-hide sequence
 or a run of complete frames never starts a separate timer or byte queue.
 The draw scheduler coalesces visible damage at the normal frame rate.
@@ -319,7 +327,9 @@ The snapshot has `schema` (currently 1), `uptime_ms`, and four sections:
 - `loop.draws` and `loop.elided_draws`: frames written, and frames that
   matched the previous one and wrote nothing.
 - `loop.projections` and `loop.cells_painted`: projection rebuilds and VT
-  cells copied into pane surfaces.
+  cells read when checking pane surfaces.
+- `loop.cells_updated` counts the cells that actually changed in tiled
+  pane buffers, independent of how many cells the VT marked dirty.
 - `loop.terminal_writes` and `loop.terminal_bytes`: write calls and bytes
   sent to the host terminal by frames and host-mode control sequences. The
   one-off startup and restore sequences are not counted.

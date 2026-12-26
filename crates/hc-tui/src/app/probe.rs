@@ -38,8 +38,10 @@ pub struct Probe {
     pub host_facts: AtomicU64,
     /// Projection rebuilds actually run for a publish or focus change.
     pub projections: AtomicU64,
-    /// VT cells copied into pane surfaces across all draws.
+    /// VT cells inspected by the renderer across all draws.
     pub cells_painted: AtomicU64,
+    /// Cells that differed in the persistent tiled pane buffers.
+    pub cells_updated: AtomicU64,
     /// Visible-popup frame rebuilds and their cells for the legacy
     /// visible-cell selection path. Persistent floats must not use it.
     pub popup_frame_builds: AtomicU64,

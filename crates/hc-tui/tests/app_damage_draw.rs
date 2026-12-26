@@ -171,7 +171,7 @@ async fn one_dirty_pane_costs_a_quarter_of_a_four_pane_paint() {
                 serve_rpc_conn(rpc).await;
             }
         });
-        // 1 active wire (t1), 3 observers, 4 size leases.
+        // One active pane and three standbys, each on its own stream.
         let mut session = loopcore::Session::connect(
             &mut subs,
             &mut attaches,
@@ -199,6 +199,14 @@ async fn one_dirty_pane_costs_a_quarter_of_a_four_pane_paint() {
         let four_pane_cells = counters.cells_painted.load(Ordering::Relaxed);
         assert!(four_pane_cells > 0, "initial paint read no cells");
 
+        // An application can invalidate its whole screen and then reprint
+        // identical cells. Only real deltas count as pane buffer changes.
+        let updated = counters.cells_updated.load(Ordering::Relaxed);
+        session.send_data(t1, b"\x1b[2J\x1b[Halpha").await;
+        cells_beyond(&counters, four_pane_cells).await;
+        loopcore::settled_draws(&counters).await;
+        assert_eq!(counters.cells_updated.load(Ordering::Relaxed), updated);
+
         // A full repaint of t1 alone must cost about one pane's cells;
         // t2/t3/t4's VTs are not consulted at all.
         let before = counters.cells_painted.load(Ordering::Relaxed);
@@ -206,6 +214,11 @@ async fn one_dirty_pane_costs_a_quarter_of_a_four_pane_paint() {
         cells_beyond(&counters, before).await;
         loopcore::settled_draws(&counters).await;
         let one_dirty_delta = counters.cells_painted.load(Ordering::Relaxed) - before;
+        assert_eq!(
+            counters.cells_updated.load(Ordering::Relaxed) - updated,
+            3,
+            "only -v2 changed"
+        );
         assert!(
             one_dirty_delta * 3 <= four_pane_cells,
             "one dirty pane read {one_dirty_delta} cells of {four_pane_cells}"
@@ -222,6 +235,10 @@ async fn one_dirty_pane_costs_a_quarter_of_a_four_pane_paint() {
         assert!(
             partial_delta <= 60 * 2,
             "partial append read {partial_delta} cells — more than two rows"
+        );
+
+        println!(
+            "initial reads={four_pane_cells}, full reads={one_dirty_delta}, full changes=3, append reads={partial_delta}"
         );
 
         // A chrome-only draw (a rejection notice over untouched panes)

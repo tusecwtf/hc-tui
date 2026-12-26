@@ -2,13 +2,17 @@
 //!
 //! The cache is keyed by everything a repaint consults: the VT's
 //! identity (a fresh `Vt` can never alias a dead one's cells), the
-//! inner rect the surface was composed for, the `Paint` resolution
+//! source region within the terminal grid, the `Paint` resolution
 //! inputs and the program's live default/palette colors. A dirty VT
 //! repaints only the rows its render state reports; a clean VT replays
 //! this buffer verbatim, so ratatui's swap-cleared frame re-shows the
 //! pane for zero cell reads.
 
 use super::{Paint, Pane};
+use ratatui::{
+    buffer::{Buffer, CellWidth},
+    layout::Rect,
+};
 
 /// One pane's painted surface, pane-local (`Rect::new(0, 0, w, h)`).
 /// Wide-grapheme tail slots carry their `CellDiffOption::Skip` mark —
@@ -16,9 +20,10 @@ use super::{Paint, Pane};
 pub(crate) struct PaneRenderCache {
     /// `Vt::id` of the emulator these cells came from.
     pub vt_id: u64,
-    /// Inner rect the surface was composed for.
-    pub width: u16,
-    pub height: u16,
+    /// Covered rectangle in the VT. Host placement is independent of this.
+    pub source: Rect,
+    /// Number of materialized cells changed by this update.
+    pub changed: u64,
     /// The `Paint` inputs the styles resolved under.
     pub paint: Paint,
     /// The VT defaults/palette at paint time — a program OSC change
@@ -26,9 +31,6 @@ pub(crate) struct PaneRenderCache {
     pub colors: hc_vt::Colors,
     /// The painted cells, row-major over `(0, 0, width, height)`.
     pub buf: ratatui::buffer::Buffer,
-    /// Visible OSC 8 hyperlinks captured for the cached viewport (flattened
-    /// from `hyperlink_rows` for fast draw reads).
-    pub hyperlinks: Vec<hc_vt::ViewportHyperlink>,
     /// Per-row OSC 8 hyperlinks updated incrementally for dirty rows only.
     pub hyperlink_rows: Vec<Vec<hc_vt::ViewportHyperlink>>,
     /// Decoded `U+10EEEE` Kitty virtual placeholder cells per viewport row.
@@ -36,20 +38,97 @@ pub(crate) struct PaneRenderCache {
 }
 
 impl PaneRenderCache {
-    pub(crate) fn rebuild_hyperlinks(&mut self) {
-        self.hyperlinks.clear();
-        for row in &self.hyperlink_rows {
-            self.hyperlinks.extend(row.iter().cloned());
+    pub(crate) fn new(vt_id: u64, source: Rect, paint: Paint, colors: hc_vt::Colors) -> Self {
+        Self {
+            vt_id,
+            source,
+            paint,
+            colors,
+            changed: 0,
+            buf: Buffer::empty(Rect::new(0, 0, source.width, source.height)),
+            hyperlink_rows: vec![Vec::new(); usize::from(source.height)],
+            virtual_placeholder_rows: vec![Vec::new(); usize::from(source.height)],
         }
+    }
+
+    /// A smaller local view can reuse an existing surface, including the
+    /// columns and rows that would be exposed again by expanding the pane.
+    pub(crate) fn covers(&self, view: Rect, grid: (u16, u16)) -> bool {
+        self.source.x == view.x
+            && self.source.y == view.y
+            && self.source.width >= view.width
+            && self.source.height >= view.height
+            && self.source.right() <= grid.0
+            && self.source.bottom() <= grid.1
+    }
+
+    /// Ratatui clears the composition buffer between frames. Copy our
+    /// visible cells there and leave the final host diff to its backend.
+    pub(crate) fn blit(&self, inner: Rect, buf: &mut Buffer) {
+        let visible = Rect::new(
+            inner.x,
+            inner.y,
+            self.source.width.min(inner.width),
+            self.source.height.min(inner.height),
+        )
+        .intersection(buf.area);
+        if visible.is_empty() {
+            return;
+        }
+        let left = visible.x - inner.x;
+        for y in visible.top()..visible.bottom() {
+            let src = usize::from(y - inner.y) * usize::from(self.source.width) + usize::from(left);
+            let dst = buf.index_of(visible.x, y);
+            let span = usize::from(visible.width);
+            let line = &mut buf.content[dst..dst + span];
+            line.clone_from_slice(&self.buf.content[src..src + span]);
+            // The cached wide glyph can straddle the clipped viewport.
+            if left > 0 {
+                crate::chrome::wide::clear_diff_skip(&mut line[0]);
+            }
+            if left + visible.width < self.source.width && line[span - 1].cell_width() > 1 {
+                line[span - 1].set_symbol(" ");
+            }
+        }
+    }
+
+    /// Ghostty damage can be conservative, even for a full-screen redraw.
+    /// Compare final cells (including attributes and wide-tail marks) and
+    /// swap only the differences into this pane's single persistent buffer.
+    pub(crate) fn patch_row(&mut self, y: u16, row: &mut Buffer, vt: &hc_vt::Vt) {
+        let start = usize::from(y) * usize::from(self.source.width);
+        let current = &mut self.buf.content[start..start + row.content.len()];
+        for (old, new) in current.iter_mut().zip(&mut row.content) {
+            if old != new {
+                std::mem::swap(old, new);
+                self.changed += 1;
+            }
+        }
+        // A link target can change without changing any visible glyph.
+        let mut links = vt
+            .viewport_row_hyperlinks(self.source.y + y, self.source.right())
+            .unwrap_or_default();
+        links.retain_mut(|link| {
+            link.row = y;
+            link.start_col = link.start_col.saturating_sub(self.source.x);
+            link.end_col = link.end_col.saturating_sub(self.source.x);
+            link.start_col < link.end_col
+        });
+        self.hyperlink_rows[usize::from(y)] = links;
     }
 }
 
 impl Pane {
-    /// Cached OSC 8 hyperlinks from the most recent viewport draw.
-    pub(crate) fn cached_hyperlinks(&self) -> &[hc_vt::ViewportHyperlink] {
+    pub(crate) fn changed_surface_cells(&self) -> u64 {
+        self.render_cache.as_ref().map_or(0, |cache| cache.changed)
+    }
+
+    /// Iterate the row index directly, avoiding a second copy of every URI
+    /// whenever one line of terminal output changes.
+    pub(crate) fn cached_hyperlinks(&self) -> impl Iterator<Item = &hc_vt::ViewportHyperlink> {
         self.render_cache
-            .as_ref()
-            .map_or(&[], |cache| cache.hyperlinks.as_slice())
+            .iter()
+            .flat_map(|cache| cache.hyperlink_rows.iter().flatten())
     }
 
     /// Cached Kitty `U+10EEEE` virtual placeholder cells from the most recent draw.

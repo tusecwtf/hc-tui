@@ -116,8 +116,8 @@ fn partial_row_update_reads_only_dirty_rows_and_drops_stale_cells() {
     assert_eq!(&row_symbols(&next, 2, 8)[..4], "row2");
 }
 
-/// Geometry, `Paint`, program colors and VT identity all key the
-/// cache: changing any of them forces exactly one full re-read.
+/// A smaller viewport can reuse a larger surface. The VT identity,
+/// palette and paint inputs still invalidate it.
 #[test]
 fn cache_rebuilds_on_resize_paint_colors_and_vt_swap() {
     let mut pane = pane_with_vt(8, 3, b"hi");
@@ -128,18 +128,23 @@ fn cache_rebuilds_on_resize_paint_colors_and_vt_swap() {
     let (_, cells, _) = draw_terminal_counted(&mut pane, inner, &mut buf, Instant::now(), false);
     assert_eq!(cells, 0);
 
-    // A narrower inner rect re-reads only the clipped columns.
+    // A narrower inner rect can be composed entirely from the same cells.
     let narrow = Rect::new(0, 0, 6, 3);
     let mut clipped = Buffer::empty(narrow);
     let (_, cells, _) =
         draw_terminal_counted(&mut pane, narrow, &mut clipped, Instant::now(), false);
-    assert_eq!(cells, 6 * 3);
+    assert_eq!(cells, 0);
+    assert_eq!(row_symbols(&clipped, 0, 6), "hi    ");
 
     // OSC 11 changes the effective background: colors mismatch → full.
     pane.vt().unwrap().feed(b"\x1b]11;#123456\x1b\\");
     let (_, cells, _) =
         draw_terminal_counted(&mut pane, narrow, &mut clipped, Instant::now(), false);
-    assert_eq!(cells, 6 * 3);
+    assert_eq!(
+        cells,
+        8 * 3,
+        "palette change refreshes the entire retained region"
+    );
 
     // Late host facts change `Paint` → full.
     pane.set_host_facts(HostFacts {
@@ -291,4 +296,56 @@ fn cjk_text_straddling_popup_edges_blanks_halves_and_keeps_borders() {
             }
         }
     }
+}
+
+#[test]
+fn redundant_full_redraw_only_commits_real_cell_and_link_changes() {
+    let inner = Rect::new(0, 0, 64, 12);
+    let mut pane = pane_with_vt(64, 12, b"");
+    let paint = |pane: &mut Pane, text: &[u8]| {
+        pane.vt().unwrap().feed(text);
+        let mut buf = Buffer::empty(inner);
+        let (_, read, _) = draw_terminal_counted(pane, inner, &mut buf, Instant::now(), false);
+        (buf, read, pane.changed_surface_cells())
+    };
+    let line = b"\x1b[2J\x1b[H\x1b]8;;https://example.com/a\x1b\\status\x1b]8;;\x1b\\ 0";
+    let (first, _, _) = paint(&mut pane, line);
+    let (again, inspected, changed) = paint(&mut pane, line);
+    assert_eq!(first, again);
+    assert!(inspected > 0, "VT reported conservative damage");
+    assert_eq!(changed, 0, "identical cells stayed in place");
+
+    let (next, _, changed) = paint(
+        &mut pane,
+        b"\x1b[2J\x1b[H\x1b]8;;https://example.com/b\x1b\\status\x1b]8;;\x1b\\ 1",
+    );
+    assert_eq!(next[(7, 0)].symbol(), "1");
+    assert_eq!(changed, 1);
+    let link = pane.cached_hyperlinks().next().unwrap();
+    assert_eq!(link.uri, "https://example.com/b");
+
+    let (styled, _, changed) = paint(&mut pane, b"\x1b[1;8H\x1b[1m1");
+    assert!(styled[(7, 0)].modifier.contains(Modifier::BOLD));
+    assert_eq!(changed, 1);
+    let (_, _, changed) = paint(&mut pane, b"\x1b[1;1H\x1b[0m\x1b[K");
+    assert_eq!(changed, 7);
+    assert!(pane.cached_hyperlinks().next().is_none());
+}
+
+#[test]
+fn clipping_a_cached_wide_head_never_bleeds_or_corrupts_the_full_surface() {
+    let mut pane = pane_with_vt(8, 2, "abc界yz".as_bytes());
+    let area = Rect::new(0, 0, 8, 2);
+    let mut first = Buffer::empty(area);
+    draw_terminal_counted(&mut pane, area, &mut first, Instant::now(), false);
+    let mut cropped = Buffer::empty(area);
+    cropped.set_string(4, 0, "|", Style::default());
+    let narrow = Rect::new(0, 0, 4, 2);
+    let (_, n, _) = draw_terminal_counted(&mut pane, narrow, &mut cropped, Instant::now(), false);
+    assert_eq!(n, 0);
+    assert_eq!(row_symbols(&cropped, 0, 5), "abc |");
+    let mut restored = Buffer::empty(area);
+    let (_, n, _) = draw_terminal_counted(&mut pane, area, &mut restored, Instant::now(), false);
+    assert_eq!(n, 0);
+    assert_eq!(first, restored);
 }

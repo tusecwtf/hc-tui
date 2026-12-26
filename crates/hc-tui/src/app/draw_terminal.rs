@@ -59,124 +59,68 @@ pub(super) fn draw_terminal_counted(
             .render(Rect::new(inner.x, inner.y, inner.width, 1), buf);
         return (no_cursor, 0, false);
     };
-    let geometry_ok = cache.as_ref().is_some_and(|c| {
-        c.vt_id == vt.id() && c.width == inner.width && c.height == inner.height && c.paint == paint
-    });
-    let Ok((frame, cells_read)) =
-        vt.viewport_frame(inner.width, inner.height, !geometry_ok, |colors| {
-            cache.as_ref().is_some_and(|c| &c.colors == colors)
-        })
-    else {
+    let Ok(grid) = vt.size() else {
+        return (no_cursor, 0, false);
+    };
+    let view = Rect::new(0, 0, inner.width.min(grid.0), inner.height.min(grid.1));
+    let source = cache
+        .as_ref()
+        .filter(|c| c.vt_id == vt.id() && c.paint == paint && c.covers(view, grid))
+        .map_or(view, |c| c.source);
+    let refresh = cache
+        .as_ref()
+        .is_none_or(|c| c.vt_id != vt.id() || c.paint != paint || c.source != source);
+    let Ok((frame, cells_read)) = vt.viewport_region(
+        source.x..source.right(),
+        source.y..source.bottom(),
+        refresh,
+        |colors| cache.as_ref().is_some_and(|c| &c.colors == colors),
+    ) else {
         return (no_cursor, 0, false);
     };
 
-    // A full frame (or a resized/missing cache) repaints every row; a
-    // partial frame resets then repaints only its dirty rows so shrunk
-    // content never leaves stale cells behind.
-    let rebuild = frame.dirty == hc_vt::Dirty::Full
-        || cache
-            .as_ref()
-            .is_none_or(|c| c.width != inner.width || c.height != inner.height);
-    if rebuild {
-        let surface = cache.get_or_insert_with(|| surface_for(vt.id(), &frame, &paint, inner));
-        if surface.width != inner.width || surface.height != inner.height {
-            surface.buf = Buffer::empty(Rect::new(0, 0, inner.width, inner.height));
-            surface.width = inner.width;
-            surface.height = inner.height;
-        } else {
-            surface.buf.reset();
-        }
-        surface.virtual_placeholder_rows.clear();
-        surface
-            .virtual_placeholder_rows
-            .resize_with(usize::from(inner.height), Vec::new);
+    if cache
+        .as_ref()
+        .is_none_or(|c| c.vt_id != vt.id() || c.source != source)
+    {
+        *cache = Some(PaneRenderCache::new(
+            vt.id(),
+            source,
+            paint,
+            frame.colors.clone(),
+        ));
+    }
+    let surface = cache.as_mut().expect("surface initialized above");
+    surface.changed = 0;
+    if !frame.rows.is_empty() {
+        // One scratch row, including for a full update. No old frame queue,
+        // no wholesale clear when hc redraws the same screen.
+        let mut line = Buffer::empty(Rect::new(0, 0, source.width, 1));
         for row in &frame.rows {
-            if row.y < 0 || row.y >= i32::from(inner.height) {
+            let Ok(y) = u16::try_from(row.y) else {
+                continue;
+            };
+            if y >= source.height {
                 continue;
             }
+            line.reset();
             paint_row(
-                &mut surface.buf,
-                &mut surface.virtual_placeholder_rows[row.y as usize],
+                &mut line,
+                &mut surface.virtual_placeholder_rows[usize::from(y)],
                 row,
                 &frame,
                 &paint,
-                inner.width,
+                source.width,
             );
-            mark_row_wide_tail_slots(&mut surface.buf, row.y as u16);
+            mark_row_wide_tail_slots(&mut line, 0);
+            surface.patch_row(y, &mut line, vt);
         }
-        surface.vt_id = vt.id();
         surface.paint = paint;
-        surface.colors = frame.colors.clone();
-        surface.hyperlink_rows.clear();
-        surface
-            .hyperlink_rows
-            .resize_with(usize::from(inner.height), Vec::new);
-        for ry in 0..inner.height {
-            surface.hyperlink_rows[usize::from(ry)] = vt
-                .viewport_row_hyperlinks(ry, inner.width)
-                .unwrap_or_default();
-        }
-        surface.rebuild_hyperlinks();
-    } else if !frame.rows.is_empty() {
-        let surface = cache.as_mut().expect("cache hit without a cache");
-        if surface.virtual_placeholder_rows.len() != usize::from(inner.height) {
-            surface
-                .virtual_placeholder_rows
-                .resize_with(usize::from(inner.height), Vec::new);
-        }
-        if surface.hyperlink_rows.len() != usize::from(inner.height) {
-            surface
-                .hyperlink_rows
-                .resize_with(usize::from(inner.height), Vec::new);
-        }
-        for row in &frame.rows {
-            if row.y < 0 || row.y >= i32::from(inner.height) {
-                continue;
-            }
-            let ry = row.y as u16;
-            // Rewritten rows drop their stale cells — a shrunk row or a
-            // narrowed wide grapheme must not keep old paint or marks.
-            for x in 0..inner.width {
-                surface.buf[(x, ry)].reset();
-            }
-            paint_row(
-                &mut surface.buf,
-                &mut surface.virtual_placeholder_rows[ry as usize],
-                row,
-                &frame,
-                &paint,
-                inner.width,
-            );
-            mark_row_wide_tail_slots(&mut surface.buf, ry);
-            // Incremental hyperlink refresh: scan only dirty rows.
-            surface.hyperlink_rows[usize::from(ry)] = vt
-                .viewport_row_hyperlinks(ry, inner.width)
-                .unwrap_or_default();
-        }
-        surface.vt_id = vt.id();
-        surface.paint = paint;
-        surface.colors = frame.colors.clone();
-        surface.rebuild_hyperlinks();
+        surface.colors = frame.colors;
     }
     let _ = vt.clean();
 
-    // Replay the cached surface: every cell, `Skip` marks included,
-    // arrives in one slice copy per row — no FFI, no width rescans.
-    let cache = cache.as_ref().expect("surface built above");
-    let blit_w = inner
-        .width
-        .min(cache.buf.area.width)
-        .min(buf.area.width.saturating_sub(inner.x));
-    let blit_h = inner
-        .height
-        .min(cache.buf.area.height)
-        .min(buf.area.height.saturating_sub(inner.y));
-    for ry in 0..blit_h {
-        let src = usize::from(ry) * usize::from(cache.buf.area.width);
-        let dst = usize::from(inner.y + ry) * usize::from(buf.area.width) + usize::from(inner.x);
-        let span = usize::from(blit_w);
-        buf.content[dst..dst + span].clone_from_slice(&cache.buf.content[src..src + span]);
-    }
+    surface.blit(inner, buf);
 
     let (settled_pos, settled_vis) = if suppressed {
         (None, false)
@@ -207,20 +151,6 @@ pub(super) fn draw_terminal_counted(
     )
 }
 
-fn surface_for(vt_id: u64, frame: &hc_vt::Frame, paint: &Paint, inner: Rect) -> PaneRenderCache {
-    PaneRenderCache {
-        vt_id,
-        width: inner.width,
-        height: inner.height,
-        paint: *paint,
-        colors: frame.colors.clone(),
-        buf: Buffer::empty(Rect::new(0, 0, inner.width, inner.height)),
-        hyperlinks: Vec::new(),
-        hyperlink_rows: vec![Vec::new(); usize::from(inner.height)],
-        virtual_placeholder_rows: vec![Vec::new(); usize::from(inner.height)],
-    }
-}
-
 /// Paint one VT row into a pane-local cache buffer: physical columns,
 /// spacer tails unwritten, wide heads blanked at the clip edge, and Kitty
 /// `U+10EEEE` virtual placeholder cells extracted & blanked so they never
@@ -234,7 +164,7 @@ fn paint_row(
     max_cols: u16,
 ) {
     row_placeholders.clear();
-    let y = row.y as u16;
+    let y = 0;
     let mut prev_placeholder = None;
     for (col, cell) in row.cells.iter().enumerate() {
         if col >= usize::from(max_cols) {

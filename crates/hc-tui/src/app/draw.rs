@@ -264,6 +264,9 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
             );
         }
         if used_cache {
+            probe
+                .cells_updated
+                .fetch_add(pane.changed_surface_cells(), Ordering::Relaxed);
             for span in pane.cached_hyperlinks() {
                 frame_links.insert_span(content, span);
             }
