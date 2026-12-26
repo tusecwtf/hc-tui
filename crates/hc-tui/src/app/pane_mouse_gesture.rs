@@ -239,11 +239,24 @@ impl App {
         // hc treats mouse DATA as ownership activity, even in mode 1003.
         // Consume the focus click without creating a release gesture. A
         // second click in the focused pane is real application input.
-        if reporting && !self.shell.auto_claim_size && self.pane.pointer_would_claim() {
-            if focus_changed && is_local_selection_press(mouse) {
+        if !self.shell.auto_claim_size && self.pane.pointer_would_claim() {
+            let wheel = matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp
+                    | MouseEventKind::ScrollDown
+                    | MouseEventKind::ScrollLeft
+                    | MouseEventKind::ScrollRight
+            );
+            let child_wheel = wheel
+                && !is_shift_scroll(mouse)
+                && (reporting
+                    || self.pane.vt_ref().is_some_and(|vt| {
+                        vt.alt_screen() == Ok(true) && vt.mode(1007) == Ok(true)
+                    }));
+            if focus_changed && ((reporting && is_local_selection_press(mouse)) || child_wheel) {
                 return MouseOutcome::Changed;
             }
-            if mouse.kind == MouseEventKind::Moved {
+            if reporting && mouse.kind == MouseEventKind::Moved {
                 return MouseOutcome::Forwarded;
             }
         }

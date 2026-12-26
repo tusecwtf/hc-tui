@@ -95,7 +95,7 @@ changes the view and the input destination. The program keeps its current grid
 even when this client previously sized it and the local window changed while
 the pane was hidden. A passive attach advertises the last known program grid
 because hc 0.1.23 can choose a resumed viewer when nobody has taken control.
-A plain focus click and hover over a passive mouse-reporting pane stay local.
+A focus click, hover or first wheel event over a passive mouse-reporting pane stays local.
 A subsequent click in the focused pane reaches the program as usual.
 `ui.auto_claim_size = true` retains automatic takeover on local navigation.
 

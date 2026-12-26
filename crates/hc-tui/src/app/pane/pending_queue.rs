@@ -209,6 +209,7 @@ impl Pane {
                                 }
                             }
                             if claiming
+                                && live.spec.role == Role::Active
                                 && !live.positive_focus_sent
                                 && self.outer_focus == Some(true)
                             {

@@ -184,3 +184,83 @@ async fn switching_before_a_queued_mode_change_uses_that_mode_for_the_very_first
         b"\x1b[200~hello\x1b[201~"
     );
 }
+
+#[tokio::test]
+async fn wheel_focus_does_not_send_mouse_or_alternate_scroll_input_to_a_passive_split() {
+    for alternate in [false, true] {
+        let (mut app, mut term, mut left, mut right) = split().await;
+        if alternate {
+            right
+                .send_stream(CH, Kind::Data, b"\x1b[?1003l\x1b[?1049h\x1b[?1007h")
+                .await;
+            while app.observers["t2"].vt_ref().unwrap().alt_screen() != Ok(true) {
+                drive_one(&mut app).await;
+            }
+            draw_now(&mut app, &mut term);
+        }
+        let area = app
+            .hit_map
+            .panes
+            .iter()
+            .find(|p| p.pane_id == "t2")
+            .unwrap()
+            .inner_rect;
+        app.on_input(mouse(MouseEventKind::ScrollUp, area.x + 3, area.y + 8), 120);
+        assert_eq!(app.focused.as_deref(), Some("t2"));
+        assert_eq!(app.pane.vt_ref().unwrap().size(), Ok((110, 35)));
+        assert_no_claiming_or_focus_frames(&mut left, 30).await;
+        assert_no_claiming_or_focus_frames(&mut right, 30).await;
+    }
+}
+
+#[tokio::test]
+async fn a_release_after_a_foreign_resize_targets_the_cropped_cell_or_pixel_without_claiming() {
+    for pixels in [false, true] {
+        let (mut app, mut term, _left, mut right) = split().await;
+        app.focus_pane("t2".into());
+        draw_now(&mut app, &mut term);
+        let area = app
+            .hit_map
+            .panes
+            .iter()
+            .find(|p| p.pane_id == "t2")
+            .unwrap()
+            .inner_rect;
+        let event = |kind| mouse(kind, area.x + 2, area.y + 8);
+        app.on_input(event(MouseEventKind::Down(MouseButton::Left)), 120);
+        let resize = read_kind(&mut right, Kind::Resize).await;
+        let _press = read_kind(&mut right, Kind::Data).await;
+        right.send_stream(CH, Kind::Resize, &resize.payload).await;
+        right.send_stream(CH, Kind::Resize, &[120, 0, 55, 0]).await;
+        let mut update = b"\x1b[55;115H".to_vec();
+        if pixels {
+            update.extend_from_slice(b"\x1b[?1016h");
+        }
+        right.send_stream(CH, Kind::Data, &update).await;
+        while app.pane.vt_ref().unwrap().active_cursor() != Ok((114, 54)) {
+            drive_one(&mut app).await;
+        }
+        draw_now(&mut app, &mut term);
+        let hit = app
+            .hit_map
+            .panes
+            .iter()
+            .find(|p| p.pane_id == "t2")
+            .unwrap();
+        assert!(hit.origin.0 > 0 && hit.origin.1 > 0);
+        let (cx, cy) = hit.vt_cell(area.x + 2, area.y + 8);
+        let (cw, ch) = app.pane.vt_ref().unwrap().cell_px();
+        let (x, y) = if pixels {
+            // Ghostty reports absolute pixel positions, while SGR cell
+            // coordinates below are one-based.
+            (u32::from(cx) * cw + cw / 2, u32::from(cy) * ch + ch / 2)
+        } else {
+            (u32::from(cx) + 1, u32::from(cy) + 1)
+        };
+        app.on_input(event(MouseEventKind::Up(MouseButton::Left)), 120);
+        let release = read_kind(&mut right, Kind::Data).await;
+        assert_eq!(release.payload, format!("\x1b[<0;{x};{y}m").as_bytes());
+        assert!(app.pane.has_size_mismatch());
+        assert_no_claiming_or_focus_frames(&mut right, 30).await;
+    }
+}

@@ -119,6 +119,25 @@ impl App {
                 input.position = MousePosition::Pixels { x, y };
             }
         }
+        // A claiming press is sent after RESIZE in the new pane grid.
+        // A release never resizes. If another client resized mid-gesture,
+        // translate it into the (possibly cropped) program grid still live.
+        if hit.origin != (0, 0)
+            && (input.action == MouseAction::Release || !self.pane.pointer_would_claim())
+        {
+            match &mut input.position {
+                MousePosition::Cell { column, row } => {
+                    (*column, *row) = hit.vt_cell(mouse.col, mouse.row);
+                }
+                MousePosition::Pixels { x, y } => {
+                    if let Some(vt) = self.pane.vt_ref() {
+                        let (cw, ch) = vt.cell_px();
+                        *x = x.saturating_add(u32::from(hit.origin.0).saturating_mul(cw));
+                        *y = y.saturating_add(u32::from(hit.origin.1).saturating_mul(ch));
+                    }
+                }
+            }
+        }
         let mut changed = false;
         if self.pane.target() == Some(hit.pane_id.as_str()) {
             if mouse.kind != MouseEventKind::Moved {

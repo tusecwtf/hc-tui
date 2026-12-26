@@ -69,6 +69,10 @@ impl Pane {
         self.sweep_parked();
         match &mut self.state {
             State::Live(live) => {
+                // A focus gain waiting behind a full writer is now obsolete.
+                self.pending
+                    .retain(|item| !matches!(item, Pending::Control(Out::Focus(true))));
+                live.desired_focus = None;
                 let painted = !live.paint_gate.await_paint() && self.vt.is_some();
                 if painted {
                     self.flush_pending();

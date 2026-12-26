@@ -122,3 +122,31 @@ async fn active_to_size_lease_drops_queued_pending_input_too() {
     paint(&mut pane, &mut rx, &mut active, b"focused again").await;
     no_kind(&mut active, CH, &[Kind::Data], 40).await;
 }
+
+#[tokio::test]
+async fn demotion_cancels_a_focus_gain_still_waiting_behind_a_full_writer() {
+    let (mut pane, mut rx, mut accept) = rig();
+    pane.want(Some(spec(Role::Active)));
+    let mut core = serve(&mut accept, true).await;
+    step_until_live(&mut pane, &mut rx).await;
+    paint(&mut pane, &mut rx, &mut core, b"ready").await;
+    assert_eq!(read_kind(&mut core, CH, Kind::Focus).await.payload, [1]);
+    pane.focused(false);
+    assert_eq!(read_kind(&mut core, CH, Kind::Focus).await.payload, [0]);
+    let State::Live(live) = &pane.state else {
+        panic!("live")
+    };
+    for _ in 0..OUT_QUEUE {
+        live.out
+            .try_send(Out::Input(b"x".to_vec()))
+            .unwrap_or_else(|_| panic!("writer queue"));
+    }
+    pane.focused(true);
+    assert!(!pane.pending.is_empty());
+    assert!(pane.demote_to_standby());
+    assert!(pane.pending.is_empty());
+    for _ in 0..OUT_QUEUE {
+        assert_eq!(read_kind(&mut core, CH, Kind::Data).await.payload, b"x");
+    }
+    no_kind(&mut core, CH, &[Kind::Focus, Kind::Resize], 30).await;
+}
