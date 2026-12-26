@@ -103,7 +103,7 @@ pub struct DesiredTab {
     pub layout: Option<LayoutSpec>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesiredSpace {
     pub raw_space: String,
     pub initial_name: String,
@@ -113,6 +113,18 @@ pub struct DesiredSpace {
     pub auto_heal_names: Vec<String>,
     pub folder: String,
     pub tabs: Vec<DesiredTab>,
+}
+
+impl std::hash::Hash for DesiredSpace {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // `initial_name` is unused during reconciliation; omit it so live cwd
+        // changes never invalidate the sync fingerprint spuriously.
+        self.raw_space.hash(state);
+        self.custom_name.hash(state);
+        self.auto_heal_names.hash(state);
+        self.folder.hash(state);
+        self.tabs.hash(state);
+    }
 }
 
 fn folder_basename(path: &str) -> Option<&str> {
@@ -331,12 +343,27 @@ pub(crate) fn reconcile_document(
                 .iter_mut()
                 .find(|t| t.get("id").and_then(Value::as_str) == Some(&d_tab.raw_tab))
             {
-                if let Some(custom_name) = &d_tab.custom_name
-                    && tab.get("name").and_then(Value::as_str) != Some(custom_name.as_str())
-                    && let Some(obj) = tab.as_object_mut()
-                {
-                    obj.insert("name".into(), Value::String(custom_name.clone()));
-                    changed = true;
+                match &d_tab.custom_name {
+                    Some(custom_name)
+                        if tab.get("name").and_then(Value::as_str)
+                            != Some(custom_name.as_str()) =>
+                    {
+                        if let Some(obj) = tab.as_object_mut() {
+                            obj.insert("name".into(), Value::String(custom_name.clone()));
+                            changed = true;
+                        }
+                    }
+                    None if tab
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| !name.is_empty()) =>
+                    {
+                        if let Some(obj) = tab.as_object_mut() {
+                            obj.insert("name".into(), Value::String(String::new()));
+                            changed = true;
+                        }
+                    }
+                    _ => {}
                 }
                 for term in &d_tab.local_terminals {
                     if !term.is_empty() && existing_terms.insert(term.clone()) {
@@ -498,4 +525,47 @@ fn prune_node(node: &mut Value, live: &BTreeSet<String>) -> (bool, bool) {
         }
     }
     (any_remaining, mutated)
+}
+
+#[cfg(test)]
+mod clear_tab_name_tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_clears_custom_tab_name_when_plan_sets_none() {
+        let existing = json!({
+            "spaces": [{
+                "id": "sp1",
+                "name": "",
+                "folder": "/home/user/acme-shop",
+                "tabs": [{
+                    "id": "tb1",
+                    "name": "Old Tab",
+                    "root": { "type": "block", "content": { "terminal": "t1" } }
+                }]
+            }]
+        });
+        let plan = SyncPlan {
+            machine: None,
+            live_local_terminals: BTreeSet::from(["t1".into()]),
+            spaces: vec![DesiredSpace {
+                raw_space: "sp1".into(),
+                initial_name: "acme-shop".into(),
+                custom_name: None,
+                auto_heal_names: Vec::new(),
+                folder: "/home/user/acme-shop".into(),
+                tabs: vec![DesiredTab {
+                    raw_tab: "tb1".into(),
+                    custom_name: None,
+                    local_terminals: vec!["t1".into()],
+                    layout: None,
+                }],
+            }],
+        };
+        let patched = reconcile_document(&existing, 2, &plan)
+            .unwrap()
+            .expect("tab name should clear");
+        assert_eq!(patched["spaces"][0]["tabs"][0]["name"], "");
+        assert!(reconcile_document(&patched, 3, &plan).unwrap().is_none());
+    }
 }

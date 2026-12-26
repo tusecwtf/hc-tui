@@ -27,21 +27,43 @@ const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(super) struct BackoffState {
-    entries: BTreeMap<Option<String>, (u32, Instant)>,
+    entries: BTreeMap<Option<String>, (u32, Option<Instant>)>,
 }
 
 impl BackoffState {
     fn is_cooling_down(&self, key: &Option<String>, now: Instant) -> bool {
-        self.entries.get(key).is_some_and(|(_, until)| now < *until)
+        self.entries
+            .get(key)
+            .and_then(|(_, until)| *until)
+            .is_some_and(|until| now < until)
+    }
+
+    fn clear_expired(&mut self, key: &Option<String>, now: Instant) {
+        if let Some((_, until)) = self.entries.get_mut(key)
+            && until.is_some_and(|deadline| now >= deadline)
+        {
+            *until = None;
+        }
+    }
+
+    fn earliest_expiry(&self) -> Option<Instant> {
+        self.entries.values().filter_map(|(_, until)| *until).min()
+    }
+
+    fn has_due(&self, now: Instant) -> bool {
+        self.entries
+            .values()
+            .filter_map(|(_, until)| *until)
+            .any(|until| now >= until)
     }
 
     fn record_failure(&mut self, key: Option<String>, now: Instant) {
-        let entry = self.entries.entry(key).or_insert((0, now));
+        let entry = self.entries.entry(key).or_insert((0, None));
         let delay = BACKOFF_INITIAL
             .saturating_mul(1u32 << entry.0.min(6))
             .min(BACKOFF_MAX);
         entry.0 = entry.0.saturating_add(1);
-        entry.1 = now + delay;
+        entry.1 = Some(now + delay);
     }
 
     fn clear(&mut self, key: &Option<String>) {
@@ -167,6 +189,30 @@ impl App {
         ));
     }
 
+    pub(super) fn herdr_app_backoff_deadline(&self) -> Option<Instant> {
+        if !self.shell.register_herdr_app_terminals {
+            return None;
+        }
+        self.herdr_app_backoff
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .earliest_expiry()
+    }
+
+    pub(super) fn tick_herdr_app_sync(&mut self, now: Instant) {
+        if !self.shell.register_herdr_app_terminals {
+            return;
+        }
+        let due = self
+            .herdr_app_backoff
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_due(now);
+        if due {
+            self.sync_herdr_app_documents();
+        }
+    }
+
     pub(super) fn sync_herdr_app_documents(&mut self) {
         if !self.shell.register_herdr_app_terminals {
             return;
@@ -184,6 +230,7 @@ impl App {
             return;
         };
 
+        let now = Instant::now();
         let mut machines: Vec<Option<String>> = vec![None];
         for m in self.view.machines.as_deref().unwrap_or_default() {
             if !m.temporary
@@ -195,13 +242,15 @@ impl App {
         }
 
         for machine in machines {
-            if self
-                .herdr_app_backoff
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_cooling_down(&machine, Instant::now())
             {
-                continue;
+                let mut backoff = self
+                    .herdr_app_backoff
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if backoff.is_cooling_down(&machine, now) {
+                    continue;
+                }
+                backoff.clear_expired(&machine, now);
             }
             let hc_key = DocKey {
                 machine: machine.clone(),
@@ -257,11 +306,24 @@ impl App {
                         clear_if_matching(&self.herdr_app_synced, &machine, &marker);
                     }
                 }
-                Ok(None) | Err(_) => {
+                Ok(None) => {
+                    self.herdr_app_backoff
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clear(&machine);
                     self.herdr_app_synced
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(machine, marker);
+                }
+                Err(_) => {
+                    self.probe
+                        .herdr_app_sync_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.herdr_app_backoff
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_failure(machine, now);
                 }
             }
         }
@@ -381,32 +443,44 @@ impl App {
             };
             let auto_heal_names = if ws.custom_label {
                 Vec::new()
-            } else if let Some(adoption) = own
-                .adoptions
-                .get(&crate::project::layout_key(machine, &ws.workspace_id))
-                .or_else(|| {
-                    own.adoptions
-                        .values()
-                        .find(|a| a.machine.as_deref() == machine && a.space == raw_space)
-                })
-                .filter(|a| !a.custom_label)
-            {
+            } else {
                 let mut names = Vec::new();
-                if !adoption.name.is_empty() {
-                    names.push(adoption.name.clone());
-                }
-                if let Some(base) = folder
-                    .trim_end_matches(['/', '\\'])
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .filter(|seg| !seg.is_empty())
-                    && !names.iter().any(|n| n == base)
+                let push_unique = |list: &mut Vec<String>, candidate: &str| {
+                    if !candidate.is_empty() && !list.iter().any(|n| n == candidate) {
+                        list.push(candidate.to_owned());
+                    }
+                };
+                if let Some(adoption) = own
+                    .adoptions
+                    .get(&crate::project::layout_key(machine, &ws.workspace_id))
+                    .or_else(|| {
+                        own.adoptions
+                            .values()
+                            .find(|a| a.machine.as_deref() == machine && a.space == raw_space)
+                    })
+                    .filter(|a| !a.custom_label)
                 {
-                    names.push(base.to_owned());
+                    push_unique(&mut names, &adoption.name);
+                }
+                fn path_base(path: &str) -> &str {
+                    path.trim_end_matches(['/', '\\'])
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or("")
+                }
+                push_unique(&mut names, path_base(&folder));
+                for pane in &ws_panes {
+                    if let Some(term) = self.view.inventory.get(&pane.pane_id) {
+                        let live_cwd = term
+                            .foreground
+                            .as_ref()
+                            .map(|fg| fg.cwd.as_str())
+                            .filter(|cwd| !cwd.is_empty())
+                            .unwrap_or(term.cwd.as_str());
+                        push_unique(&mut names, path_base(live_cwd));
+                    }
                 }
                 names
-            } else {
-                Vec::new()
             };
             spaces.push(DesiredSpace {
                 raw_space,
@@ -423,5 +497,108 @@ impl App {
             spaces,
             live_local_terminals,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_exposes_earliest_expiry_and_clears_expired_without_spinning() {
+        let mut backoff = BackoffState::default();
+        let t0 = Instant::now();
+        assert_eq!(backoff.earliest_expiry(), None);
+        backoff.record_failure(None, t0);
+        let first = backoff.earliest_expiry().expect("armed deadline");
+        assert!(first > t0);
+        assert!(!backoff.has_due(t0));
+        assert!(backoff.has_due(first));
+        backoff.clear_expired(&None, first);
+        assert_eq!(backoff.earliest_expiry(), None);
+        assert!(!backoff.has_due(first));
+    }
+
+    #[test]
+    fn plan_fingerprint_ignores_unused_initial_name() {
+        let make_plan = |initial: &str| SyncPlan {
+            machine: None,
+            live_local_terminals: BTreeSet::from(["t1".into()]),
+            spaces: vec![DesiredSpace {
+                raw_space: "sp1".into(),
+                initial_name: initial.into(),
+                custom_name: None,
+                auto_heal_names: Vec::new(),
+                folder: "/home/user/acme-shop".into(),
+                tabs: vec![DesiredTab {
+                    raw_tab: "tb1".into(),
+                    custom_name: None,
+                    local_terminals: vec!["t1".into()],
+                    layout: None,
+                }],
+            }],
+        };
+        assert_eq!(
+            plan_fingerprint(&make_plan("acme-shop")),
+            plan_fingerprint(&make_plan("subdir"))
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_error_increments_counter_and_arms_backoff() {
+        let mut app = crate::app::tests::app();
+        app.shell.register_herdr_app_terminals = true;
+        let (tx, _rx) = mpsc::channel(4);
+        app.herdr_app_sync_tx = Some(tx);
+        app.view.core = Some(hc_proto::hello::CoreInfo {
+            id: "core-1".into(),
+            name: "host-a".into(),
+            hostname: None,
+        });
+        app.view.link = Link::Online;
+        app.view.rpc = Link::Online;
+        let mut term = crate::sidebar::fixture::term("t1");
+        term.labels.insert("herdr.space".into(), "sp1".into());
+        term.labels.insert("herdr.tab".into(), "tb1".into());
+        let mut inv = hc_proto::inventory::Inventory::default();
+        let _ = inv.replace(1, vec![term]);
+        app.view.inventory = Arc::new(inv);
+        let docs = Arc::make_mut(&mut app.view.documents);
+        docs.insert(
+            DocKey {
+                machine: None,
+                name: "hc-tui".into(),
+            },
+            Arc::new(hc_proto::watch::Document {
+                value: serde_json::json!({"schema": 1}),
+                version: 1,
+                read: true,
+                fetching: false,
+                error: None,
+            }),
+        );
+        docs.insert(
+            DocKey {
+                machine: None,
+                name: "herdr-app".into(),
+            },
+            Arc::new(hc_proto::watch::Document {
+                value: serde_json::json!(["malformed"]),
+                version: 1,
+                read: true,
+                fetching: false,
+                error: None,
+            }),
+        );
+        app.refresh_projection();
+        app.sync_herdr_app_documents();
+        assert_eq!(
+            app.probe
+                .herdr_app_sync_errors
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(app.herdr_app_backoff_deadline().is_some());
+        assert!(app.herdr_app_synced.lock().unwrap().get(&None).is_none());
     }
 }

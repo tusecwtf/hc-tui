@@ -181,6 +181,7 @@ impl App {
                     .and_then(|wait| wait.deadline),
             )
             .chain(self.image_read.as_ref().map(|read| read.deadline))
+            .chain(self.herdr_app_backoff_deadline())
             .chain(self.install_tick_deadline())
             .chain(self.audio_preview_deadline())
             .chain(self.interactive_timer.deadline())
@@ -488,6 +489,7 @@ impl App {
             self.tick_worktree_remove(now);
             self.tick_viewport_sync(now);
             self.tick_idle_compression(now);
+            self.tick_herdr_app_sync(now);
         }
         if kind.drains() || serviced_pane {
             self.drain_bells();
