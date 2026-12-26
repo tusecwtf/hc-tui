@@ -125,8 +125,7 @@ pub(crate) fn read_text() -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        // wired to windows::read_text on integration
-        Ok(None)
+        windows::read_text()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
