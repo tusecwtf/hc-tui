@@ -6,22 +6,55 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- Windows OpenConsole support with Zig 0.16.0 cross-build wrappers (`tools/zig-cc-win-gnu.sh`, `tools/zig-ar-win-gnu.sh`, `tools/bin/x86_64-w64-mingw32-dlltool`), adaptive background/interactive frame scheduling with a 500 ms `InteractiveTimerLease`, Win32 input decoding (bracketed pastes, Enter pairs, AltGr, key releases), `LOCALAPPDATA`/`USERPROFILE` state and update-check path resolution, Windows `.trigger` polling for live `HC_TUI_DIAG` snapshots, kill-on-close Job Objects for Windows `ssh`/`docker` child transports, and console-close graceful detach (`CTRL_CLOSE_EVENT`, `CTRL_LOGOFF_EVENT`, `CTRL_SHUTDOWN_EVENT`; `SIGHUP`/`SIGTERM` on Unix).
+- Win32 clipboard image reading for remote paste (`PNG`, `image/png`, `CF_DIB`/`CF_DIBV5`, and single Explorer-copied PNG/JPEG/BMP files via `CF_HDROP`, re-encoded to PNG ≤ 8 MiB in a short-lived `--internal-windows-clipboard-image` helper subprocess).
+- `[ui] auto_claim_size` (default `false`) to restore classic navigation-time terminal size claiming for single-user workflows.
+- Kitty graphics `U=1` virtual placeholder support: `hc-vt` exposes `KittyVirtualPlacement` and `kitty_virtual_placements()`, adjacent cells merge into rectangular placements with proportional source cropping for scrolled rows, orphan `U+10EEEE` cells blank cleanly (stripping foreground, underline, and strikethrough), and `program_env()` sets `PI_NO_KITTY_PLACEHOLDERS=1` alongside `HERDR_ENV=1`.
+- Native `Ctrl+Shift+Click` path copy, Windows path parsing, `{cwd}` resolution, and local Win32 clipboard text write deduplication (preferring OSC 52 over SSH, WSL, and VS Code).
+- Owner-core remote `hc-tui` layout document sync, translating between viewer-scoped `<len>:<machine>/<local>` keys and owner-local `0:/<local>` keys across remote cores.
+- Full-lifecycle surgical `herdr-app` document CAS reconciliation under `[experimental] register_herdr_app_terminals = true` (pre-existing and live spaces, tabs, splits with `row`/`col` orientation and relative weights, custom renames, and closed terminals, with 1 s–60 s backoff and 1-RTT cached CAS).
+- Width-independent L1/L2 viewport anchoring across in-place column reflows, cold reconnects, two-phase history backfill promotion, and copy mode (Ghostty `TrackedRow`, 64-bit FNV-1a logical-line hashes, neighbor hashes, UTF-8 char offsets, and `center_ratio` fallback).
+- Opt-out L3 cross-client viewport anchor sync via per-machine `hc-tui-viewport` documents (`[ui] viewport_sync`, default `true`): 500 ms debounce, 1-RTT cached CAS with single conflict retry keeping the newer `updated_ms`, 64-entry cap, incarnation verification, and passive repositioning without claiming PTY size ownership or emitting `RESIZE`. A local suppression latch releases after 5 s idle at live tail when a newer remote `Pinned` anchor is present.
+- `ClearPane` (scroll to bottom, clear local VT scrollback via `CSI 3 J`, forward `Ctrl+L`) and `EditScrollback` (export unwrapped logical scrollback to a private `0600` temp file and launch the configured editor or external opener).
+- Soft-wrap-aware double-click word selection (unwrapping up to 16 consecutive rows each side) and `Ctrl+Hover` link spans highlighted with `Modifier::UNDERLINED`.
+- Tab-bar right-side `Zoom` (`ZOOM`, accented) and async non-blocking `Command` status segments (`sh -c` on Unix, `cmd /C` with `CREATE_NO_WINDOW` on Windows) scheduled alongside minute-aligned clock ticks.
+- Detached native desktop notification dispatch for `[ui.toast] delivery = "system"` on Linux (`notify-send`) and macOS (`osascript`), falling back to OSC 9/99 over SSH, in tests, on Windows, and when no native notifier is available.
+- Horizontal panning and clamped `+pan` size badge display when viewing a program grid wider than the local pane.
+- Three-client multi-DPI real-core stress suite (`three_client_stress`) verifying fullscreen diff updates, massive inline scrollback L3 sync, local resize breakpoint continuity, and live sidebar `cd` workspace updates.
+
 ### Changed
 
 - A passive size mismatch now offers **Fit** in the tab bar or mobile header and **Fit terminal to pane** in the focused pane's menu. The action leaves terminal cells and notifications visible.
 - Each pane compares dirty VT rows against its local cell buffer, including styles and wide glyphs. Repeating an identical screen no longer clears the buffer. Diagnostics report actual cell changes in `loop.cells_updated`.
 - Ordinary pane output no longer waits for a post-resize idle timer. Completed synchronized frames appear on the next draw, and hiding the cursor no longer delays ordinary output.
 - Remote panes now receive history and live updates on one ordered attach. The first screen waits for that history once. A second snapshot can no longer replace the active pane during use.
+- SSH remote links now pass `-C` to compress terminal history replays, redraws, and JSON-RPC frames on slow or jittery links.
+- Tiled pane sessions unify `Role::Active`, `Role::Observe`, and tiled `Role::SizeLease` into one persistent `observe: false` session (`Role::Standby` ↔ `Role::Active`), paired with two-phase remote cold open (`history: 0` fast-boot active wire plus an off-tab paced backfill hydrator) while keeping `size_leases` strictly for hidden persistent floats.
+- Idle off-screen `Standby` panes run one bounded incremental Ghostty scrollback compression step per 2 s tick, stale `PaneRenderCache` entries evict after 30 s idle, and scrollback search chunks into 2,048-row `screen_line_window` passes.
+- Noisy off-tab remote standbys throttle to 500 ms coalescing and lazily suspend after 15 s and 512 KiB of continuous background traffic until revisited.
+- Weak-network transport and render hot-path optimizations: proactive `AttachConn` liveness probes (15 s idle / 10 s timeout) with Watcher cross-trigger, 10 s writer timeout, 45 s stable-period backoff with ±20% jitter, active-stream `CREDIT` batching (64 KiB / 16 KiB drained / 100 ms timer), 32 ms / 4-frame interactive burst budget, explicit `CUP` after non-ASCII cells, `\x1b[2J` only on first frame or shrink, `hc-vt` `next_dirty()` + `get_multi()` with `CELL_HAS_STYLING`, incremental per-row hyperlink updates, and single-pass extended-underline flattening.
+- RPC, probe, and diagnostic hygiene: per-machine `seen` write lanes with 60 s idle cleanup, idle `branch_probe` and empty remote `waiting` lane pruning, skipping local Windows `ps` probes, 300 s backoff on failed `ps` probes, `core_id`-keyed `HomeCache`, 20 s quiet remote waiting probes, up to 64 coalesced watcher events per `publish()`, BEL bursts capped to 8 per drain, Ghostty `OPT_COLOR_SCHEME` (`CSI ? 996 n`) wired to `HostFacts`, combined throttled `COLOR_QUERY`/`SCHEME_QUERY`, mouse/Kitty reassertion on focus regain, and worker-error/compression/cached-pane diag counters.
+- `CursorPositionSettleState` tightens normal caret settle timing from 20 ms to 12 ms (100 ms max hold), and Windows target compilation warnings are cleared.
 
 ### Fixed
 
 - Size takeover preserves a transcript's visible position while the program clears and reprints history. The existing pane buffer resumes at matching text, with bounded fallback if the program has replaced the screen.
+- Inline resize checkpoint capture now detects relative cursor-up erase redraws (`CSI A/F`), prefers stable transcript landmarks over ticking status chrome, and preserves legacy resize anchors.
 - Wheel navigation into a passive pane no longer claims its size. Mouse releases keep the correct cell or pixel position if a second viewer changes the program grid mid-drag.
 - Switching and immediately pasting now honors mode changes already delivered for the target pane. Explicit scrolling can reach the bottom of a tall grid even when the program parks its cursor at the top.
 - Passive viewing keeps local font metrics and in-band geometry reports out of the program's input. Taking control advertises the most recently measured cell size.
-- Returning to a background pane consumes its pending local output before drawing when no preceding event is outstanding. Background panes flush at most 100 ms after small updates arrive.
+- Returning to a background pane consumes its pending local output before drawing when no preceding event is outstanding. Background panes flush at most 100 ms after small updates arrive locally (500 ms for remote standbys).
 - A small local pane now follows the live cursor and can scroll through a wider or taller program grid without resizing the application. Selection, links, inline images and copy mode follow that viewport.
 - Tiled pane and tab navigation now keeps the program grid stable by default, including first visits on hc 0.1.23 and returns after a local window or sidebar change. A focus click or hover over a passive mouse-reporting pane no longer takes size control. Fit resizes only the focused pane.
+- Core repaints and active repaints stage offscreen, relay resizes deduplicate, remote synchronized-output frames extend cleanly, and ConPTY multi-frame synchronized redraws coalesce inside `ResizeBurst`.
+- `Watcher` defers intermediate publications when all terminals of a still-`"connected"` remote machine vanish until `machine.list` confirms the state change; remote split layouts survive transient `doc.get` errors (`remote_hc_tui_ready`), and disconnected remote snapshots, focus, and VTs stay retained under the lifecycle banner.
+- Deterministic `(created_ms, terminal_id)` float tie-breaking with in-place `Active ↔ Standby` toggles, panic terminal restoration hooks, and single-char IME binding dispatch in Prefix, Navigate, and Copy modes.
+- Deferred sizing bootstrap until initial focus lands, hard-wrapped narrow replay matching, `auto_claim_size` startup preservation, `pane_scroll_to_offset` bottom-pinning fix (scrolling to bottom when offset or max is zero), and render-cache invalidation with redraw scheduling on late L3 `hc-tui-viewport` applies.
+- Skipped redundant `hc-tui-viewport` writes on alternate-screen panes and unchanged live tails.
+- Auto-named workspace labels continue following live `cwd`, and legacy auto-adopted `herdr-app` space names self-heal back to `""` when `custom_label` is `false`.
+- Cross-platform `opaque_id()` `RandomState` fallback (fixing workspace/tab creation on Windows), bounded Windows pending input queue (512), mouse button preservation across wheel events (cleared on focus loss), `auto_claim_size` clicks clearing `local_layout_geometry`, `NUL` sink for Windows `curl`, and clarified `hc-tui config check` and Settings `Integrations` messages.
 
 ## 0.1.55 — 2026-12-23
 
