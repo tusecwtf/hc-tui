@@ -322,6 +322,9 @@ pub fn spawn_with_session(
         &local.socket,
     );
     env.push(("PATH".into(), format!("{}:/usr/bin:/bin", stub.display())));
+    // The matrix inspects the PTY's OSC 52 clipboard. Simulate an SSH
+    // terminal so an installed wl-copy cannot take that write instead.
+    env.push(("SSH_CLIENT".into(), "host-a".into()));
     let args = remote
         .map(|host| vec!["--remote".to_string(), host.to_string()])
         .unwrap_or_default();

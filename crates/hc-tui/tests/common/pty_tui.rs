@@ -81,6 +81,7 @@ pub fn spawn_tui(env: &[(String, String)], args: &[String], cwd: &Path) -> Tui {
         .args(args)
         .env_clear()
         .envs(env.iter().cloned())
+        .env("HC_TUI_NO_UPDATE_CHECK", "1")
         .env("TERM", "xterm-256color")
         .env("HERDR_UI_TEST", "1")
         .current_dir(cwd);

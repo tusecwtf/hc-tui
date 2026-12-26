@@ -56,6 +56,7 @@ fn command(scratch: &ScratchEnv, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_hc-tui"));
     cmd.args(args)
         .env_clear()
+        .env("HC_TUI_NO_UPDATE_CHECK", "1")
         // PATH is literal: scratch bin/ (a --remote test must install a
         // fake ssh there first — OpenSSH can still read passwd-home
         // config despite the scratch HOME) plus the system dirs. Nothing

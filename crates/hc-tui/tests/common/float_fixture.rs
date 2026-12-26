@@ -33,8 +33,7 @@ pub fn spawn_through(scratch: &ScratchCore, stub: &Path, socket: &Path) -> Tui {
 
 /// The documented example, unchanged: a bare interactive shell popup —
 /// the persistent-float heuristic classifies it without any opt-in.
-/// Alt+arrows opt in to the four navigation chords the focused float
-/// intercepts.
+/// Alt+arrows navigate the tiled panes while the float is hidden.
 pub fn write_float_config(config_home: &Path) {
     let dir = config_home.join("herdr");
     fs::create_dir_all(&dir).unwrap();

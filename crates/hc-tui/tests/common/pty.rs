@@ -78,6 +78,7 @@ impl Pty {
             .args(args)
             .env_clear()
             .envs(envs.iter().map(|(k, v)| (OsStr::new(k), OsStr::new(v))))
+            .env("HC_TUI_NO_UPDATE_CHECK", "1")
             .current_dir(work)
             .stdin(dup())
             .stdout(dup())

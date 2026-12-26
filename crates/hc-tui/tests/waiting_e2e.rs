@@ -16,9 +16,12 @@
 
 #![cfg(unix)]
 
+#[path = "common/reporter.rs"]
+mod reporter;
 #[path = "../../hc-proto/tests/common/scratch.rs"]
 mod scratch;
 
+use reporter::reporter;
 use scratch::ScratchCore;
 
 use hc_proto::client::Client;
@@ -66,6 +69,7 @@ fn tui_env(scratch: &ScratchCore) -> Vec<(String, String)> {
         ("XDG_CONFIG_HOME".into(), root("config")),
         ("XDG_RUNTIME_DIR".into(), root("run")),
         ("HC_SESSION".into(), scratch.session.clone()),
+        ("HC_TUI_NO_UPDATE_CHECK".into(), "1".into()),
         (
             "HC_SOCKET".into(),
             local.socket.to_string_lossy().into_owned(),
@@ -254,16 +258,6 @@ async fn run(scratch: &ScratchCore, client: &Client, name: &str, argv: Vec<Strin
         .unwrap_or_else(|e| panic!("terminal.run {name}: {e}"));
 }
 
-/// A shell that reports `state` once over OSC 7501, then stays
-/// interactive — an agent that still answers typed input.
-fn reporter(state: &str) -> Vec<String> {
-    vec![
-        "sh".into(),
-        "-c".into(),
-        format!("printf '\\033]7501;state={state}\\033\\\\'; exec sh"),
-    ]
-}
-
 /// The foreground pid the core reports for one terminal — retried
 /// while the fg resolution catches up with the spawn.
 async fn foreground_pid(client: &Client, name: &str) -> i32 {
@@ -315,10 +309,10 @@ async fn waiting_process_layer_shows_and_clears() {
         client.explain_unavailable("machine.exec").is_none(),
         "the pinned core must offer machine.exec for the process layer"
     );
+    run(&scratch, &client, "wait-ps", reporter("idle:app=devin")).await;
     let tui = spawn_tui(&scratch);
     let mut vt = Vt::new(COLS, ROWS, 4096);
 
-    run(&scratch, &client, "wait-ps", reporter("idle:app=devin")).await;
     // `app` replaces `name` as the row label — `display_agent` rule.
     until_screen(&tui, &mut vt, |v| screen(v).contains("devin"), "agent row").await;
     // The tool shell must start past the ~20 s agent-start window.
@@ -326,7 +320,8 @@ async fn waiting_process_layer_shows_and_clears() {
 
     // A background `sh -c` of the agent's interactive shell — exactly
     // the generic layer's evidence.
-    tui.type_keys(b"sh -c 'sleep 60' &\r");
+    // Keep the shell in the process tree even when it can exec its last command.
+    tui.type_keys(b"sh -c 'sleep 60; exit $?' &\r");
     until_screen(&tui, &mut vt, shows_waiting, "Waiting overlay").await;
     capture("waiting-process", &vt);
 
@@ -351,9 +346,6 @@ async fn waiting_claude_sessions_file_shows_and_clears() {
             "the pinned core must offer {method} for the Claude layer"
         );
     }
-    let tui = spawn_tui(&scratch);
-    let mut vt = Vt::new(COLS, ROWS, 4096);
-
     run(
         &scratch,
         &client,
@@ -361,6 +353,9 @@ async fn waiting_claude_sessions_file_shows_and_clears() {
         reporter("idle:app=claude-code"),
     )
     .await;
+    let tui = spawn_tui(&scratch);
+    let mut vt = Vt::new(COLS, ROWS, 4096);
+
     until_screen(
         &tui,
         &mut vt,

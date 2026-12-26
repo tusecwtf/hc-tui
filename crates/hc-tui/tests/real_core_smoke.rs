@@ -19,10 +19,13 @@
 
 #[path = "common/pty_io.rs"]
 mod pty_io;
+#[path = "common/reporter.rs"]
+mod reporter;
 #[path = "../../hc-proto/tests/common/scratch.rs"]
 mod scratch;
 
 use pty_io::PtyIo;
+use reporter::reporter;
 use scratch::ScratchCore;
 
 use hc_proto::client::Client;
@@ -163,17 +166,6 @@ async fn run(scratch: &ScratchCore, client: &Client, name: &str, argv: Vec<Strin
         })
         .await
         .unwrap_or_else(|e| panic!("terminal.run {name}: {e}"));
-}
-
-/// Keep the reporting command alive while a child shell handles input.
-/// Replacing it with an interactive shell makes the core clear the OSC
-/// status on its next foreground sample, sometimes before the first draw.
-fn reporter(state: &str) -> Vec<String> {
-    vec![
-        "sh".into(),
-        "-c".into(),
-        format!("printf '\\033]7501;state={state}\\033\\\\'; sh; exit $?"),
-    ]
 }
 
 /// Live terminal count the core reports.

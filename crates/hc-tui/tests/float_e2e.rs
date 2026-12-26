@@ -58,6 +58,22 @@ use float_tap::Tap;
 use matrix::switch_via_sidebar;
 use pty::{screen, until};
 
+/// A shown float owns the arrow keys. Park it with its own binding,
+/// then exercise the tab binding from the underlying terminal.
+async fn park_and_switch(tui: &mut pty::Tui) {
+    tui.type_keys(b"\x1bf");
+    assert!(
+        until(tui, |v, _| screen(v).contains("MARK agent1"), "hide float").await,
+        "hiding the float did not reveal the first pane"
+    );
+    alt_arrow(tui, 'C');
+    assert!(
+        until(tui, |v, _| screen(v).contains("MARK agent2"), "tab-two").await,
+        "Alt+Right did not reveal tab-two: {}",
+        tui.screen()
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs HC_TUI_TEST_CORE: a real pinned herdr-core binary"]
 async fn persistent_float_lifecycle() {
@@ -122,8 +138,8 @@ async fn persistent_float_lifecycle() {
     )
     .await;
 
-    // A second tab appears; the visible float parks on tab-one while we
-    // look at tab-two, then comes back with its program intact.
+    // A second tab appears. Park the float on tab-one, visit tab-two
+    // and reopen the same program on return.
     run_rm_fake(
         &client,
         &setup.fake,
@@ -142,20 +158,21 @@ async fn persistent_float_lifecycle() {
         .await,
         "tab-two never reached the sidebar"
     );
-    alt_arrow(&tui, 'C');
-    assert!(
-        until(
-            &mut tui,
-            |v, _| screen(v).contains("MARK agent2"),
-            "tab-two"
-        )
-        .await,
-        "Alt+Right did not reveal tab-two"
-    );
+    park_and_switch(&mut tui).await;
     let parked = until_float(&client).await;
     assert_eq!(parked.address, addr_a, "tab switch spawned a new float");
     assert_eq!(tap.count("terminal.kill", &addr_a), 0);
     alt_arrow(&tui, 'D');
+    assert!(
+        until(
+            &mut tui,
+            |v, _| screen(v).contains("MARK agent1"),
+            "tab-one"
+        )
+        .await,
+        "the first pane did not return with its float parked"
+    );
+    tui.type_keys(b"\x1bf");
     // Its own scrollback ("A2" was the last typed command) proves the
     // same VT is back on screen.
     assert!(
@@ -239,16 +256,7 @@ async fn persistent_float_lifecycle() {
         "float C did not run",
     )
     .await;
-    alt_arrow(&tui, 'C'); // park C on tab-one, view tab-two
-    assert!(
-        until(
-            &mut tui,
-            |v, _| screen(v).contains("MARK agent2"),
-            "tab-two again"
-        )
-        .await,
-        "Alt+Right did not reveal tab-two"
-    );
+    park_and_switch(&mut tui).await;
     // Kill tab-one's only terminal — the tab, and with it the float's
     // owner, leaves the snapshot.
     kill_allow_gone(&client, &agent1).await;

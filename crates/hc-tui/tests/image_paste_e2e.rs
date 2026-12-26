@@ -97,6 +97,7 @@ fn tui_env(scratch: &ScratchCore, stub: &std::path::Path) -> Vec<(String, String
         ("XDG_CONFIG_HOME".into(), root("config")),
         ("XDG_RUNTIME_DIR".into(), root("run")),
         ("HC_SESSION".into(), scratch.session.clone()),
+        ("HC_TUI_NO_UPDATE_CHECK".into(), "1".into()),
         (
             "HC_SOCKET".into(),
             local.socket.to_string_lossy().into_owned(),
