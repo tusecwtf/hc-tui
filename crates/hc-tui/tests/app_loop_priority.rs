@@ -302,6 +302,16 @@ async fn tracked_mouse_burst_skips_redraws_preserves_every_report_and_keeps_pane
         .send_data(t1_active, b"\x1b[?9001l\x1b[?1003;1006ht1 tracking\r\n")
         .await;
     settle(&mut run_fut, 4).await;
+    // Hover is local until real input takes control of a passive viewer.
+    // Exercise the active wire, including the interval before the resize echo.
+    ui_tx.send(UiEvent::Text("A".into())).await.unwrap();
+    settle(&mut run_fut, 2).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), session.next_input(t1_active))
+            .await
+            .expect("claiming input"),
+        b"A"
+    );
     // Let the 16.7ms draw window expire so any accidental dirty mark would draw immediately.
     tokio::time::sleep(Duration::from_millis(25)).await;
     settle(&mut run_fut, 2).await;

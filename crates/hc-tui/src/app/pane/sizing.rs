@@ -1,18 +1,6 @@
 //! Pane allocation, registered-grid tracking, and host-focus control.
 use super::*;
 
-pub(super) fn display_facts_with_size(
-    host: &HostFacts,
-    allocated: (u16, u16),
-) -> hc_proto::terminal::Display {
-    let mut display = host.display().unwrap_or_default();
-    display.size = Some(hc_proto::terminal::InitialSize {
-        cols: allocated.0,
-        rows: allocated.1,
-    });
-    display
-}
-
 pub(super) fn display_facts(
     host: &HostFacts,
     allocated: (u16, u16),
@@ -70,11 +58,6 @@ impl Pane {
                     return;
                 }
                 if intent == SizeIntent::Passive {
-                    if live.size_control && changed {
-                        live.desired_facts =
-                            Some(display_facts_with_size(&self.host, self.allocated));
-                        self.push_controls();
-                    }
                     return;
                 }
                 live.size_owned = true;
@@ -100,19 +83,6 @@ impl Pane {
     /// The last layout allocation reported to this pane.
     pub(crate) fn allocated_size(&self) -> (u16, u16) {
         self.allocated
-    }
-
-    /// Host display facts paired with this pane's preferred grid (`FACTS.size`).
-    /// Only sent on negotiated `size_control` wires so older cores never see
-    /// the extra field.
-    pub(super) fn display_facts_with_size(&self) -> hc_proto::terminal::Display {
-        display_facts_with_size(&self.host, self.allocated)
-    }
-
-    /// Host display facts when probed, attaching preferred `size` only on
-    /// negotiated `size_control` wires so deduplication stays consistent.
-    pub(super) fn display_facts(&self, include_size: bool) -> Option<hc_proto::terminal::Display> {
-        display_facts(&self.host, self.allocated, include_size)
     }
 
     /// Returns `(terminal, grid)` while this pane actively owns PTY size for
@@ -150,6 +120,16 @@ impl Pane {
                 Some(live.spec.terminal.as_str())
             }
             _ => None,
+        }
+    }
+
+    /// Even motion reports count as activity on a typing viewer. A
+    /// pointer-only visit must not change the program's grid or owner.
+    pub(crate) fn pointer_would_claim(&self) -> bool {
+        match &self.state {
+            State::Live(live) => !live.size_owned || live.registered_grid != self.allocated,
+            State::Opening { .. } => self.incarnation.is_some(),
+            _ => false,
         }
     }
 

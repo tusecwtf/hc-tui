@@ -6,6 +6,10 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- Tiled pane and tab navigation now keeps the program grid stable by default, including first visits on hc 0.1.23 and returns after a local window or sidebar change. A focus click or hover over a passive mouse-reporting pane no longer takes size control. Clicking the size notice resizes only its pane.
+
 ## 0.1.55 — 2026-12-23
 
 ### Fixed

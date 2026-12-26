@@ -46,7 +46,17 @@ impl Pane {
         }) {
             self.discard_pending_incarnation();
         }
-        let (cols, rows) = self.allocated;
+        // A passive viewer has two different rectangles: the program's
+        // grid on the wire and the local viewport used for presentation.
+        let (cols, rows) = if intent.size == SizeIntent::Passive
+            && matches!(spec.role, Role::Active | Role::Standby)
+        {
+            self.inventory_grid
+                .or_else(|| self.vt.as_ref().and_then(|vt| vt.size().ok()))
+                .unwrap_or(self.allocated)
+        } else {
+            self.allocated
+        };
         let fast_recovery = intent.wire == WireOpen::Recovery
             && spec.role == Role::Active
             && is_remote

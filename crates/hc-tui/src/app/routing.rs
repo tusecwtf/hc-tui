@@ -47,6 +47,7 @@ impl App {
         if desired.as_ref().map(|s| s.terminal.as_str()) != self.pane.target() {
             self.sizing
                 .sync_ownership(&self.pane, &self.observers, &self.size_leases, &self.view);
+            self.take_control_hit = Default::default();
             self.release_pane_mouse();
             let old_target = self.pane.target().map(str::to_owned);
             let outgoing = self.pane.generation();
@@ -219,17 +220,20 @@ impl App {
                 } else {
                     self.pane.expect_warm(warm_ticket);
                 }
-                self.pane.want_with_intent(desired.clone(), intent);
+                if let Some(spec) = &desired {
+                    self.pane.want_tiled(spec.clone(), intent, &self.view);
+                }
                 if two_phase_cold && let Some(spec) = &desired {
                     let mut hydrator = self.new_tiled_pane();
                     hydrator.set_off_tab(true);
                     hydrator.allocate(alloc.0, alloc.1, pane::SizeIntent::Passive);
-                    hydrator.want_with_intent(
-                        Some(Spec {
+                    hydrator.want_tiled(
+                        Spec {
                             terminal: spec.terminal.clone(),
                             role: Role::Standby,
-                        }),
+                        },
                         pane::OpenIntent::PASSIVE,
+                        &self.view,
                     );
                     hydrator.set_history_backfill(true);
                     hydrator.set_off_tab(true);

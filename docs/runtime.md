@@ -82,7 +82,16 @@ its byte budget with `scrollback_limit_bytes` (clamped between 4 MiB and
 screen-only paints and non-core streams keep the tighter 256 KiB / 200 ms
 fallback.
 
-The allocated pane grid and rendered inner rectangle share one geometry.
+Each tiled pane has a local viewport and a separate program grid. On the
+default path (`ui.auto_claim_size = false`), selecting a pane, tab or workspace
+changes the view and the input destination. The program keeps its current grid
+even when this client previously sized it and the local window changed while
+the pane was hidden. A passive attach advertises the last known program grid
+because hc 0.1.23 can choose a resumed viewer when nobody has taken control.
+A plain focus click and hover over a passive mouse-reporting pane stay local.
+A subsequent click in the focused pane reaches the program as usual.
+`ui.auto_claim_size = true` retains automatic takeover on local navigation.
+
 When the authoritative core grid persistently differs from the local allocation,
 a source-style notice offers typing or clicking to take control. Core does not
 identify the other owner, so the message stays neutral. Human input or clicking
@@ -90,8 +99,9 @@ the notice synchronizes `RESIZE`, delivers any deferred `FOCUS(true)`, and
 transfers local size ownership to this client. When the connected core confirms
 ordered `size_control` on `terminal.attach`, incoming `SIZE_CONTROL` notices
 drive grid resizes in place and authoritative leadership (`leads`) in exact
-stream order (including same-size handoffs), passive layout allocations report
-preferred grid size via `FACTS.size` without claiming control, and locally
+stream order (including same-size handoffs). Passive viewport changes do not
+send `FACTS.size`. An owner reports the registered grid with its display facts.
+Locally
 generated mode 2048 (`CSI 48;...t`) replies are suppressed because the core
 emits geometry from the leader's display facts.
 
@@ -147,7 +157,7 @@ headless size, consuming output credit inside the attach actor without
 allocating a VT. Each client tracks per-terminal PTY
 size ownership automatically without configuration: locally created terminals
 and terminals claimed through human input or `take control` resize seamlessly
-on outer window resizes, sidebar drags, and tab switches as long as no other
+on outer window resizes and sidebar drags while visible as long as no other
 client changed their size, while terminals owned by another client (or opened
 passively after startup, recovery, or remote layout updates) attach with
 `resumed: true`, suppress standalone `FOCUS(true)`, and stay passive until the

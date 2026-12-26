@@ -218,17 +218,13 @@ impl App {
                 let mut pane = self.new_tiled_pane();
                 let (cols, rows) = self.initial_observer_geometry(&id);
                 pane.allocate(cols, rows, pane::SizeIntent::Passive);
-                let intent = if self.sizing.owns(&id) {
-                    pane::OpenIntent::LOCAL
-                } else {
-                    pane::OpenIntent::PASSIVE
-                };
-                pane.want_with_intent(
-                    Some(Spec {
+                pane.want_tiled(
+                    Spec {
                         terminal: id.clone(),
                         role: Role::Standby,
-                    }),
-                    intent,
+                    },
+                    pane::OpenIntent::PASSIVE,
+                    &self.view,
                 );
                 self.observers.insert(id.clone(), pane);
             }
@@ -464,12 +460,13 @@ impl App {
                 let mut hydrator = self.new_tiled_pane();
                 hydrator.set_off_tab(true);
                 hydrator.allocate(alloc.0, alloc.1, pane::SizeIntent::Passive);
-                hydrator.want_with_intent(
-                    Some(Spec {
+                hydrator.want_tiled(
+                    Spec {
                         terminal: id.clone(),
                         role: Role::Standby,
-                    }),
+                    },
                     pane::OpenIntent::PASSIVE,
+                    &self.view,
                 );
                 hydrator.set_history_backfill(true);
                 hydrator.set_off_tab(true);

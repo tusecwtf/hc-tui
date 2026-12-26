@@ -36,6 +36,7 @@ impl App {
         let settling = self.pending_actions > 0 || dragging_geometry;
         self.sizing
             .sync_ownership(&self.pane, &self.observers, &self.size_leases, &self.view);
+        self.sizing.forget_hidden_tiles(&infos);
         for info in infos {
             let tile_inner = crate::chrome::panes::pane_inner_rect(info.rect, info.borders);
             let inner = self
@@ -72,12 +73,13 @@ impl App {
             {
                 let mut standby = self.new_tiled_pane();
                 standby.allocate(cols, rows, SizeIntent::Passive);
-                standby.want_with_intent(
-                    Some(Spec {
+                standby.want_tiled(
+                    Spec {
                         terminal: info.id.clone(),
                         role: Role::Standby,
-                    }),
+                    },
                     open_intent,
+                    &self.view,
                 );
                 standby.on_view(&self.view);
                 self.observers.insert(info.id.clone(), standby);

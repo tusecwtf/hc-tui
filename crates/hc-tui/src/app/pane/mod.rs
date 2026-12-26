@@ -10,8 +10,8 @@
 //!   promote and demote in place without reattaching, while read-only previews
 //!   use `Role::Observe` (`observe: true`).
 //! - `resumed` marks passive attaches (wire recovery, shared-focus follows,
-//!   or `size_claim = "on-input"`) so they don't stamp fresh ownership
-//!   activity; a claiming local switch is `resumed: false`. Warm VT reuse
+//!   and default navigation). Their initial grid comes from the inventory
+//!   because a resumed viewer can still be the only viewer. Warm VT reuse
 //!   depends on unbroken wire continuity (`WireOpen::Fresh`), not `resumed`.
 //! - RESIZE-before-paint is only guaranteed when the reply confirms
 //!   `resize_notifications`; otherwise the core grid comes from

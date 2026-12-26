@@ -372,7 +372,7 @@ async fn zoomed_tab_keeps_covered_pane_standby_session_at_its_last_allocation() 
 }
 
 #[tokio::test]
-async fn new_input_target_opens_at_its_current_geometry_before_any_draw() {
+async fn passive_target_opens_at_the_inventory_grid_and_keeps_its_local_viewport() {
     let mut app = app_with(&["t1", "t2"]);
     let (tx, mut rx) = mpsc::channel(4);
     app.open_attach = Arc::new(move |params| {
@@ -395,8 +395,11 @@ async fn new_input_target_opens_at_its_current_geometry_before_any_draw() {
             .unwrap();
         assert_eq!(params.terminal, id);
         assert!(!params.observe);
-        assert_eq!((params.cols, params.rows), (inner.width, inner.height));
-        assert_ne!((params.cols, params.rows), (80, 24));
+        let record = app.view.inventory.get(id).unwrap();
+        assert!(params.resumed);
+        assert_eq!((params.cols, params.rows), (record.cols, record.rows));
+        assert_eq!(app.pane.allocated_size(), (inner.width, inner.height));
+        assert_ne!(app.pane.allocated_size(), (params.cols, params.rows));
     }
 }
 

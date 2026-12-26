@@ -22,9 +22,11 @@ impl App {
         let mut dirty = true;
         match ev {
             UiEvent::Resize { cols, rows } => {
+                if self.area != (cols, rows) {
+                    self.sizing.authorize_local_geometry();
+                }
                 self.area = (cols, rows);
                 self.pending_backend_size = Some((cols, rows));
-                self.sizing.authorize_local_geometry();
                 // Last frame's overlay hit rectangles no longer match
                 // the screen: the next draw rebuilds them, and a stale
                 // "confirmation visible" never confirms a deletion.

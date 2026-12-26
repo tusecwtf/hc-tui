@@ -109,8 +109,8 @@ async fn size_control_initial_and_same_size_handoffs_drive_authoritative_ownersh
 }
 
 #[tokio::test]
-async fn passive_allocation_sends_facts_size_on_size_control_and_nothing_on_legacy() {
-    // Negotiated size_control: passive allocation sends FACTS with `size`, never RESIZE.
+async fn passive_viewport_changes_never_register_a_preferred_grid() {
+    // A passive viewport must not become a preferred grid on a leadership handoff.
     let (mut pane, mut rx, mut accept) = rig();
     pane.set_host_facts(HostFacts {
         cell_px: Some((9, 18)),
@@ -124,14 +124,10 @@ async fn passive_allocation_sends_facts_size_on_size_control_and_nothing_on_lega
     let initial_facts = read_kind(&mut core, CH, Kind::Facts).await;
     let initial_json: serde_json::Value = serde_json::from_slice(&initial_facts.payload).unwrap();
     assert_eq!(initial_json["cell"], json!([9, 18]));
-    assert_eq!(initial_json["size"], json!({"cols": 80, "rows": 24}));
+    assert!(initial_json.get("size").is_none());
 
     pane.allocate(120, 36, SizeIntent::Passive);
-    let facts = read_kind(&mut core, CH, Kind::Facts).await;
-    let parsed: serde_json::Value = serde_json::from_slice(&facts.payload).unwrap();
-    assert_eq!(parsed["cell"], json!([9, 18]));
-    assert_eq!(parsed["size"], json!({"cols": 120, "rows": 36}));
-    no_kind(&mut core, CH, &[Kind::Resize], 30).await;
+    no_kind(&mut core, CH, &[Kind::Facts, Kind::Resize], 30).await;
     assert_eq!(pane.is_passive_size(), Some("t7"));
 
     // Legacy core (no size_control): passive allocation sends neither FACTS nor RESIZE.

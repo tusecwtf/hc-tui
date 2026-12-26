@@ -9,8 +9,11 @@ impl Pane {
         self.host = host;
         if let State::Live(live) = &mut self.state
             && live.spec.role != Role::Observe
-            && let Some(display) =
-                sizing::display_facts(&self.host, self.allocated, live.size_control)
+            && let Some(display) = sizing::display_facts(
+                &self.host,
+                live.registered_grid,
+                live.size_control && live.size_owned,
+            )
             && live.sent_facts.as_ref() != Some(&display)
         {
             live.desired_facts = Some(display);
@@ -99,6 +102,26 @@ impl Pane {
         retained: Option<Retained>,
         intent: OpenIntent,
     ) {
+        self.want_on_grid(spec, retained, intent, None);
+    }
+
+    /// A resumed non-observing viewer can still set the PTY grid on hc
+    /// when no viewer has taken control yet. Seed the wire *before* opening.
+    pub(crate) fn want_tiled(&mut self, spec: Spec, intent: OpenIntent, view: &View) {
+        let grid = view
+            .inventory
+            .get(&spec.terminal)
+            .map(|t| (t.cols.max(1), t.rows.max(1)));
+        self.want_on_grid(Some(spec), None, intent, grid);
+    }
+
+    fn want_on_grid(
+        &mut self,
+        spec: Option<Spec>,
+        retained: Option<Retained>,
+        intent: OpenIntent,
+        grid: Option<(u16, u16)>,
+    ) {
         let current = self.spec().cloned();
         if current == spec && retained.is_none() {
             return;
@@ -121,7 +144,7 @@ impl Pane {
                 self.history_backfill = false;
             }
             self.inventory_incarnation = None;
-            self.inventory_grid = None;
+            self.inventory_grid = grid;
             self.close_error = None;
             self.dropped_drain = None;
         } else {

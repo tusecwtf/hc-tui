@@ -11,10 +11,12 @@ async fn a_switch_does_not_flash_the_size_notice_for_the_inventory_grid() {
     app.area = (120, 40);
     let mut requests = with_openers(&mut app);
     // Keyboard and mouse routing retarget without `on_view`.
+    app.sizing.authorize_claim_terminal("t1");
     app.focused = Some("t1".into());
     app.refresh_projection();
     app.sync_target();
     let (mut core, params) = next_attach(&mut app, &mut requests).await;
+    assert!(!params.resumed);
     let grid = (params.cols, params.rows);
     let inventory = app.view.inventory.get("t1").unwrap();
     assert_ne!(grid, (inventory.cols, inventory.rows));

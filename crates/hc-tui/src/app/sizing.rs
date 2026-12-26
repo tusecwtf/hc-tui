@@ -3,8 +3,8 @@
 //! Each client tracks which terminals it currently owns for PTY sizing (ones
 //! created locally or explicitly claimed via human input / `take_control`,
 //! with no foreign size change observed since). Single-client creations,
-//! window resizes, sidebar drags, splits, and tab switches resize seamlessly,
-//! while viewing or resizing around another client's terminal stays passive
+//! window resizes, sidebar drags and splits resize owned panes. Navigation
+//! and viewing another client's terminal stay passive by default
 //! until the user types or clicks to take control.
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -79,12 +79,11 @@ impl SizingState {
     /// click, or confirmed local action). Supersedes any older pending
     /// creation focus so a late RPC result cannot steal focus back.
     ///
-    /// Switching to an existing terminal claims size only if this client still
-    /// owns that terminal's size; unowned terminals open passively.
+    /// Selection is independent of the geometry of the newly visible tab.
+    /// A hidden pane may have missed local resizes while its PTY stayed live.
     pub(super) fn authorize_local_focus(&mut self) {
         self.bootstrapped = true;
         self.local_focus_switch = true;
-        self.local_geometry = true;
         self.local_focus_epoch = self.local_focus_epoch.saturating_add(1);
         if let Some(effect) = &mut self.pending_effect {
             effect.focus = None;
@@ -280,9 +279,8 @@ impl SizingState {
     }
 
     /// Consumes the pending focus intent for an active-pane retarget.
-    /// Claims when `target` is newly created/authorized, already locally
-    /// size-owned during a deliberate local switch, or when `auto_claim` is
-    /// enabled for classic single-user behavior.
+    /// Only authorized creation or the explicit single-user option can
+    /// claim size on entry. Existing ownership is preserved on its wire.
     pub(super) fn take_active_open_intent(
         &mut self,
         target: Option<&str>,
@@ -290,13 +288,12 @@ impl SizingState {
         view: &View,
         auto_claim: bool,
     ) -> OpenIntent {
-        let local_switch = std::mem::replace(&mut self.local_focus_switch, true);
+        let local_switch = std::mem::take(&mut self.local_focus_switch);
         let Some(target) = target else {
             return OpenIntent::PASSIVE;
         };
         let authorized = self.claim_next.remove(target);
-        let owned = self.owned.contains_key(target);
-        if authorized || (local_switch && (owned || auto_claim)) {
+        if authorized || (local_switch && auto_claim) {
             if local_switch && auto_claim {
                 self.local_layout_geometry = true;
             }
@@ -304,6 +301,16 @@ impl SizingState {
             OpenIntent::LOCAL
         } else {
             OpenIntent::PASSIVE
+        }
+    }
+
+    /// Only continuously visible tiles can change their scrollbar gutter
+    /// independently of layout. Off-tab mode changes are local on return.
+    pub(super) fn forget_hidden_tiles(&mut self, visible: &[crate::chrome::panes::PaneInfo]) {
+        for (id, entry) in &mut self.owned {
+            if entry.tile.is_some() && !visible.iter().any(|info| &info.id == id) {
+                entry.tile = None;
+            }
         }
     }
 

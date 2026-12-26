@@ -243,6 +243,18 @@ impl App {
             }
             return MouseOutcome::Changed;
         }
+        // A pointer crossing the boundary of a passive tile is navigation.
+        // hc treats mouse DATA as ownership activity, even in mode 1003.
+        // Consume the focus click without creating a release gesture. A
+        // second click in the focused pane is real application input.
+        if reporting && !self.shell.auto_claim_size && self.pane.pointer_would_claim() {
+            if focus_changed && is_local_selection_press(mouse) {
+                return MouseOutcome::Changed;
+            }
+            if mouse.kind == MouseEventKind::Moved {
+                return MouseOutcome::Forwarded;
+            }
+        }
         let mut claimed = false;
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && self.shell.auto_claim_size

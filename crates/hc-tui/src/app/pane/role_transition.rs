@@ -76,14 +76,12 @@ impl Pane {
                     let State::Live(live) = &mut self.state else {
                         return false;
                     };
-                    let release_focus = live.spec.role == Role::Active
-                        && (live.size_owned || live.positive_focus_sent);
+                    let release_focus = live.spec.role == Role::Active && live.positive_focus_sent;
                     live.spec.role = Role::Standby;
                     live.desired_focus = release_focus.then_some(false);
                     self.push_controls();
                 } else {
-                    let release_focus = live.spec.role == Role::Active
-                        && (live.size_owned || live.positive_focus_sent);
+                    let release_focus = live.spec.role == Role::Active && live.positive_focus_sent;
                     live.spec.role = Role::Standby;
                     live.desired_focus = release_focus.then_some(false);
                     self.drop_unpainted_human_input();
@@ -145,16 +143,10 @@ impl Pane {
                     if want_focus != live.positive_focus_sent {
                         live.desired_focus = Some(want_focus);
                     }
-                } else {
-                    live.size_owned = false;
-                    self.owned_incarnation = None;
-                    live.desired_focus = live.positive_focus_sent.then_some(false);
-                    if live.size_control && changed {
-                        live.desired_facts =
-                            Some(sizing::display_facts_with_size(&self.host, alloc));
-                    }
+                    self.push_controls();
                 }
-                self.push_controls();
+                // Passive promotion only redirects input. In particular, a
+                // positive focus event would also take size leadership on hc.
             }
             State::Opening {
                 spec,
@@ -168,15 +160,11 @@ impl Pane {
                     }
                     open_intent.size = SizeIntent::Claim;
                     self.focus_changed_disconnected = outer_focus.is_some();
-                } else {
-                    open_intent.size = SizeIntent::Passive;
-                    self.allocation_changed_disconnected = false;
-                    self.focus_changed_disconnected = false;
                 }
             }
             State::Down { spec, .. } | State::Gone { spec, .. } => {
                 spec.role = Role::Active;
-                self.allocation_changed_disconnected = intent.size == SizeIntent::Claim;
+                self.allocation_changed_disconnected |= intent.size == SizeIntent::Claim;
                 if self.lazy_suspended {
                     self.lazy_suspended = false;
                     let spec = spec.clone();

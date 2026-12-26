@@ -457,3 +457,7 @@ async fn real_core_never_stays_empty_and_two_clients_agree() {
     drop(tuis);
     scratch.finish().expect("scratch teardown");
 }
+
+#[cfg(target_os = "linux")]
+#[path = "common/navigation.rs"]
+mod navigation;

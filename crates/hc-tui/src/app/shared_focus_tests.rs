@@ -441,8 +441,7 @@ async fn passive_pane_stays_silent_on_resize_and_focus_until_input_then_claims_a
 }
 
 #[tokio::test]
-async fn single_client_owned_tab_resizes_after_switch_while_foreign_offtab_change_drops_ownership()
-{
+async fn owned_tab_switch_is_local_and_foreign_offtab_resize_still_drops_ownership() {
     let (mut app, mut requests) = test_app(vec![
         make_term("t1", "tab1", 1, 94, 38),
         make_term("t2", "tab2", 2, 150, 45),
@@ -485,7 +484,10 @@ async fn single_client_owned_tab_resizes_after_switch_while_foreign_offtab_chang
     assert!(app.sizing.owns("t1"));
 
     // Switch to unowned `t2` (passive), resize outer window, switch back to
-    // owned `t1`: `t1` promotes in place with 0 reattaches and claims at the new size!
+    // owned `t1`: the local window changes, the original program grid stays put.
+    let generation = app.pane.generation();
+    let vt = app.pane.vt_ref().unwrap().id();
+    assert_eq!(read_kind(&mut t1_core, Kind::Focus).await.payload, [1]);
     app.sizing.authorize_local_focus();
     app.focused = Some("t2".into());
     app.refresh_projection();
@@ -493,24 +495,23 @@ async fn single_client_owned_tab_resizes_after_switch_while_foreign_offtab_chang
     let (_t2_core, t2_params) = serve_until(&mut requests, &app, "t2", false).await;
     assert!(t2_params.resumed, "unowned t2 stays passive");
 
-    app.area = (140, 44);
+    assert_eq!(read_kind(&mut t1_core, Kind::Focus).await.payload, [0]);
+    term.backend_mut().resize(140, 44);
+    app.sizing.authorize_local_geometry();
+    draw_now(&mut app, &mut term);
     app.sizing.authorize_local_focus();
     app.focused = Some("t1".into());
     app.refresh_projection();
     app.sync_target();
-    let reclaim_resize = read_kind(&mut t1_core, Kind::Resize).await;
-    let reclaimed_grid = (
-        u16::from_le_bytes([reclaim_resize.payload[0], reclaim_resize.payload[1]]),
-        u16::from_le_bytes([reclaim_resize.payload[2], reclaim_resize.payload[3]]),
-    );
-    assert_ne!(
-        reclaimed_grid, owned_grid,
-        "returning to an owned terminal in place resizes seamlessly to the new window size"
-    );
-    t1_core
-        .send_stream(CH, Kind::Resize, &reclaim_resize.payload)
-        .await;
+    draw_now(&mut app, &mut term);
     drain_events(&mut app).await;
+    assert_ne!(app.pane.allocated_size(), owned_grid);
+    assert_eq!(app.pane.generation(), generation);
+    assert_eq!(app.pane.vt_ref().unwrap().id(), vt);
+    assert_eq!(app.pane.vt_ref().unwrap().size(), Ok(owned_grid));
+    assert_eq!(app.pane.size_owned_grid(), Some(("t1", owned_grid)));
+    assert_no_claiming_or_focus_frames(&mut t1_core, 40).await;
+    assert!(requests.try_recv().is_err());
 
     // Switch away again (t2 promotes in place); another client resizes `t1`
     // while `t1` is an off-tab Standby wire -> returning to `t1` promotes
@@ -1241,3 +1242,6 @@ async fn auto_claim_size_suppresses_duplicate_in_flight_resize_on_repeated_draws
     drain_events(&mut app).await;
     assert_no_claiming_or_focus_frames(&mut active, 40).await;
 }
+
+#[path = "navigation_size_tests.rs"]
+mod navigation_size;

@@ -160,7 +160,8 @@ async fn a_passive_fresh_attach_continues_a_cached_vt_without_claiming() {
     assert!(!params.observe);
     assert!(params.resumed, "passive open must not claim ownership");
     assert_eq!(params.history, 0, "passive fresh open keeps warm VT reuse");
-    assert_eq!((params.cols, params.rows), (100, 30));
+    assert_eq!((params.cols, params.rows), (80, 24));
+    assert_eq!(pane.allocated_size(), (100, 30));
     core.serve_attach(testcore::attach_result(
         CH,
         testcore::minimal_terminal(),
