@@ -1,6 +1,7 @@
 // Derived in part from herdr src/client/hc/ui.rs `termination` (Apache-2.0).
 //! Host-window close and process termination hooks (`SIGHUP`/`SIGTERM` on Unix,
-//! `CTRL_CLOSE_EVENT`/`CTRL_LOGOFF_EVENT`/`CTRL_SHUTDOWN_EVENT` on Windows).
+//! `CTRL_BREAK_EVENT`/`CTRL_CLOSE_EVENT`/`CTRL_LOGOFF_EVENT`/`CTRL_SHUTDOWN_EVENT`
+//! on Windows).
 //!
 //! Without catching terminal hangup / console close, closing a GUI terminal
 //! window kills `hc-tui` before `App::shutdown_panes` can send `FOCUS(false)`
@@ -121,19 +122,29 @@ impl WinCloseSync {
 #[cfg(windows)]
 static WIN_CLOSE: std::sync::OnceLock<Arc<WinCloseSync>> = std::sync::OnceLock::new();
 
+#[cfg(any(windows, test))]
+fn should_handle_ctrl_event(ctrl_type: u32) -> bool {
+    const CTRL_BREAK_EVENT: u32 = 1;
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    const CTRL_LOGOFF_EVENT: u32 = 5;
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
+    matches!(
+        ctrl_type,
+        CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+    )
+}
+
 #[cfg(windows)]
 unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
-    use windows_sys::Win32::System::Console::{
-        CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
-    };
-    if matches!(
-        ctrl_type,
-        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
-    ) {
-        if let Some(sync) = WIN_CLOSE.get() {
-            sync.trigger_and_wait();
-            return 1;
-        }
+    debug_assert_eq!(windows_sys::Win32::System::Console::CTRL_BREAK_EVENT, 1);
+    debug_assert_eq!(windows_sys::Win32::System::Console::CTRL_CLOSE_EVENT, 2);
+    debug_assert_eq!(windows_sys::Win32::System::Console::CTRL_LOGOFF_EVENT, 5);
+    debug_assert_eq!(windows_sys::Win32::System::Console::CTRL_SHUTDOWN_EVENT, 6);
+    if should_handle_ctrl_event(ctrl_type)
+        && let Some(sync) = WIN_CLOSE.get()
+    {
+        sync.trigger_and_wait();
+        return 1;
     }
     0
 }
@@ -175,4 +186,18 @@ pub(crate) fn install() -> (DisconnectGuard, DisconnectRx) {
         },
         DisconnectRx { rx },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_handle_ctrl_event;
+
+    #[test]
+    fn windows_ctrl_handler_covers_break_close_logoff_and_shutdown() {
+        assert!(!should_handle_ctrl_event(0)); // CTRL_C_EVENT stays a raw key
+        assert!(should_handle_ctrl_event(1)); // CTRL_BREAK_EVENT
+        assert!(should_handle_ctrl_event(2)); // CTRL_CLOSE_EVENT
+        assert!(should_handle_ctrl_event(5)); // CTRL_LOGOFF_EVENT
+        assert!(should_handle_ctrl_event(6)); // CTRL_SHUTDOWN_EVENT
+    }
 }

@@ -65,10 +65,66 @@ pub struct TermGuard {
 #[cfg(windows)]
 static WINDOWS_MOUSE_CAPTURE_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static WINDOWS_ORIGINAL_QUICK_EDIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static WINDOWS_VT_MOUSE_REPORTING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+// Derived from herdr src/terminal_modes.rs (Apache-2.0).
+#[cfg(any(windows, test))]
+const WINDOWS_MOUSE_REPORTING_ENABLE_SEQUENCE: &[u8] =
+    b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h";
+#[cfg(any(windows, test))]
+const WINDOWS_MOUSE_REPORTING_DISABLE_SEQUENCE: &[u8] =
+    b"\x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+const KITTY_GRAPHICS_DELETE_ALL: &[u8] = b"\x1b_Ga=d,d=A,q=2\x1b\\";
 
 #[cfg(windows)]
 pub(crate) fn windows_mouse_capture_enabled() -> bool {
     WINDOWS_MOUSE_CAPTURE_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_uses_vt_mouse_reporting() -> bool {
+    WINDOWS_VT_MOUSE_REPORTING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(any(windows, test))]
+fn is_ssh_session_for(has_ssh_connection: bool, has_ssh_tty: bool) -> bool {
+    has_ssh_connection || has_ssh_tty
+}
+
+#[cfg(any(windows, test))]
+fn windows_uses_vt_mouse_reporting_for(is_ssh: bool, vt_input_active: bool) -> bool {
+    is_ssh || vt_input_active
+}
+
+#[cfg(any(windows, test))]
+fn windows_mouse_reporting_sequence(enabled: bool) -> &'static [u8] {
+    if enabled {
+        WINDOWS_MOUSE_REPORTING_ENABLE_SEQUENCE
+    } else {
+        WINDOWS_MOUSE_REPORTING_DISABLE_SEQUENCE
+    }
+}
+
+#[cfg(any(windows, test))]
+fn compute_windows_mouse_mode(current: u32, enabled: bool, restore_quick_edit: bool) -> u32 {
+    const EXTENDED_FLAGS: u32 = 0x0080;
+    const MOUSE_INPUT: u32 = 0x0010;
+    const QUICK_EDIT_MODE: u32 = 0x0040;
+    if enabled {
+        (current | EXTENDED_FLAGS | MOUSE_INPUT) & !QUICK_EDIT_MODE
+    } else {
+        let base = (current | EXTENDED_FLAGS) & !MOUSE_INPUT;
+        if restore_quick_edit {
+            base | QUICK_EDIT_MODE
+        } else {
+            base & !QUICK_EDIT_MODE
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -175,40 +231,31 @@ struct WindowsConsoleModes {
     stdout_handle: windows_sys::Win32::Foundation::HANDLE,
     stdin_mode: Option<u32>,
     stdout_mode: Option<u32>,
+    original_quick_edit: bool,
+    vt_input_active: bool,
 }
 
 #[cfg(windows)]
 impl WindowsConsoleModes {
-    fn enter(mouse_capture: bool) -> Option<Self> {
+    /// Captures the true pre-raw cooked console modes before `enable_raw_mode()`
+    /// mutates `STD_INPUT_HANDLE`.
+    fn capture() -> Option<Self> {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Console::{
-            DISABLE_NEWLINE_AUTO_RETURN, ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS,
-            ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_QUICK_EDIT_MODE,
-            ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
-            GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+            ENABLE_QUICK_EDIT_MODE, ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetStdHandle,
+            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
         };
         let stdin_handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         let stdout_handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
         let mut stdin_mode = None;
+        let mut original_quick_edit = false;
+        let mut vt_input_active = false;
         if !stdin_handle.is_null() && stdin_handle != INVALID_HANDLE_VALUE {
             let mut mode = 0u32;
             if unsafe { GetConsoleMode(stdin_handle, &mut mode) } != 0 {
                 stdin_mode = Some(mode);
-                let mut desired = (mode | ENABLE_EXTENDED_FLAGS | ENABLE_WINDOW_INPUT)
-                    & !(ENABLE_VIRTUAL_TERMINAL_INPUT
-                        | ENABLE_PROCESSED_INPUT
-                        | ENABLE_LINE_INPUT
-                        | ENABLE_ECHO_INPUT
-                        | ENABLE_QUICK_EDIT_MODE);
-                if mouse_capture {
-                    desired |= ENABLE_MOUSE_INPUT;
-                } else {
-                    desired &= !ENABLE_MOUSE_INPUT;
-                }
-                if unsafe { SetConsoleMode(stdin_handle, desired) } != 0 {
-                    WINDOWS_MOUSE_CAPTURE_ENABLED
-                        .store(mouse_capture, std::sync::atomic::Ordering::Release);
-                }
+                original_quick_edit = (mode & ENABLE_QUICK_EDIT_MODE) != 0;
+                vt_input_active = (mode & ENABLE_VIRTUAL_TERMINAL_INPUT) != 0;
             }
         }
         let mut stdout_mode = None;
@@ -216,9 +263,6 @@ impl WindowsConsoleModes {
             let mut mode = 0u32;
             if unsafe { GetConsoleMode(stdout_handle, &mut mode) } != 0 {
                 stdout_mode = Some(mode);
-                let desired =
-                    mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
-                let _ = unsafe { SetConsoleMode(stdout_handle, desired) };
             }
         }
         Some(Self {
@@ -226,30 +270,112 @@ impl WindowsConsoleModes {
             stdout_handle,
             stdin_mode,
             stdout_mode,
+            original_quick_edit,
+            vt_input_active,
         })
     }
 
+    fn apply(&self, mouse_capture: bool, vt_mouse_reporting: bool) {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            DISABLE_NEWLINE_AUTO_RETURN, ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS,
+            ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_QUICK_EDIT_MODE,
+            ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
+            SetConsoleMode,
+        };
+        WINDOWS_ORIGINAL_QUICK_EDIT.store(
+            self.original_quick_edit,
+            std::sync::atomic::Ordering::Release,
+        );
+        WINDOWS_VT_MOUSE_REPORTING.store(vt_mouse_reporting, std::sync::atomic::Ordering::Release);
+        if let Some(mode) = self.stdin_mode
+            && !self.stdin_handle.is_null()
+            && self.stdin_handle != INVALID_HANDLE_VALUE
+        {
+            let mut desired = (mode | ENABLE_EXTENDED_FLAGS | ENABLE_WINDOW_INPUT)
+                & !(ENABLE_VIRTUAL_TERMINAL_INPUT
+                    | ENABLE_PROCESSED_INPUT
+                    | ENABLE_LINE_INPUT
+                    | ENABLE_ECHO_INPUT
+                    | ENABLE_QUICK_EDIT_MODE);
+            if mouse_capture && !vt_mouse_reporting {
+                desired |= ENABLE_MOUSE_INPUT;
+            } else {
+                desired &= !ENABLE_MOUSE_INPUT;
+            }
+            if unsafe { SetConsoleMode(self.stdin_handle, desired) } != 0 && !vt_mouse_reporting {
+                WINDOWS_MOUSE_CAPTURE_ENABLED
+                    .store(mouse_capture, std::sync::atomic::Ordering::Release);
+            }
+        }
+        if let Some(mode) = self.stdout_mode
+            && !self.stdout_handle.is_null()
+            && self.stdout_handle != INVALID_HANDLE_VALUE
+        {
+            let desired = mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
+            let _ = unsafe { SetConsoleMode(self.stdout_handle, desired) };
+        }
+    }
+
     fn restore(&mut self) {
-        use windows_sys::Win32::System::Console::{ENABLE_MOUSE_INPUT, SetConsoleMode};
+        use windows_sys::Win32::System::Console::{
+            ENABLE_MOUSE_INPUT, ENABLE_QUICK_EDIT_MODE, SetConsoleMode,
+        };
         if let Some(mode) = self.stdin_mode.take() {
             let _ = unsafe { SetConsoleMode(self.stdin_handle, mode) };
             WINDOWS_MOUSE_CAPTURE_ENABLED.store(
                 (mode & ENABLE_MOUSE_INPUT) != 0,
                 std::sync::atomic::Ordering::Release,
             );
+            WINDOWS_ORIGINAL_QUICK_EDIT.store(
+                (mode & ENABLE_QUICK_EDIT_MODE) != 0,
+                std::sync::atomic::Ordering::Release,
+            );
         }
         if let Some(mode) = self.stdout_mode.take() {
             let _ = unsafe { SetConsoleMode(self.stdout_handle, mode) };
         }
+        WINDOWS_VT_MOUSE_REPORTING.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
 #[cfg(windows)]
-pub(crate) fn set_windows_mouse_capture(enabled: bool) -> io::Result<()> {
+fn is_windows_ssh_session() -> bool {
+    is_ssh_session_for(
+        std::env::var_os("SSH_CONNECTION").is_some(),
+        std::env::var_os("SSH_TTY").is_some(),
+    )
+}
+
+#[cfg(windows)]
+fn windows_vt_input_enabled() -> bool {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
-        ENABLE_EXTENDED_FLAGS, ENABLE_MOUSE_INPUT, ENABLE_QUICK_EDIT_MODE, GetConsoleMode,
-        GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+        ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
+    };
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut mode = 0u32;
+    unsafe { GetConsoleMode(handle, &mut mode) != 0 && (mode & ENABLE_VIRTUAL_TERMINAL_INPUT) != 0 }
+}
+
+#[cfg(windows)]
+pub(crate) fn set_windows_mouse_capture(enabled: bool) -> io::Result<()> {
+    if windows_uses_vt_mouse_reporting() {
+        let mut out = io::stdout();
+        if !enabled {
+            crate::terminal_modes::clear_host_mouse_reporting(&mut out)?;
+        }
+        out.write_all(windows_mouse_reporting_sequence(enabled))?;
+        out.flush()?;
+        WINDOWS_MOUSE_CAPTURE_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+        return Ok(());
+    }
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
     };
     let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -259,11 +385,8 @@ pub(crate) fn set_windows_mouse_capture(enabled: bool) -> io::Result<()> {
     if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let desired = if enabled {
-        (mode | ENABLE_EXTENDED_FLAGS | ENABLE_MOUSE_INPUT) & !ENABLE_QUICK_EDIT_MODE
-    } else {
-        (mode | ENABLE_EXTENDED_FLAGS | ENABLE_QUICK_EDIT_MODE) & !ENABLE_MOUSE_INPUT
-    };
+    let restore_quick_edit = WINDOWS_ORIGINAL_QUICK_EDIT.load(std::sync::atomic::Ordering::Acquire);
+    let desired = compute_windows_mouse_mode(mode, enabled, restore_quick_edit);
     if desired != mode && unsafe { SetConsoleMode(handle, desired) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -440,12 +563,19 @@ impl TermGuard {
         let mut keyboard = false;
         let erase = host_erase_byte();
         #[cfg(windows)]
-        let mut windows_modes: Option<WindowsConsoleModes> = None;
+        let windows_modes = WindowsConsoleModes::capture();
+        #[cfg(windows)]
+        let vt_mouse_reporting = windows_uses_vt_mouse_reporting_for(
+            is_windows_ssh_session(),
+            windows_modes
+                .as_ref()
+                .is_some_and(|modes| modes.vt_input_active),
+        );
         let result = (|| {
             enable_raw_mode()?;
             #[cfg(windows)]
-            {
-                windows_modes = WindowsConsoleModes::enter(mouse_capture);
+            if let Some(modes) = windows_modes.as_ref() {
+                modes.apply(mouse_capture, vt_mouse_reporting);
             }
             execute!(out, EnterAlternateScreen)?;
             #[cfg(not(windows))]
@@ -460,7 +590,14 @@ impl TermGuard {
             }
             #[cfg(windows)]
             {
-                let _ = mouse_capture;
+                if vt_mouse_reporting {
+                    crate::terminal_modes::clear_host_mouse_reporting(&mut out)?;
+                    if mouse_capture {
+                        out.write_all(windows_mouse_reporting_sequence(true))?;
+                        WINDOWS_MOUSE_CAPTURE_ENABLED
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
                 keyboard = false;
             }
             let mok = host_modify_other_keys_mode();
@@ -477,6 +614,7 @@ impl TermGuard {
                 PANIC_RESTORE_KEYBOARD.store(keyboard, Ordering::Release);
                 PANIC_RESTORE_MOK.store(mok.is_some(), Ordering::Release);
                 PANIC_RESTORE_SCHEME.store(cfg!(not(windows)), Ordering::Release);
+                PANIC_RESTORE_GRAPHICS.store(false, Ordering::Release);
                 #[cfg(windows)]
                 if let Some(modes) = windows_modes.as_ref() {
                     if let Some(m) = modes.stdin_mode {
@@ -518,12 +656,17 @@ impl TermGuard {
                     let _ = execute!(out, DisableMouseCapture);
                     let _ = crate::terminal_modes::clear_host_mouse_reporting(&mut out);
                 }
+                #[cfg(windows)]
+                if vt_mouse_reporting {
+                    let _ = out.write_all(windows_mouse_reporting_sequence(false));
+                    let _ = crate::terminal_modes::clear_host_mouse_reporting(&mut out);
+                }
                 let _ = execute!(out, LeaveAlternateScreen);
+                let _ = disable_raw_mode();
                 #[cfg(windows)]
                 if let Some(mut modes) = windows_modes {
                     modes.restore();
                 }
-                let _ = disable_raw_mode();
                 Err(e)
             }
         }
@@ -559,12 +702,21 @@ static PANIC_RESTORE_SCHEME: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static PANIC_RESTORE_HOST_GONE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static PANIC_RESTORE_GRAPHICS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
 static PANIC_RESTORE_STDIN_MODE: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(u32::MAX);
 #[cfg(windows)]
 static PANIC_RESTORE_STDOUT_MODE: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Records whether Kitty graphics are active on the host terminal so a panic
+/// teardown emits delete-all before leaving the alternate screen.
+#[allow(dead_code)]
+pub(crate) fn set_panic_restore_graphics(active: bool) {
+    PANIC_RESTORE_GRAPHICS.store(active, std::sync::atomic::Ordering::Release);
+}
 
 /// Installs a one-time process panic hook that restores the host terminal
 /// before chaining the previous hook's diagnostic output.
@@ -579,34 +731,69 @@ pub fn install_panic_hook() {
     });
 }
 
+fn write_panic_restore_sequences(
+    out: &mut impl Write,
+    mok: bool,
+    keyboard: bool,
+    scheme: bool,
+    graphics: bool,
+    vt_mouse: bool,
+) {
+    let _ = execute!(out, Show, SetCursorStyle::DefaultUserShape);
+    if graphics {
+        let _ = out.write_all(KITTY_GRAPHICS_DELETE_ALL);
+    }
+    if mok {
+        let _ = out.write_all(MODIFY_OTHER_KEYS_OFF.as_bytes());
+    }
+    #[cfg(not(windows))]
+    if keyboard {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    #[cfg(windows)]
+    let _ = keyboard;
+    let _ = execute!(out, EnableLineWrap);
+    #[cfg(not(windows))]
+    {
+        let _ = vt_mouse;
+        let _ = execute!(out, DisableBracketedPaste, DisableFocusChange);
+        let _ = execute!(out, DisableMouseCapture);
+        let _ = crate::terminal_modes::clear_host_mouse_reporting(out);
+    }
+    #[cfg(windows)]
+    if vt_mouse {
+        let _ = out.write_all(windows_mouse_reporting_sequence(false));
+        let _ = crate::terminal_modes::clear_host_mouse_reporting(out);
+    }
+    if scheme {
+        let _ = out.write_all(SCHEME_REPORT_OFF.as_bytes());
+    }
+    let _ = execute!(out, LeaveAlternateScreen);
+    let _ = out.flush();
+}
+
 fn panic_restore_terminal() {
     use std::sync::atomic::Ordering;
     if !PANIC_RESTORE_ACTIVE.swap(false, Ordering::AcqRel) {
         return;
     }
+    let graphics = PANIC_RESTORE_GRAPHICS.swap(false, Ordering::AcqRel);
+    #[cfg(windows)]
+    let vt_mouse = WINDOWS_VT_MOUSE_REPORTING.swap(false, Ordering::AcqRel);
+    #[cfg(not(windows))]
+    let vt_mouse = false;
     if !PANIC_RESTORE_HOST_GONE.load(Ordering::Acquire) {
         let mut out = io::stdout();
-        let _ = execute!(out, Show, SetCursorStyle::DefaultUserShape);
-        if PANIC_RESTORE_MOK.load(Ordering::Acquire) {
-            let _ = out.write_all(MODIFY_OTHER_KEYS_OFF.as_bytes());
-        }
-        #[cfg(not(windows))]
-        if PANIC_RESTORE_KEYBOARD.load(Ordering::Acquire) {
-            let _ = execute!(out, PopKeyboardEnhancementFlags);
-        }
-        let _ = execute!(out, EnableLineWrap);
-        #[cfg(not(windows))]
-        {
-            let _ = execute!(out, DisableBracketedPaste, DisableFocusChange);
-            let _ = execute!(out, DisableMouseCapture);
-            let _ = crate::terminal_modes::clear_host_mouse_reporting(&mut out);
-        }
-        if PANIC_RESTORE_SCHEME.load(Ordering::Acquire) {
-            let _ = out.write_all(SCHEME_REPORT_OFF.as_bytes());
-        }
-        let _ = execute!(out, LeaveAlternateScreen);
-        let _ = out.flush();
+        write_panic_restore_sequences(
+            &mut out,
+            PANIC_RESTORE_MOK.load(Ordering::Acquire),
+            PANIC_RESTORE_KEYBOARD.load(Ordering::Acquire),
+            PANIC_RESTORE_SCHEME.load(Ordering::Acquire),
+            graphics,
+            vt_mouse,
+        );
     }
+    let _ = disable_raw_mode();
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -628,7 +815,6 @@ fn panic_restore_terminal() {
             }
         }
     }
-    let _ = disable_raw_mode();
 }
 
 /// The host terminal's VERASE — must read the termios before raw
@@ -647,19 +833,48 @@ fn host_erase_byte() -> Option<u8> {
     None
 }
 
+// Derived from herdr src/input/model.rs (Apache-2.0).
 /// The reference's `host_modify_other_keys_mode` env probe: tmux needs
-/// mode 2 (`>4;2m`), WezTerm/Alacritty take mode 1, anything else gets
-/// no modifyOtherKeys — it would double-encode keys kitty already
-/// reports.
+/// mode 2 (`>4;2m`), WezTerm (and Alacritty on Windows) take mode 1,
+/// anything else gets no modifyOtherKeys — it would double-encode keys
+/// kitty already reports. On Windows, never emit modifyOtherKeys while
+/// `ENABLE_VIRTUAL_TERMINAL_INPUT` is off.
 fn host_modify_other_keys_mode() -> Option<&'static str> {
-    if std::env::var_os("TMUX").is_some() {
+    #[cfg(windows)]
+    let alacritty_window_id = std::env::var_os("ALACRITTY_WINDOW_ID").is_some();
+    #[cfg(not(windows))]
+    let alacritty_window_id = false;
+    #[cfg(windows)]
+    let windows_vt_input = windows_vt_input_enabled();
+    #[cfg(not(windows))]
+    let windows_vt_input = false;
+    host_modify_other_keys_mode_for_env(
+        cfg!(windows),
+        windows_vt_input,
+        std::env::var_os("TMUX").is_some(),
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+        std::env::var_os("WEZTERM_PANE").is_some(),
+        alacritty_window_id,
+    )
+}
+
+fn host_modify_other_keys_mode_for_env(
+    is_windows: bool,
+    windows_vt_input: bool,
+    in_tmux: bool,
+    term_program: Option<&str>,
+    wezterm_pane: bool,
+    alacritty_window_id: bool,
+) -> Option<&'static str> {
+    if is_windows && !windows_vt_input {
+        return None;
+    }
+    if in_tmux {
         return Some("\x1b[>4;2m");
     }
-    if std::env::var_os("WEZTERM_PANE").is_some()
-        || std::env::var_os("ALACRITTY_WINDOW_ID").is_some()
-        || std::env::var("TERM_PROGRAM")
-            .map(|p| p.eq_ignore_ascii_case("wezterm"))
-            .unwrap_or(false)
+    if wezterm_pane
+        || (is_windows && alacritty_window_id)
+        || term_program.is_some_and(|p| p.eq_ignore_ascii_case("wezterm"))
     {
         return Some("\x1b[>4;1m");
     }
@@ -669,6 +884,7 @@ fn host_modify_other_keys_mode() -> Option<&'static str> {
 impl Drop for TermGuard {
     fn drop(&mut self) {
         PANIC_RESTORE_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+        PANIC_RESTORE_GRAPHICS.store(false, std::sync::atomic::Ordering::Release);
         if !self.host_gone {
             // Restore the outer cursor first: visibility and the user's
             // own shape, whatever the inner program asked for.
@@ -687,18 +903,108 @@ impl Drop for TermGuard {
                 let _ = execute!(self.out, DisableMouseCapture);
                 let _ = crate::terminal_modes::clear_host_mouse_reporting(&mut self.out);
             }
+            #[cfg(windows)]
+            if windows_uses_vt_mouse_reporting() {
+                let _ = self.out.write_all(windows_mouse_reporting_sequence(false));
+                let _ = crate::terminal_modes::clear_host_mouse_reporting(&mut self.out);
+            }
             if self.scheme_reports {
                 let _ = self.out.write_all(SCHEME_REPORT_OFF.as_bytes());
             }
             let _ = execute!(self.out, LeaveAlternateScreen);
         }
+        let _ = disable_raw_mode();
         #[cfg(windows)]
         if let Some(mut modes) = self.windows_modes.take() {
             modes.restore();
         }
-        let _ = disable_raw_mode();
         if !self.host_gone {
             let _ = self.out.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_mouse_mode_preserves_original_quick_edit_bit() {
+        const EXTENDED: u32 = 0x0080;
+        const MOUSE: u32 = 0x0010;
+        const QUICK_EDIT: u32 = 0x0040;
+        const BASE: u32 = 0x0200;
+
+        let captured = compute_windows_mouse_mode(BASE | QUICK_EDIT, true, true);
+        assert_eq!(captured, BASE | EXTENDED | MOUSE);
+
+        let restored_on = compute_windows_mouse_mode(captured, false, true);
+        assert_eq!(restored_on, BASE | EXTENDED | QUICK_EDIT);
+
+        let restored_off = compute_windows_mouse_mode(captured, false, false);
+        assert_eq!(restored_off, BASE | EXTENDED);
+    }
+
+    #[test]
+    fn modify_other_keys_guards_alacritty_and_windows_vt_input() {
+        assert_eq!(
+            host_modify_other_keys_mode_for_env(false, false, false, None, false, true),
+            None,
+            "ALACRITTY_WINDOW_ID must not enable modifyOtherKeys off Windows"
+        );
+        assert_eq!(
+            host_modify_other_keys_mode_for_env(true, false, true, Some("WezTerm"), true, true),
+            None,
+            "Windows must never emit modifyOtherKeys while VT input is off"
+        );
+        assert_eq!(
+            host_modify_other_keys_mode_for_env(true, true, false, None, false, true),
+            Some("\x1b[>4;1m")
+        );
+        assert_eq!(
+            host_modify_other_keys_mode_for_env(false, false, true, None, false, false),
+            Some("\x1b[>4;2m")
+        );
+    }
+
+    #[test]
+    fn windows_vt_mouse_reporting_triggers_on_ssh_or_vt_input() {
+        assert!(windows_uses_vt_mouse_reporting_for(
+            is_ssh_session_for(true, false),
+            false
+        ));
+        assert!(windows_uses_vt_mouse_reporting_for(
+            is_ssh_session_for(false, true),
+            false
+        ));
+        assert!(windows_uses_vt_mouse_reporting_for(false, true));
+        assert!(!windows_uses_vt_mouse_reporting_for(false, false));
+        assert_eq!(
+            windows_mouse_reporting_sequence(true),
+            b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"
+        );
+        assert_eq!(
+            windows_mouse_reporting_sequence(false),
+            b"\x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
+        );
+    }
+
+    #[test]
+    fn panic_restore_deletes_kitty_graphics_before_leaving_alt_screen() {
+        let mut with_gfx = Vec::new();
+        write_panic_restore_sequences(&mut with_gfx, false, false, false, true, false);
+        let with_gfx = String::from_utf8(with_gfx).expect("utf8");
+        let delete_at = with_gfx
+            .find("\x1b_Ga=d,d=A,q=2\x1b\\")
+            .expect("delete-all sequence missing");
+        let leave_at = with_gfx
+            .find("\x1b[?1049l")
+            .expect("leave alt screen missing");
+        assert!(delete_at < leave_at);
+
+        let mut without_gfx = Vec::new();
+        write_panic_restore_sequences(&mut without_gfx, false, false, false, false, false);
+        let without_gfx = String::from_utf8(without_gfx).expect("utf8");
+        assert!(!without_gfx.contains("\x1b_Ga=d,d=A,q=2\x1b\\"));
     }
 }
