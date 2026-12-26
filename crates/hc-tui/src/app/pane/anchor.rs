@@ -119,7 +119,11 @@ impl Pane {
     /// Passively applies a remote client's L3 viewport anchor without ever
     /// claiming PTY size ownership or emitting `RESIZE`.
     pub(crate) fn apply_remote_viewport_anchor(&mut self, anchor: &ViewportAnchor) -> bool {
-        self.apply_viewport_anchor(anchor)
+        let applied = self.apply_viewport_anchor(anchor);
+        if applied {
+            self.reset_horizontal_pan();
+        }
+        applied
     }
 
     /// Records that this pane is actively displayed so idle compression and

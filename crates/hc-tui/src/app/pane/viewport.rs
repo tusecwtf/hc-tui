@@ -112,6 +112,7 @@ impl Pane {
         self.vt_ref()?.size().ok()
     }
 
+    #[cfg(test)]
     pub(crate) fn horizontal_pan_offset(&self) -> Option<u16> {
         self.horizontal_pan
     }
@@ -138,15 +139,16 @@ impl Pane {
             return false;
         };
         if columns <= width {
-            return false;
+            return self.reset_horizontal_pan();
         }
         let max_pan = columns - width;
         let current = self.first_column(width, None);
         let next = (current as isize + delta).clamp(0, max_pan as isize) as u16;
-        if next == current && self.horizontal_pan == Some(next) {
+        let desired = (next > 0).then_some(next);
+        if self.horizontal_pan == desired {
             return false;
         }
-        self.horizontal_pan = Some(next);
+        self.horizontal_pan = desired;
         if let Some(cache) = self.render_cache.as_mut() {
             cache.invalidated = true;
         }
@@ -156,6 +158,7 @@ impl Pane {
     pub(crate) fn is_at_live_tail(&self) -> bool {
         self.has_fresh_paint()
             && self.tracked_anchor.is_none()
+            && self.horizontal_pan.is_none_or(|pan| pan == 0)
             && self.vt_ref().is_some_and(|vt| {
                 vt.alt_screen() == Ok(false)
                     && vt

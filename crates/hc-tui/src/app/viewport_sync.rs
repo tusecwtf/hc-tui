@@ -38,6 +38,16 @@ const VIEWPORT_SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) struct LocalViewportLatch {
     pub(super) at: Instant,
     pub(super) epoch_ms: u64,
+    /// Remote entry `updated_ms` watermark observed when latching, so clock
+    /// skew ahead of another host never permanently drops newer remote pins.
+    pub(super) remote_updated_ms: Option<u64>,
+}
+
+fn is_newer_than_latch(entry_ms: u64, latch: LocalViewportLatch) -> bool {
+    match latch.remote_updated_ms {
+        Some(seen) => entry_ms > seen,
+        None => entry_ms > latch.epoch_ms,
+    }
 }
 
 fn current_epoch_ms() -> u64 {
@@ -282,6 +292,24 @@ impl App {
         ));
     }
 
+    fn remote_viewport_entry(&self, terminal: &str) -> Option<ViewportDocEntry> {
+        let machine = crate::project::machine_of(terminal).map(str::to_owned);
+        let local_id = local_terminal_id(terminal);
+        let key = DocKey {
+            machine,
+            name: VIEWPORT_DOC_NAME.into(),
+        };
+        let stored = self
+            .view
+            .documents
+            .get(&key)
+            .filter(|doc| doc.read && !doc.fetching && doc.error.is_none())?;
+        parse_viewport_doc(&stored.value)
+            .entries
+            .get(local_id)
+            .cloned()
+    }
+
     /// Marks `terminal` as having local scroll/input interaction so remote
     /// L3 updates pause until the user returns to live tail and stays idle.
     pub(super) fn note_viewport_local_interaction(
@@ -290,11 +318,15 @@ impl App {
         publish: bool,
         now: Instant,
     ) {
+        let remote_updated_ms = self
+            .remote_viewport_entry(terminal)
+            .map(|entry| entry.updated_ms);
         self.viewport_local_interacted.insert(
             terminal.to_owned(),
             LocalViewportLatch {
                 at: now,
                 epoch_ms: current_epoch_ms(),
+                remote_updated_ms,
             },
         );
         if publish && self.shell.viewport_sync {
@@ -314,10 +346,41 @@ impl App {
     }
 
     pub(super) fn viewport_sync_deadline(&self) -> Option<Instant> {
-        self.viewport_dirty.values().copied().min()
+        let dirty = self.viewport_dirty.values().copied().min();
+        if !self.shell.viewport_sync {
+            return dirty;
+        }
+        let visible = self.visible_panes();
+        let release = self
+            .viewport_local_interacted
+            .iter()
+            .filter_map(|(terminal, &latch)| {
+                if self.viewport_dirty.contains_key(terminal)
+                    || !visible.iter().any(|id| id == terminal)
+                {
+                    return None;
+                }
+                let entry = self.remote_viewport_entry(terminal)?;
+                if !matches!(entry.anchor, ViewportAnchor::Pinned { .. })
+                    || !is_newer_than_latch(entry.updated_ms, latch)
+                    || !self
+                        .displayed_pane(terminal)
+                        .is_some_and(pane::Pane::is_at_live_tail)
+                {
+                    return None;
+                }
+                Some(latch.at + VIEWPORT_LATCH_IDLE_RELEASE)
+            })
+            .min();
+        match (dirty, release) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
     }
 
-    /// Flushes debounced local viewport anchors whose 500 ms timer expired.
+    /// Flushes debounced local viewport anchors whose 500 ms timer expired
+    /// and checks whether any idle live-tail latch can now release.
     pub(super) fn tick_viewport_sync(&mut self, now: Instant) {
         if !self.shell.viewport_sync {
             self.viewport_dirty.clear();
@@ -329,66 +392,65 @@ impl App {
             .filter(|(_, at)| **at <= now)
             .map(|(id, _)| id.clone())
             .collect();
-        if due.is_empty() {
-            return;
-        }
-        for id in &due {
-            self.viewport_dirty.remove(id);
-        }
-        let Some(tx) = self.viewport_sync_tx.clone() else {
-            return;
-        };
-        if !matches!(self.view.link, Link::Online) || !matches!(self.view.rpc, Link::Online) {
-            return;
-        }
-        let Some(core_id) = self.view.core.as_ref().map(|c| c.id.clone()) else {
-            return;
-        };
-        for terminal in due {
-            let Some(anchor) = self
-                .displayed_pane(&terminal)
-                .and_then(|pane| pane.capture_viewport_anchor())
-            else {
-                continue;
-            };
-            let updated_ms = match &anchor {
-                ViewportAnchor::Pinned { updated_ms, .. } => *updated_ms,
-                ViewportAnchor::Tail => current_epoch_ms(),
-            };
-            let machine = crate::project::machine_of(&terminal).map(str::to_owned);
-            let local_id = local_terminal_id(&terminal).to_owned();
-            let live_local_ids = self
-                .view
-                .inventory
-                .terminals()
-                .keys()
-                .filter(|addr| crate::project::machine_of(addr) == machine.as_deref())
-                .map(|addr| local_terminal_id(addr).to_owned())
-                .collect();
-            let key = DocKey {
-                machine: machine.clone(),
-                name: VIEWPORT_DOC_NAME.into(),
-            };
-            let initial_doc = self
-                .view
-                .documents
-                .get(&key)
-                .filter(|doc| doc.read && !doc.fetching && doc.error.is_none())
-                .map(|doc| (doc.value.clone(), doc.version));
-            if let Some((value, _)) = &initial_doc
-                && let Some(existing) = parse_viewport_doc(value).entries.get(&local_id)
-                && same_anchor_position(&existing.anchor, &anchor)
-            {
-                continue;
+        if !due.is_empty() {
+            for id in &due {
+                self.viewport_dirty.remove(id);
             }
-            let _ = tx.try_send(ViewportWrite {
-                machine,
-                core_id: core_id.clone(),
-                local_id,
-                entry: ViewportDocEntry { anchor, updated_ms },
-                live_local_ids,
-                initial_doc,
-            });
+            if let Some(tx) = self.viewport_sync_tx.clone()
+                && matches!(self.view.link, Link::Online)
+                && matches!(self.view.rpc, Link::Online)
+                && let Some(core_id) = self.view.core.as_ref().map(|c| c.id.clone())
+            {
+                for terminal in due {
+                    let Some(anchor) = self
+                        .displayed_pane(&terminal)
+                        .and_then(|pane| pane.capture_viewport_anchor())
+                    else {
+                        continue;
+                    };
+                    let updated_ms = match &anchor {
+                        ViewportAnchor::Pinned { updated_ms, .. } => *updated_ms,
+                        ViewportAnchor::Tail => current_epoch_ms(),
+                    };
+                    let machine = crate::project::machine_of(&terminal).map(str::to_owned);
+                    let local_id = local_terminal_id(&terminal).to_owned();
+                    let live_local_ids = self
+                        .view
+                        .inventory
+                        .terminals()
+                        .keys()
+                        .filter(|addr| crate::project::machine_of(addr) == machine.as_deref())
+                        .map(|addr| local_terminal_id(addr).to_owned())
+                        .collect();
+                    let key = DocKey {
+                        machine: machine.clone(),
+                        name: VIEWPORT_DOC_NAME.into(),
+                    };
+                    let initial_doc = self
+                        .view
+                        .documents
+                        .get(&key)
+                        .filter(|doc| doc.read && !doc.fetching && doc.error.is_none())
+                        .map(|doc| (doc.value.clone(), doc.version));
+                    if let Some((value, _)) = &initial_doc
+                        && let Some(existing) = parse_viewport_doc(value).entries.get(&local_id)
+                        && same_anchor_position(&existing.anchor, &anchor)
+                    {
+                        continue;
+                    }
+                    let _ = tx.try_send(ViewportWrite {
+                        machine,
+                        core_id: core_id.clone(),
+                        local_id,
+                        entry: ViewportDocEntry { anchor, updated_ms },
+                        live_local_ids,
+                        initial_doc,
+                    });
+                }
+            }
+        }
+        if self.apply_remote_viewport_anchors_at(now) {
+            self.sched.mark_dirty(now);
         }
     }
 
@@ -407,22 +469,7 @@ impl App {
         let targets: Vec<String> = self.visible_panes();
         let mut changed = false;
         for terminal in targets {
-            let machine = crate::project::machine_of(&terminal).map(str::to_owned);
-            let local_id = local_terminal_id(&terminal);
-            let key = DocKey {
-                machine,
-                name: VIEWPORT_DOC_NAME.into(),
-            };
-            let Some(stored) = self
-                .view
-                .documents
-                .get(&key)
-                .filter(|doc| doc.read && !doc.fetching && doc.error.is_none())
-            else {
-                continue;
-            };
-            let doc = parse_viewport_doc(&stored.value);
-            let Some(entry) = doc.entries.get(local_id) else {
+            let Some(entry) = self.remote_viewport_entry(&terminal) else {
                 continue;
             };
             if let Some(&latch) = self.viewport_local_interacted.get(&terminal) {
@@ -430,7 +477,7 @@ impl App {
                     >= VIEWPORT_LATCH_IDLE_RELEASE
                     && !self.viewport_dirty.contains_key(&terminal)
                     && matches!(entry.anchor, ViewportAnchor::Pinned { .. })
-                    && entry.updated_ms > latch.epoch_ms
+                    && is_newer_than_latch(entry.updated_ms, latch)
                     && self
                         .displayed_pane(&terminal)
                         .is_some_and(pane::Pane::is_at_live_tail);

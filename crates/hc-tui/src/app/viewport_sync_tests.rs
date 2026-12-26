@@ -443,6 +443,7 @@ async fn local_interaction_latch_releases_only_when_idle_at_tail_with_newer_remo
         LocalViewportLatch {
             at: now,
             epoch_ms: base_ms,
+            remote_updated_ms: None,
         },
     );
     let newer_anchor = sample_pinned(&vt_src, None, base_ms + 500);
@@ -457,10 +458,17 @@ async fn local_interaction_latch_releases_only_when_idle_at_tail_with_newer_remo
     assert!(!app.apply_remote_viewport_anchors_at(now + VIEWPORT_LATCH_IDLE_RELEASE));
     app.viewport_dirty.clear();
 
-    // 3. While local pane is scrolled away from Tail, latch stays active.
+    // 3. While local pane is scrolled away from Tail (or horizontally panned),
+    // latch stays active.
     assert!(app.pane.scroll_view_by(-20, 24));
     assert!(!app.apply_remote_viewport_anchors_at(now + VIEWPORT_LATCH_IDLE_RELEASE));
     app.pane.follow_live_tail();
+    assert!(app.pane.is_at_live_tail());
+    assert!(app.pane.pan_horizontal_by(6, 40));
+    assert!(!app.pane.is_at_live_tail());
+    assert!(!app.apply_remote_viewport_anchors_at(now + VIEWPORT_LATCH_IDLE_RELEASE));
+    assert!(app.pane.follow_live_tail());
+    assert!(app.pane.is_at_live_tail());
 
     // 4. Stale remote Pinned (updated_ms <= latch.epoch_ms) keeps latch active.
     let stale_anchor = sample_pinned(&vt_src, None, base_ms);
@@ -468,10 +476,51 @@ async fn local_interaction_latch_releases_only_when_idle_at_tail_with_newer_remo
     assert!(!app.apply_remote_viewport_anchors_at(now + VIEWPORT_LATCH_IDLE_RELEASE));
     assert!(app.viewport_local_interacted.contains_key("t1"));
 
-    // 5. Idle at live tail with no dirty write and newer remote Pinned releases and applies.
-    set_doc(&mut app, newer_anchor, base_ms + 500);
-    assert!(app.apply_remote_viewport_anchors_at(now + VIEWPORT_LATCH_IDLE_RELEASE));
+    // 5. Idle release deadline is exposed via viewport_sync_deadline() and
+    // fires inside tick_viewport_sync(now) without needing an external event.
+    set_doc(&mut app, newer_anchor.clone(), base_ms + 500);
+    assert_eq!(
+        app.viewport_sync_deadline(),
+        Some(now + VIEWPORT_LATCH_IDLE_RELEASE)
+    );
+    app.tick_viewport_sync(now + VIEWPORT_LATCH_IDLE_RELEASE);
     assert!(!app.viewport_local_interacted.contains_key("t1"));
     let bar = app.pane.vt_ref().unwrap().scrollbar().unwrap();
     assert!(bar.offset + bar.len < bar.total);
+
+    // 6. Cross-host clock skew: local clock 60s ahead of remote host still
+    // releases when the remote watermark advances past the observed value.
+    assert!(app.pane.follow_live_tail());
+    assert!(app.pane.pan_horizontal_by(8, 40));
+    let behind_ms = base_ms.saturating_sub(60_000);
+    set_doc(&mut app, sample_pinned(&vt_src, None, behind_ms), behind_ms);
+    app.note_viewport_local_interaction("t1", false, now);
+    app.pane.reset_horizontal_pan();
+    assert_eq!(
+        app.viewport_local_interacted["t1"].remote_updated_ms,
+        Some(behind_ms)
+    );
+    assert!(!app.apply_remote_viewport_anchors_at(now + VIEWPORT_LATCH_IDLE_RELEASE));
+    let next_behind_ms = behind_ms + 250;
+    set_doc(
+        &mut app,
+        sample_pinned(&vt_src, None, next_behind_ms),
+        next_behind_ms,
+    );
+    assert!(app.pane.pan_horizontal_by(8, 40));
+    assert!(!app.apply_remote_viewport_anchors_at(now + VIEWPORT_LATCH_IDLE_RELEASE));
+    app.pane.reset_horizontal_pan();
+    assert_eq!(
+        app.viewport_sync_deadline(),
+        Some(now + VIEWPORT_LATCH_IDLE_RELEASE)
+    );
+    assert!(app.apply_remote_viewport_anchors_at(now + VIEWPORT_LATCH_IDLE_RELEASE));
+    assert!(!app.viewport_local_interacted.contains_key("t1"));
+
+    // 7. Adopting a remote vertical anchor resets horizontal pan.
+    assert!(app.pane.follow_live_tail());
+    assert!(app.pane.pan_horizontal_by(10, 40));
+    assert_eq!(app.pane.horizontal_pan_offset(), Some(10));
+    assert!(app.pane.apply_remote_viewport_anchor(&newer_anchor));
+    assert_eq!(app.pane.horizontal_pan_offset(), None);
 }
