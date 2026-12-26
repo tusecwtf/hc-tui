@@ -64,16 +64,33 @@ impl App {
                         query.extend_from_slice(crate::host::SCHEME_QUERY.as_bytes());
                         query.extend_from_slice(crate::host::COLOR_QUERY.as_bytes());
                         let _ = (self.host_control)(&query);
+                        let mut refresh = Vec::new();
                         if self.host_mouse_capture_active
                             && let Ok(seq) = crate::terminal_modes::mouse_capture_sequence(
                                 true,
                                 self.host_pixel_mouse_active,
                             )
                         {
-                            let _ = (self.host_control)(&seq);
+                            refresh.extend_from_slice(&seq);
                         }
-                        if self.host_reports_all_keys {
-                            let _ = (self.host_control)(b"\x1b[<u\x1b[>31u");
+                        #[cfg(not(windows))]
+                        {
+                            if self.host_reports_key_releases || self.host_reports_all_keys {
+                                refresh.extend_from_slice(if self.host_reports_all_keys {
+                                    b"\x1b[<u\x1b[>31u"
+                                } else {
+                                    b"\x1b[<u\x1b[>7u"
+                                });
+                            }
+                            if let Some(mok) = host_modify_other_keys_mode() {
+                                refresh.extend_from_slice(mok.as_bytes());
+                            }
+                            // Re-enable bracketed paste without re-enabling ?1004h
+                            // (which can loop on focus-in hosts).
+                            refresh.extend_from_slice(b"\x1b[?2004h");
+                        }
+                        if !refresh.is_empty() {
+                            let _ = (self.host_control)(&refresh);
                         }
                     } else {
                         let _ = (self.host_control)(crate::host::SCHEME_QUERY.as_bytes());
@@ -260,11 +277,18 @@ impl App {
         #[cfg(not(windows))]
         {
             const REPORT_ALL: u8 = 0b0000_1000;
-            let pane_wants = self
-                .pane
-                .vt()
-                .and_then(|vt| vt.kitty_flags().ok())
-                .is_some_and(|f| f & REPORT_ALL != 0);
+            let pane_wants = if self.popup.is_some() {
+                self.popup
+                    .as_ref()
+                    .and_then(|popup| popup.pane.vt_ref())
+                    .and_then(|vt| vt.kitty_flags().ok())
+                    .is_some_and(|f| f & REPORT_ALL != 0)
+            } else {
+                self.pane
+                    .vt()
+                    .and_then(|vt| vt.kitty_flags().ok())
+                    .is_some_and(|f| f & REPORT_ALL != 0)
+            };
             let desired = pane_wants || self.mode == Mode::Navigate || self.prefix.armed();
             if desired == self.host_reports_all_keys {
                 return;
@@ -315,5 +339,97 @@ impl App {
             action: key.input.action,
         })
         .with_vt_bytes(key.vt_bytes)
+    }
+}
+
+// Derived from herdr src/client/terminal_setup.rs (Apache-2.0).
+#[cfg(not(windows))]
+fn host_modify_other_keys_mode() -> Option<&'static str> {
+    if std::env::var_os("TMUX").is_some() {
+        return Some("\x1b[>4;2m");
+    }
+    if std::env::var_os("WEZTERM_PANE").is_some()
+        || std::env::var_os("ALACRITTY_WINDOW_ID").is_some()
+        || std::env::var("TERM_PROGRAM")
+            .map(|p| p.eq_ignore_ascii_case("wezterm"))
+            .unwrap_or(false)
+    {
+        return Some("\x1b[>4;1m");
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn focus_gained_honors_redraw_on_focus_gained_and_refreshes_protocols() {
+        let mut app = crate::app::tests::app();
+        let writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let sink = writes.clone();
+        app.set_host_control(Box::new(move |bytes| {
+            sink.lock().unwrap().push(bytes.to_vec());
+            Ok(())
+        }));
+        app.shell.redraw_on_focus_gained = false;
+        app.host_reports_key_releases = true;
+        app.host_reports_all_keys = false;
+        let dirty = app.on_input(UiEvent::Focus(true), 80);
+        assert!(!dirty);
+        let guard = writes.lock().unwrap();
+        let joined: Vec<u8> = guard.iter().flatten().copied().collect();
+        assert!(joined.windows(8).any(|w| w == b"\x1b[?2004h"), "{joined:?}");
+        #[cfg(not(windows))]
+        assert!(
+            joined.windows(9).any(|w| w == b"\x1b[<u\x1b[>7u"),
+            "{joined:?}"
+        );
+        assert!(
+            !joined.windows(8).any(|w| w == b"\x1b[?1004h"),
+            "{joined:?}"
+        );
+        drop(guard);
+
+        app.shell.redraw_on_focus_gained = true;
+        let dirty = app.on_input(UiEvent::Focus(true), 80);
+        assert!(dirty);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn sync_keyboard_report_all_checks_popup_vt() {
+        let mut app = crate::app::tests::app();
+        let writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let sink = writes.clone();
+        app.set_host_control(Box::new(move |bytes| {
+            sink.lock().unwrap().push(bytes.to_vec());
+            Ok(())
+        }));
+        let (tx, _rx) = mpsc::channel(4);
+        let mut pane = pane::Pane::new(tx, Arc::new(|_| Box::pin(std::future::pending())));
+        let mut vt = hc_vt::Vt::new(40, 12, 65536);
+        vt.feed(b"\x1b[>8u");
+        pane.install_vt(vt);
+        app.popup = Some(popup::PopupState {
+            pane,
+            terminal: "t-pop".into(),
+            width: None,
+            height: None,
+            owner_tab: None,
+            persistent: false,
+            key: None,
+            created_ms: 1,
+            seen: true,
+            worker: None,
+        });
+        app.sync_keyboard_report_all();
+        assert!(app.host_reports_all_keys);
+        let joined: Vec<u8> = writes.lock().unwrap().iter().flatten().copied().collect();
+        assert!(
+            joined.windows(10).any(|w| w == b"\x1b[<u\x1b[>31u"),
+            "{joined:?}"
+        );
     }
 }

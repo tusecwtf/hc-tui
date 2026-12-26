@@ -179,6 +179,7 @@ impl RawInputByteFramer {
             self.host_color_replies_awaited = 0;
             self.host_cell_size_replies_awaited = 0;
             self.host_appearance_reply_awaited = false;
+            self.host_graphics_reply_awaited = false;
             self.held_pending_host_reply_esc = false;
             self.lone_escape_recently_flushed = true;
             chunks.push(std::mem::take(&mut self.buffer));
@@ -204,5 +205,21 @@ impl RawInputByteFramer {
         self.lone_escape_recently_flushed = false;
         self.buffer.clear();
         chunks
+    }
+}
+
+#[cfg(test)]
+mod flush_tests {
+    use super::*;
+
+    #[test]
+    fn lone_escape_flush_clears_host_graphics_reply_awaited() {
+        let mut f = RawInputByteFramer::for_host_input();
+        f.host_graphics_probe_sent();
+        assert!(f.push(b"\x1b").is_empty());
+        assert!(f.flush_timeout().is_empty());
+        assert!(f.host_graphics_reply_awaited);
+        assert_eq!(f.flush_timeout(), vec![vec![ESC]]);
+        assert!(!f.host_graphics_reply_awaited);
     }
 }

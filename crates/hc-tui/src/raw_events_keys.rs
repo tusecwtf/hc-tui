@@ -38,7 +38,6 @@ pub(super) fn parse_legacy_key_sequence(data: &str) -> Option<TerminalKey> {
     }
 
     match data {
-        "\x1b\x08" => Some(tk(Key::Backspace, Mods::ALT, Action::Press)),
         "\x1b\r" => Some(tk(Key::Enter, Mods::ALT, Action::Press)),
         "\x1b\t" => Some(tk(Key::Tab, Mods::ALT, Action::Press)),
         "\r" => Some(tk(Key::Enter, Mods::NONE, Action::Press)),
@@ -145,11 +144,12 @@ pub(super) fn parse_legacy_special_sequence(data: &str) -> Option<TerminalKey> {
 pub(super) fn parse_xterm_modified_special_sequence(data: &str) -> Option<TerminalKey> {
     let body = data.strip_prefix("\x1b[")?;
 
-    // `\x1b[1;<mods>[:<event>]<final>` modified keys.
+    // `\x1b[1;<mods>[:<event>][;<text>]<final>` modified keys.
     if let Some(body) = body.strip_prefix("1;") {
         for suffix_char in ['A', 'B', 'C', 'D', 'H', 'F', 'P', 'Q', 'R', 'S'] {
             if let Some(modifier_and_event) = body.strip_suffix(suffix_char) {
-                let (modifier_part, event_type) = split_modifier_and_event(modifier_and_event);
+                let (modifier_part, event_type) =
+                    split_xterm_modifier_and_event(modifier_and_event)?;
                 let code = match suffix_char {
                     'A' => Key::ArrowUp,
                     'B' => Key::ArrowDown,
@@ -194,12 +194,26 @@ pub(super) fn parse_xterm_modified_special_sequence(data: &str) -> Option<Termin
         "24" => Key::F(12),
         _ => return None,
     };
-    let (modifier_part, event_type) = split_modifier_and_event(parts.next().unwrap_or("1"));
+    let (modifier_part, event_type) = split_xterm_modifier_and_event(parts.next().unwrap_or("1"))?;
     Some(tk(
         code,
         strict_modifier(modifier_part)?,
         kitty_event_type(event_type)?,
     ))
+}
+
+// Derived from herdr src/input/parse.rs (Apache-2.0).
+fn split_xterm_modifier_and_event(input: &str) -> Option<(&str, Option<&str>)> {
+    let modifier_and_event =
+        if let Some((modifier_and_event, associated_text)) = input.split_once(';') {
+            // Alacritty on macOS reports Cocoa function-key markers as associated
+            // text. The sequence final already identifies the key, so ignore them.
+            parse_kitty_associated_text(associated_text)?;
+            modifier_and_event
+        } else {
+            input
+        };
+    Some(split_modifier_and_event(modifier_and_event))
 }
 
 /// `;mods` on a modified special key: strict `1 + bitmask` — `0` and
@@ -407,4 +421,35 @@ pub(super) fn kitty_codepoint_to_key(cp: u32) -> Option<Key> {
         57441..=57454 => return None,
         value => return char::from_u32(value).map(Key::Char),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xterm_modified_special_strips_cocoa_associated_text_and_rejects_control() {
+        let up = parse_terminal_key_sequence("\x1b[1;2;63232A").unwrap();
+        assert_eq!(up.input.key, Key::ArrowUp);
+        assert_eq!(up.input.mods, Mods::SHIFT);
+        assert_eq!(up.input.action, Action::Press);
+
+        let repeat = parse_terminal_key_sequence("\x1b[1;5:2;63232A").unwrap();
+        assert_eq!(repeat.input.key, Key::ArrowUp);
+        assert_eq!(repeat.input.mods, Mods::CTRL);
+        assert_eq!(repeat.input.action, Action::Repeat);
+
+        let pgup = parse_terminal_key_sequence("\x1b[5;2;63276~").unwrap();
+        assert_eq!(pgup.input.key, Key::PageUp);
+        assert_eq!(pgup.input.mods, Mods::SHIFT);
+
+        assert!(parse_terminal_key_sequence("\x1b[1;2;27A").is_none());
+    }
+
+    #[test]
+    fn esc_ctrl_h_does_not_unconditionally_decode_as_alt_backspace() {
+        let key = parse_terminal_key_sequence("\x1b\x08").unwrap();
+        assert_eq!(key.input.key, Key::Char('h'));
+        assert_eq!(key.input.mods, Mods::CTRL.union(Mods::ALT));
+    }
 }
