@@ -47,6 +47,8 @@ pub const OPT_MODE: i32 = 34;
 // Terminal data (GhosttyTerminalData).
 pub const DATA_COLS: i32 = 1;
 pub const DATA_ROWS: i32 = 2;
+pub const DATA_CURSOR_X: i32 = 3;
+pub const DATA_CURSOR_Y: i32 = 4;
 pub const DATA_ACTIVE_SCREEN: i32 = 6;
 pub const DATA_COLOR_PALETTE: i32 = 21;
 pub const DATA_COLOR_PALETTE_DEFAULT: i32 = 25;
@@ -508,6 +510,7 @@ unsafe extern "C" {
     pub fn ghostty_render_state_row_cells_new(alloc: *const c_void, out: *mut RowCells) -> i32;
     pub fn ghostty_render_state_row_cells_free(c: RowCells);
     pub fn ghostty_render_state_row_cells_next(c: RowCells) -> bool;
+    pub fn ghostty_render_state_row_cells_select(c: RowCells, x: u16) -> i32;
     pub fn ghostty_render_state_row_cells_get(c: RowCells, data: i32, out: *mut c_void) -> i32;
     pub fn ghostty_render_state_row_cells_get_multi(
         c: RowCells,

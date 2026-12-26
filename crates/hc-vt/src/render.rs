@@ -7,6 +7,9 @@ use crate::data::{
 use crate::ffi;
 use crate::vt::{Error, Vt};
 
+#[path = "viewport.rs"]
+mod viewport;
+
 impl Vt {
     /// Snapshot the terminal. `history` requests that many overscan rows
     /// above the viewport (scrollback); they appear in `rows` with
@@ -80,138 +83,6 @@ impl Vt {
         })
     }
 
-    /// Viewport snapshot for the draw path: like `frame(0)` but reads
-    /// only what painting needs. `max_cols`/`max_rows` bound the cell
-    /// reads to the visible inner rect; returns the frame plus the
-    /// number of cells actually copied out. A clean render state with
-    /// matching colors costs zero cell reads; a partial update reads
-    /// only dirty rows; `force_full`, a full dirty, or `colors_match`
-    /// reporting a palette change all rebuild every row. Cursor and
-    /// colors are fresh in every case. Dirty state stays armed; the
-    /// caller calls `clean` once its own cache is updated.
-    pub fn viewport_frame(
-        &mut self,
-        max_cols: u16,
-        max_rows: u16,
-        force_full: bool,
-        colors_match: impl FnOnce(&Colors) -> bool,
-    ) -> Result<(Frame, u64), Error> {
-        if self.overscan != 0 {
-            // The viewport never shows scrollback; restoring zero
-            // overscan triggers a full redraw inside the library.
-            let request = ffi::Overscan { above: 0, below: 0 };
-            unsafe {
-                ok(ffi::ghostty_render_state_set(
-                    self.render,
-                    ffi::RS_OPT_OVERSCAN,
-                    (&raw const request).cast(),
-                ))?;
-            }
-            self.overscan = 0;
-        }
-        unsafe {
-            ok(ffi::ghostty_render_state_update(self.render, self.raw))?;
-        }
-
-        let mut cursor = ffi::RenderStateCursor {
-            size: size_of::<ffi::RenderStateCursor>(),
-            ..zeroed()
-        };
-        let mut colors = ffi::RenderStateColors {
-            size: size_of::<ffi::RenderStateColors>(),
-            ..zeroed()
-        };
-        let mut dirty = 0i32;
-        let mut cols = 0u16;
-        unsafe {
-            self.rs_get(ffi::RS_CURSOR, (&raw mut cursor).cast())?;
-            self.rs_get(ffi::RS_COLORS, (&raw mut colors).cast())?;
-            self.rs_get(ffi::RS_DIRTY, (&raw mut dirty).cast())?;
-            ok(ffi::ghostty_terminal_get(
-                self.raw,
-                ffi::DATA_COLS,
-                (&raw mut cols).cast(),
-            ))?;
-        }
-
-        let colors: Colors = colors.into();
-        let dirty = match dirty {
-            ffi::DIRTY_FULL => Dirty::Full,
-            ffi::DIRTY_PARTIAL => Dirty::Partial,
-            _ => Dirty::Clean,
-        };
-        let mut cursor: Cursor = cursor.into();
-        cursor.shape_overridden = self.cursor_tracker.cursor_shape_overridden();
-        let full = force_full || dirty == Dirty::Full || !colors_match(&colors);
-        if !full && dirty == Dirty::Clean {
-            return Ok((
-                Frame {
-                    cols,
-                    rows: Vec::new(),
-                    cursor,
-                    colors,
-                    dirty: Dirty::Clean,
-                },
-                0,
-            ));
-        }
-
-        let mut rows = self.rows;
-        self.rs_get(ffi::RS_ROW_ITERATOR, (&raw mut rows).cast())?;
-        self.rows = rows;
-
-        let mut cells_read = 0u64;
-        let mut out = Vec::new();
-        if !full {
-            // Fast path: jump directly to dirty rows in C without scanning clean rows.
-            let mut y_u16: u16 = 0;
-            while unsafe {
-                ffi::ghostty_render_state_row_iterator_next_dirty(self.rows, &mut y_u16)
-            } {
-                let y = i32::from(y_u16);
-                if y >= i32::from(max_rows) {
-                    continue;
-                }
-                let cells = self.read_row_cells(usize::from(max_cols), &mut cells_read)?;
-                out.push(Row {
-                    y,
-                    dirty: true,
-                    cells,
-                });
-            }
-        } else {
-            while unsafe { ffi::ghostty_render_state_row_iterator_next(self.rows) } {
-                let mut y: i32 = 0;
-                unsafe {
-                    ok(ffi::ghostty_render_state_row_get(
-                        self.rows,
-                        ffi::ROW_VIEWPORT_Y,
-                        (&raw mut y).cast(),
-                    ))?;
-                }
-                if y < 0 || y >= i32::from(max_rows) {
-                    continue;
-                }
-                let cells = self.read_row_cells(usize::from(max_cols), &mut cells_read)?;
-                out.push(Row {
-                    y,
-                    dirty: true,
-                    cells,
-                });
-            }
-        }
-        Ok((
-            Frame {
-                cols,
-                rows: out,
-                cursor,
-                colors,
-                dirty: if full { Dirty::Full } else { dirty },
-            },
-            cells_read,
-        ))
-    }
-
     /// Current default colors + the 256-entry palette — no row or cell
     /// scan, and dirty state stays armed for the next `frame`.
     pub fn colors(&mut self) -> Result<Colors, Error> {
@@ -239,7 +110,7 @@ impl Vt {
     fn read_row(&mut self) -> Result<Row, Error> {
         let (y, dirty) = self.read_row_header()?;
         let mut scratch = 0u64;
-        let cells = self.read_row_cells(usize::MAX, &mut scratch)?;
+        let cells = self.read_row_cells(0, usize::MAX, &mut scratch)?;
         Ok(Row { y, dirty, cells })
     }
 
@@ -267,6 +138,7 @@ impl Vt {
     /// accumulates how many were actually read.
     fn read_row_cells(
         &mut self,
+        start: u16,
         max_cols: usize,
         cells_read: &mut u64,
     ) -> Result<Vec<Cell>, Error> {
@@ -279,7 +151,14 @@ impl Vt {
             ))?;
         }
         self.cells = cells;
-        let mut out = Vec::new();
+        if let Some(previous) = start.checked_sub(1) {
+            // Position just before the first visible cell so the same
+            // next() loop reads exactly the requested columns.
+            unsafe {
+                ok(ffi::ghostty_render_state_row_cells_select(cells, previous))?;
+            }
+        }
+        let mut out = Vec::with_capacity(max_cols.min(256));
         while out.len() < max_cols
             && unsafe { ffi::ghostty_render_state_row_cells_next(self.cells) }
         {
