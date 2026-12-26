@@ -147,9 +147,7 @@ impl App {
         // Reprocessed repeats enter the same binding dispatcher. Only the key
         // sent to the program retains Repeat; routing itself tests the chord.
         let press = key.clone().with_action(Action::Press);
-        if self
-            .handle_modal_paste_shortcut_with(key, || crate::clipboard::read_text().ok().flatten())
-        {
+        if self.handle_modal_paste_shortcut_with(key, crate::clipboard::read_text) {
             return None;
         }
         // The clipboard-image trigger precedes every consumer, popup
@@ -602,16 +600,21 @@ impl App {
     pub(super) fn handle_modal_paste_shortcut_with(
         &mut self,
         key: &TerminalKey,
-        read_clipboard_text: impl FnOnce() -> Option<String>,
+        read_clipboard_text: impl FnOnce() -> Result<Option<String>, String>,
     ) -> bool {
         if !is_modal_paste_shortcut(key) || !self.modal_paste_target_active() {
             return false;
         }
-        if key.input.action == Action::Press
-            && let Some(text) = read_clipboard_text()
-            && self.insert_modal_text(&text)
-        {
-            self.sched.mark_dirty(Instant::now());
+        if key.input.action == Action::Press {
+            match read_clipboard_text() {
+                Ok(Some(text)) => {
+                    if self.insert_modal_text(&text) {
+                        self.sched.mark_dirty(Instant::now());
+                    }
+                }
+                Ok(None) => {}
+                Err(reason) => self.show_notice("Clipboard unavailable", &reason),
+            }
         }
         true
     }
@@ -686,7 +689,7 @@ mod modal_paste_tests {
             search_current: None,
             search_current_global: None,
         });
-        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Some("needle".into())));
+        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Ok(Some("needle".into()))));
         assert_eq!(
             app.copy_mode
                 .as_ref()
@@ -702,7 +705,7 @@ mod modal_paste_tests {
         // 2. Rename dialog input
         let mut app = crate::app::tests::app();
         app.machine_add();
-        assert!(app.handle_modal_paste_shortcut_with(&ctrl_shift_v, || Some("host-a".into())));
+        assert!(app.handle_modal_paste_shortcut_with(&ctrl_shift_v, || Ok(Some("host-a".into()))));
         let Some(super::super::dialogs::Body::Rename(rename)) =
             app.dialog.as_ref().map(|d| &d.body)
         else {
@@ -724,7 +727,7 @@ mod modal_paste_tests {
                 creating: false,
             },
         ));
-        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Some("feat/paste".into())));
+        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Ok(Some("feat/paste".into()))));
         let Some(crate::chrome::worktree::WorktreeOverlay::Create(create)) = app.worktree.as_ref()
         else {
             panic!("expected worktree create");
@@ -742,7 +745,7 @@ mod modal_paste_tests {
                 opening: false,
             },
         ));
-        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Some("topic".into())));
+        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Ok(Some("topic".into()))));
         let Some(crate::chrome::worktree::WorktreeOverlay::Open(open)) = app.worktree.as_ref()
         else {
             panic!("expected worktree open");
@@ -756,7 +759,7 @@ mod modal_paste_tests {
             ..Default::default()
         };
         app.navigator = Some(nav);
-        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Some("worker".into())));
+        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Ok(Some("worker".into()))));
         assert_eq!(app.navigator.as_ref().unwrap().query.as_str(), "worker");
 
         // 5. Help search
@@ -764,8 +767,24 @@ mod modal_paste_tests {
         app.help = true;
         app.help_state.search_focused = true;
         app.help_state.scroll = 5;
-        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Some("zoom".into())));
+        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Ok(Some("zoom".into()))));
         assert_eq!(app.help_state.query.as_str(), "zoom");
         assert_eq!(app.help_state.scroll, 0);
+    }
+
+    #[tokio::test]
+    async fn modal_paste_surfaces_clipboard_read_errors_as_notice() {
+        let ctrl_v = chord('v', Mods::CTRL);
+        let mut app = crate::app::tests::app();
+        app.help = true;
+        app.help_state.search_focused = true;
+        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || {
+            Err("The clipboard owner stopped answering".into())
+        }));
+        let notice = app.notice.as_ref().expect("expected clipboard notice");
+        assert_eq!(notice.title, "Clipboard unavailable");
+        assert_eq!(notice.body, "The clipboard owner stopped answering");
+        assert!(!notice.update);
+        assert!(app.help_state.query.as_str().is_empty());
     }
 }
