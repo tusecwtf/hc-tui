@@ -349,8 +349,12 @@ impl App {
             self.sched.mark_dirty(Instant::now());
         }
         if self.mode == Mode::Navigate {
-            if let Some(nav) = super::input::navigate_key(&press, &self.live) {
-                self.on_navigate(nav);
+            if let Some(action) = super::input::navigate_action(
+                &press,
+                &self.live,
+                self.workspace_preview_action_blocked(),
+            ) {
+                self.on_navigate_action(action, width);
             }
             return None;
         }
@@ -515,7 +519,7 @@ impl App {
             || binding.matches_prefix_key(&combo)
             || binding.matches_direct_key(&combo)
         {
-            self.mode = Mode::Normal;
+            self.mode = self.copy_or_terminal_mode();
             return;
         }
         use crate::input::KeybindAction as A;

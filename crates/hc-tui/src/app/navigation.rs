@@ -251,7 +251,7 @@ impl App {
                         self.shell_state.reveal_focused_workspace = true;
                     }
                     self.navigate_target = None;
-                    self.mode = Mode::Normal;
+                    self.mode = self.copy_or_terminal_mode();
                 }
             }
             Accept => {
@@ -280,16 +280,104 @@ impl App {
                     self.mark_active_seen();
                 }
                 self.navigate_target = None;
-                self.mode = Mode::Normal;
+                self.mode = self.copy_or_terminal_mode();
             }
             Cancel => {
                 self.navigate_target = None;
                 self.focused = self.before_navigate.clone();
                 self.sizing.authorize_local_focus();
-                self.mode = Mode::Normal;
+                self.mode = self.copy_or_terminal_mode();
             }
         }
         self.sync_target();
+    }
+
+    pub(super) fn workspace_preview_action_blocked(&self) -> bool {
+        self.navigate_target.as_ref().is_some_and(|target| {
+            target.endpoint_id != self.projection.active_endpoint_id
+                || !crate::chrome::navigate::navigation_target_valid(
+                    &self.projection.endpoints,
+                    target,
+                )
+        }) || (self.navigate_target.is_none()
+            && self.projection.snapshot.focused_workspace_id.is_none())
+    }
+
+    pub(super) fn on_navigate_action(&mut self, action: input::NavigateAction, width: u16) {
+        match action {
+            input::NavigateAction::Workspace(nav) => self.on_navigate(nav),
+            input::NavigateAction::Blocked => {
+                self.show_notice(
+                    "Confirm workspace first",
+                    "Select an available workspace and press Enter before using workspace or pane actions",
+                );
+            }
+            input::NavigateAction::Binding {
+                binding,
+                preserve_navigate,
+            } => self.record_navigate_binding(binding, preserve_navigate, width),
+        }
+    }
+
+    // Derived from herdr src/client/shell/input.rs `record_navigate_binding` (Apache-2.0).
+    fn record_navigate_binding(
+        &mut self,
+        binding: crate::input::KeybindMatch,
+        preserve_navigate: bool,
+        width: u16,
+    ) {
+        if !self.indexed_navigation_target_exists(&binding) {
+            return;
+        }
+        if !preserve_navigate {
+            self.mode = self.copy_or_terminal_mode();
+        }
+        match binding {
+            crate::input::KeybindMatch::Action(action) => self.on_action(action, width),
+            crate::input::KeybindMatch::Command(command) => self.run_custom_command(&command),
+        }
+        if !preserve_navigate {
+            if self.mode == Mode::Navigate {
+                self.mode = self.copy_or_terminal_mode();
+            }
+            self.navigate_target = None;
+        }
+        self.sync_target();
+    }
+
+    fn indexed_navigation_target_exists(&self, binding: &crate::input::KeybindMatch) -> bool {
+        use crate::input::{KeybindAction, KeybindMatch};
+        match binding {
+            KeybindMatch::Action(KeybindAction::SwitchWorkspace(index)) => self
+                .navigate_targets()
+                .into_iter()
+                .filter(|t| t.endpoint_id == self.projection.active_endpoint_id)
+                .nth(*index)
+                .is_some(),
+            KeybindMatch::Action(KeybindAction::SwitchTab(index)) => self
+                .projection
+                .snapshot
+                .focused_workspace_id
+                .as_deref()
+                .and_then(|ws| {
+                    self.projection
+                        .snapshot
+                        .tabs
+                        .iter()
+                        .filter(|tab| tab.workspace_id == ws)
+                        .nth(*index)
+                })
+                .is_some(),
+            KeybindMatch::Action(KeybindAction::FocusAgent(index)) => {
+                crate::chrome::agents::ordered_agent_pane_ids(
+                    &self.projection.snapshot,
+                    self.shell.agent_panel_sort,
+                )
+                .get(*index)
+                .is_some()
+            }
+            _ => true,
+        }
     }
 
     /// A mobile-switcher row press — the reference's

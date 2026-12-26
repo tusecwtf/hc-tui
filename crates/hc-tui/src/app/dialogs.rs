@@ -278,11 +278,9 @@ impl App {
             return;
         }
         if combo.code == KeyCode::Esc {
-            if self
-                .dialog
-                .take()
-                .is_some_and(|d| matches!(d.body, Body::Confirm(_)))
-            {
+            if self.dialog.take().is_some_and(|d| {
+                matches!(d.body, Body::Confirm(_)) && matches!(d.target, Target::Close(_))
+            }) {
                 self.enter_workspace_picker();
             }
             return;
@@ -481,5 +479,135 @@ impl App {
             shape: hc_vt::CursorShape::Default,
             blinking: true,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn esc() -> input::TerminalKey {
+        input::TerminalKey::new(hc_vt::KeyInput {
+            key: hc_vt::Key::Escape,
+            mods: hc_vt::Mods::NONE,
+            action: hc_vt::Action::Press,
+        })
+    }
+
+    #[tokio::test]
+    async fn confirm_esc_enters_workspace_picker_only_for_close() {
+        let mut app = crate::app::tests::app();
+        app.machine_remove("host-a".into());
+        app.dialog_key(&esc());
+        assert!(app.dialog.is_none());
+        assert_eq!(app.mode, Mode::Normal);
+
+        app.open_dialog(
+            Target::AgentKill {
+                terminal: "t1".into(),
+                created_ms: 1,
+            },
+            Body::Confirm(Confirm {
+                title: "Kill agent?".into(),
+                detail: "t1".into(),
+            }),
+        );
+        app.dialog_key(&esc());
+        assert!(app.dialog.is_none());
+        assert_eq!(app.mode, Mode::Normal);
+
+        app.open_dialog(
+            Target::Close(Action::Close {
+                terminals: vec![("t1".into(), 1)],
+                memberships: Default::default(),
+                fallback: Default::default(),
+                next: None,
+            }),
+            Body::Confirm(Confirm {
+                title: "Close?".into(),
+                detail: "ws1".into(),
+            }),
+        );
+        app.dialog_key(&esc());
+        assert!(app.dialog.is_none());
+        assert_eq!(app.mode, Mode::Navigate);
+    }
+
+    #[tokio::test]
+    async fn navigate_and_resize_exit_preserve_copy_mode_and_navigate_dispatches_pane_actions() {
+        use hc_vt::{Action as KeyAct, Key, KeyInput, Mods};
+        let mut app = crate::app::tests::app();
+        let mut t1 = crate::sidebar::fixture::agent("t1", "idle");
+        t1.labels.insert("herdr.space".into(), "space-t1".into());
+        t1.labels.insert("herdr.tab".into(), "tab-t1".into());
+        let mut t2 = crate::sidebar::fixture::agent("t2", "idle");
+        t2.labels.insert("herdr.space".into(), "space-t2".into());
+        t2.labels.insert("herdr.tab".into(), "tab-t2".into());
+        app.view = crate::sidebar::fixture::view(vec![t1, t2], vec![]);
+        app.focused = Some("t1".into());
+        app.refresh_projection();
+        app.copy_mode = Some(crate::app::copy_mode::CopyModeState {
+            pane_id: "t1".into(),
+            content_revision: 0,
+            geometry: (80, 24),
+            alternate_screen_active: false,
+            cursor: crate::copy_mode::PaneTextPoint { row: 0, col: 0 },
+            offset_from_bottom: 0,
+            max_offset_from_bottom: 0,
+            entry_offset_from_bottom: 0,
+            selection: None,
+            search_prompt: None,
+            search_query: String::new(),
+            search_direction: None,
+            search_matches: Vec::new(),
+            search_total: 0,
+            search_current: None,
+            search_current_global: None,
+        });
+
+        app.enter_workspace_picker();
+        assert_eq!(app.mode, Mode::Navigate);
+        app.on_key(esc(), 80);
+        assert_eq!(app.mode, Mode::Copy);
+
+        app.mode = Mode::Resize;
+        app.on_key(esc(), 80);
+        assert_eq!(app.mode, Mode::Copy);
+
+        // Navigate-mode pane keys preserve Navigate mode, Tab exits to Copy/Normal.
+        app.enter_workspace_picker();
+        assert_eq!(app.mode, Mode::Navigate);
+        let h = input::TerminalKey::new(KeyInput {
+            key: Key::Char('h'),
+            mods: Mods::NONE,
+            action: KeyAct::Press,
+        });
+        let left = input::TerminalKey::new(KeyInput {
+            key: Key::ArrowLeft,
+            mods: Mods::NONE,
+            action: KeyAct::Press,
+        });
+        let tab = input::TerminalKey::new(KeyInput {
+            key: Key::Tab,
+            mods: Mods::NONE,
+            action: KeyAct::Press,
+        });
+        app.on_key(h, 80);
+        assert_eq!(app.mode, Mode::Navigate);
+        app.on_key(left, 80);
+        assert_eq!(app.mode, Mode::Navigate);
+        app.on_key(tab, 80);
+        assert_eq!(app.mode, Mode::Copy);
+
+        // Direct prefix action from Navigate exits to Copy/Normal and dispatches.
+        app.enter_workspace_picker();
+        let help = input::TerminalKey::new(KeyInput {
+            key: Key::Char('?'),
+            mods: Mods::NONE,
+            action: KeyAct::Press,
+        });
+        app.on_key(help, 80);
+        assert!(app.help);
+        assert_eq!(app.mode, Mode::Copy);
     }
 }

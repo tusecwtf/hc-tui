@@ -330,6 +330,7 @@ pub enum Navigate {
 /// `down` bindings move the pending highlight; Enter accepts; `1`..`9`
 /// select a workspace row directly. Everything else is ignored — the
 /// previewed terminal is observed, never typed into.
+#[cfg(test)]
 pub fn navigate_key(
     key: &TerminalKey,
     live: &crate::config::LiveKeybindConfig,
@@ -363,6 +364,133 @@ pub fn navigate_key(
         return Some(Navigate::Select(usize::from(digit as u8 - b'1')));
     }
     None
+}
+
+/// Full Navigate-mode dispatch outcome mirroring `herdr`
+/// `src/client/shell/input.rs` `route_navigate_key`.
+#[derive(Debug, Clone)]
+pub(super) enum NavigateAction {
+    Workspace(Navigate),
+    Binding {
+        binding: crate::input::KeybindMatch,
+        preserve_navigate: bool,
+    },
+    Blocked,
+}
+
+/// Full Navigate-mode key routing, derived from herdr
+/// `src/client/shell/input.rs` `route_navigate_key` (Apache-2.0).
+pub(super) fn navigate_action(
+    key: &TerminalKey,
+    live: &crate::config::LiveKeybindConfig,
+    preview_blocked: bool,
+) -> Option<NavigateAction> {
+    use crate::input::{KeybindAction, KeybindDispatch, KeybindMatch};
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    if !matches!(key.input.action, Action::Press | Action::Repeat) {
+        return None;
+    }
+    let tk = crate::input::terminal_key_of(key);
+    if tk.code == KeyCode::Esc || live.matches_prefix(&tk) {
+        return Some(NavigateAction::Workspace(Navigate::Cancel));
+    }
+    let nav = &live.keybinds.navigate;
+    if nav.workspace_up.matches_direct_key(&tk) {
+        return Some(NavigateAction::Workspace(Navigate::Move(-1)));
+    }
+    if nav.workspace_down.matches_direct_key(&tk) {
+        return Some(NavigateAction::Workspace(Navigate::Move(1)));
+    }
+    let (code, mods) = crate::config::normalize_key_combo((tk.code, tk.modifiers));
+    if code == KeyCode::Enter && mods.is_empty() {
+        return Some(NavigateAction::Workspace(Navigate::Accept));
+    }
+    if preview_blocked {
+        return Some(if crate::input::is_ctrl_bracket_key(&tk) {
+            NavigateAction::Workspace(Navigate::Cancel)
+        } else {
+            NavigateAction::Blocked
+        });
+    }
+    if let Some(index) = ('1'..='9').position(|digit| {
+        crate::config::terminal_key_matches_combo(
+            &tk,
+            (KeyCode::Char(digit), KeyModifiers::empty()),
+        )
+    }) {
+        return Some(NavigateAction::Workspace(Navigate::Select(index)));
+    }
+    if mods.is_empty() {
+        match code {
+            KeyCode::Tab => {
+                return Some(NavigateAction::Binding {
+                    binding: KeybindMatch::Action(KeybindAction::CyclePaneNext),
+                    preserve_navigate: false,
+                });
+            }
+            KeyCode::BackTab => {
+                return Some(NavigateAction::Binding {
+                    binding: KeybindMatch::Action(KeybindAction::CyclePanePrevious),
+                    preserve_navigate: false,
+                });
+            }
+            KeyCode::Left => {
+                return Some(NavigateAction::Binding {
+                    binding: KeybindMatch::Action(KeybindAction::FocusPaneLeft),
+                    preserve_navigate: true,
+                });
+            }
+            KeyCode::Right => {
+                return Some(NavigateAction::Binding {
+                    binding: KeybindMatch::Action(KeybindAction::FocusPaneRight),
+                    preserve_navigate: true,
+                });
+            }
+            _ => {}
+        }
+    }
+    let pane_action = [
+        (&nav.pane_left, KeybindAction::FocusPaneLeft),
+        (&nav.pane_down, KeybindAction::FocusPaneDown),
+        (&nav.pane_up, KeybindAction::FocusPaneUp),
+        (&nav.pane_right, KeybindAction::FocusPaneRight),
+    ]
+    .into_iter()
+    .find_map(|(bindings, action)| bindings.matches_direct_key(&tk).then_some(action));
+    if let Some(action) = pane_action {
+        return Some(NavigateAction::Binding {
+            binding: KeybindMatch::Action(action),
+            preserve_navigate: true,
+        });
+    }
+    let binding =
+        crate::input::resolve_non_indexed_action(&live.keybinds, &tk, KeybindDispatch::Prefix)
+            .filter(|action| {
+                !matches!(
+                    action,
+                    KeybindAction::FocusPaneLeft
+                        | KeybindAction::FocusPaneDown
+                        | KeybindAction::FocusPaneUp
+                        | KeybindAction::FocusPaneRight
+                )
+            })
+            .map(KeybindMatch::Action)
+            .or_else(|| {
+                crate::input::resolve_custom_command(&live.keybinds, &tk, KeybindDispatch::Prefix)
+                    .map(KeybindMatch::Command)
+            })
+            .or_else(|| {
+                crate::input::resolve_indexed_action(&live.keybinds, &tk, KeybindDispatch::Prefix)
+                    .map(KeybindMatch::Action)
+            });
+    if let Some(binding) = binding {
+        return Some(NavigateAction::Binding {
+            binding,
+            preserve_navigate: false,
+        });
+    }
+    crate::input::is_ctrl_bracket_key(&tk).then_some(NavigateAction::Workspace(Navigate::Cancel))
 }
 
 #[cfg(test)]
