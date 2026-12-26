@@ -1148,9 +1148,7 @@ async fn ctrl_shift_click_copies_pure_absolute_path_on_local_and_remote_panes() 
         Some("/home/alice/cfg.toml")
     );
     let fosc = String::from_utf8_lossy(&fbytes.lock().unwrap()).into_owned();
-    assert!(fosc.contains(&crate::selection::osc52_sequence(
-        b"/home/alice/cfg.toml"
-    )));
+    assert!(fosc.contains(&crate::selection::osc52_sequence(b"/home/alice/cfg.toml")));
 
     // Web URL copies URL.
     ctrl_shift_click(&mut fapp, frect.x + 42, frect.y);

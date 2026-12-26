@@ -184,10 +184,7 @@ fn floating_terminals_keep_their_foreign_tab_membership() {
 
 #[test]
 fn windows_paths_use_last_directory_component_for_labels_and_jobs() {
-    assert_eq!(
-        super::reader::basename_for_test(r"C:\Users\alice"),
-        "alice"
-    );
+    assert_eq!(super::reader::basename_for_test(r"C:\Users\alice"), "alice");
     assert_eq!(
         super::reader::basename_for_test(r"C:\Users\alice\"),
         "alice"
