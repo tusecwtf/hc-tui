@@ -80,17 +80,34 @@ impl App {
             let abs_row = (win_start + line_start + idx) as u32;
             let limit = usize::from(end_col).saturating_add(1).min(r.cells.len());
             for (c, cell) in r.cells.iter().take(limit).enumerate() {
-                if cell.wide == hc_vt::Wide::SpacerTail {
+                if matches!(cell.wide, hc_vt::Wide::SpacerTail | hc_vt::Wide::SpacerHead) {
                     continue;
                 }
-                if cell.graphemes.is_empty() {
+                if cell.graphemes.is_empty()
+                    || cell.graphemes.first().copied() == Some(hc_vt::KITTY_UNICODE_PLACEHOLDER)
+                {
                     text.push(' ');
                     col_map.push((abs_row, c as u16));
+                    continue;
+                }
+                let max_cell_col = if cell.wide == hc_vt::Wide::Wide {
+                    (c as u16).saturating_add(1).min(end_col)
                 } else {
-                    for &cp in &cell.graphemes {
-                        if let Some(ch) = char::from_u32(cp) {
-                            text.push(ch);
-                            col_map.push((abs_row, c as u16));
+                    c as u16
+                };
+                let mut cell_cols_pushed = 0u16;
+                for &cp in &cell.graphemes {
+                    if let Some(ch) = char::from_u32(cp) {
+                        text.push(ch);
+                        // Keep `col_map` in exact display-column lockstep with
+                        // `word_select::word_bounds_at_column` (2 for wide, 0 for combining).
+                        let width = u16::from(hc_vt::codepoint_width(cp));
+                        for _ in 0..width {
+                            let mapped = (c as u16)
+                                .saturating_add(cell_cols_pushed)
+                                .min(max_cell_col);
+                            col_map.push((abs_row, mapped));
+                            cell_cols_pushed = cell_cols_pushed.saturating_add(1);
                         }
                     }
                 }
@@ -283,5 +300,99 @@ mod tests {
         let (start, end) = sel.ordered_cells();
         assert_eq!(start, (0, 3));
         assert!(end.0 >= 2, "expected wrapped end row >= 2, got {end:?}");
+    }
+
+    #[tokio::test]
+    async fn double_click_maps_cjk_emoji_combining_and_kitty_placeholders() {
+        let mut app = crate::app::tests::app();
+        let mut pane = app.new_pane();
+        pane.allocate(24, 4, crate::app::pane::SizeIntent::Claim);
+        let mut vt = hc_vt::Vt::new(24, 4, 1024);
+        // "中文 abc" -> '中'(0..1) '文'(2..3) ' '(4) 'abc'(5..7)
+        // Row 1: "e\u{0301}tail 🚀 ok"
+        // Row 2: "pre\u{10EEEE}post"
+        vt.feed("中文 abc\r\ne\u{0301}tail 🚀 ok\r\npre\u{10EEEE}post".as_bytes());
+        pane.install_test_vt(vt);
+        app.observers.insert("t1".into(), pane);
+        app.focused = Some("t1".into());
+        let hit = PaneHit {
+            origin: (0, 0),
+            rect: Rect::new(0, 0, 24, 4),
+            inner_rect: Rect::new(0, 0, 24, 4),
+            scrollbar_rect: None,
+            scroll: None,
+            pane_id: "t1".into(),
+        };
+
+        // CJK wide glyph: clicking 'abc' after two wide chars lands on cols 5..=7.
+        app.request_word_selection(&hit, 0, 6);
+        assert_eq!(
+            app.selection.as_ref().unwrap().ordered_cells(),
+            ((0, 5), (0, 7))
+        );
+        // Clicking the wide glyph itself selects both wide chars cleanly.
+        app.request_word_selection(&hit, 0, 1);
+        assert_eq!(
+            app.selection.as_ref().unwrap().ordered_cells(),
+            ((0, 0), (0, 3))
+        );
+
+        // Combining mark adds 0 display columns so "e\u{0301}tail" ends at col 4.
+        app.request_word_selection(&hit, 1, 2);
+        assert_eq!(
+            app.selection.as_ref().unwrap().ordered_cells(),
+            ((1, 0), (1, 4))
+        );
+
+        // Emoji after combining mark occupies 2 display columns (6..=7).
+        app.request_word_selection(&hit, 1, 7);
+        assert_eq!(
+            app.selection.as_ref().unwrap().ordered_cells(),
+            ((1, 6), (1, 7))
+        );
+
+        // Word after emoji is mapped to cols 9..=10.
+        app.request_word_selection(&hit, 1, 9);
+        assert_eq!(
+            app.selection.as_ref().unwrap().ordered_cells(),
+            ((1, 9), (1, 10))
+        );
+
+        // Kitty Unicode placeholder separates "pre" and "post" without gluing.
+        app.request_word_selection(&hit, 2, 1);
+        assert_eq!(
+            app.selection.as_ref().unwrap().ordered_cells(),
+            ((2, 0), (2, 2))
+        );
+        app.request_word_selection(&hit, 2, 5);
+        assert_eq!(
+            app.selection.as_ref().unwrap().ordered_cells(),
+            ((2, 4), (2, 7))
+        );
+    }
+
+    #[tokio::test]
+    async fn double_click_skips_spacer_head_across_soft_wrap() {
+        let mut app = crate::app::tests::app();
+        let mut pane = app.new_pane();
+        pane.allocate(5, 4, crate::app::pane::SizeIntent::Claim);
+        let mut vt = hc_vt::Vt::new(5, 4, 1024);
+        // "aaaa中" leaves Wide::SpacerHead at (0, 4) and wraps '中' to (1, 0..=1).
+        vt.feed("aaaa中b".as_bytes());
+        pane.install_test_vt(vt);
+        app.observers.insert("t1".into(), pane);
+        app.focused = Some("t1".into());
+        let hit = PaneHit {
+            origin: (0, 0),
+            rect: Rect::new(0, 0, 5, 4),
+            inner_rect: Rect::new(0, 0, 5, 4),
+            scrollbar_rect: None,
+            scroll: None,
+            pane_id: "t1".into(),
+        };
+        app.request_word_selection(&hit, 1, 0);
+        let (start, end) = app.selection.as_ref().unwrap().ordered_cells();
+        assert_eq!(start, (0, 0));
+        assert_eq!(end, (1, 2));
     }
 }
