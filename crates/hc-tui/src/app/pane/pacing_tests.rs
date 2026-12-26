@@ -37,12 +37,21 @@ fn params() -> AttachParams {
 struct Rig {
     core: testcore::FakeCore,
     rx: mpsc::Receiver<PaneEv>,
-    paced: watch::Sender<bool>,
+    paced: watch::Sender<PacingMode>,
     attach: Arc<Attach>,
     task: tokio::task::JoinHandle<()>,
 }
 
 async fn rig(paced: bool) -> Rig {
+    let mode = if paced {
+        PacingMode::OffTabLocal
+    } else {
+        PacingMode::Live
+    };
+    rig_mode(mode).await
+}
+
+async fn rig_mode(mode: PacingMode) -> Rig {
     let (mut core, read, write) = testcore::pair(64 * 1024);
     let params = params();
     let server = tokio::spawn(async move {
@@ -60,7 +69,7 @@ async fn rig(paced: bool) -> Rig {
             .expect("attach open"),
     );
     let (ev_tx, rx) = mpsc::channel(64);
-    let (paced_tx, paced_rx) = watch::channel(paced);
+    let (paced_tx, paced_rx) = watch::channel(mode);
     let task_attach = attach.clone();
     let task = tokio::spawn(async move {
         forward_stream(
@@ -117,7 +126,7 @@ async fn paced_observe_coalesces_a_burst_on_the_shared_tick() {
     let mut rig = rig(true).await;
     // Land the whole burst just after a grid edge so the next flush
     // is one interval out and every chunk merges into one event.
-    let edge = next_off_tab_tick(tokio::time::Instant::now());
+    let edge = next_off_tab_tick(tokio::time::Instant::now(), OFF_TAB_FLUSH_INTERVAL);
     tokio::time::sleep_until(edge + Duration::from_millis(10)).await;
     let mut want = Vec::new();
     for i in 0..20u8 {
@@ -164,7 +173,9 @@ async fn unpacing_flushes_buffered_data_immediately() {
         rig.rx.try_recv().is_err(),
         "buffered data flushed without a tick or unpacing"
     );
-    rig.paced.send(false).expect("paced channel closed");
+    rig.paced
+        .send(PacingMode::Live)
+        .expect("paced channel closed");
     let got = data(&mut rig, Duration::from_millis(25)).await;
     assert_eq!(got, b"held");
     rig.task.abort();
@@ -225,4 +236,76 @@ async fn resize_and_close_flush_buffered_data_in_wire_order() {
         _ => panic!("expected PaneEv::Ended after the drained stream"),
     }
     rig.task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_off_tab_pacing_batches_on_500ms_grid() {
+    let mut rig = rig_mode(PacingMode::OffTabRemote).await;
+    let edge = next_off_tab_tick(tokio::time::Instant::now(), OFF_TAB_REMOTE_FLUSH_INTERVAL);
+    tokio::time::sleep_until(edge + Duration::from_millis(10)).await;
+    rig.core.send_stream(CH, Kind::Data, b"remote-1").await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        rig.rx.try_recv().is_err(),
+        "remote off-tab data flushed before the 500ms interval"
+    );
+    rig.core.send_stream(CH, Kind::Data, b"|remote-2").await;
+    let got = data(&mut rig, Duration::from_secs(2)).await;
+    assert_eq!(got, b"remote-1|remote-2");
+    rig.task.abort();
+}
+
+#[tokio::test]
+async fn noisy_off_tab_remote_standby_suspends_and_wakes_on_return() {
+    let (accepted, mut reqs) = mpsc::channel(4);
+    let open: OpenAttach = Arc::new(move |params| {
+        let accepted = accepted.clone();
+        Box::pin(async move {
+            let (core, read, write) = testcore::pair(64 * 1024);
+            accepted.send((core, params.clone())).await.unwrap();
+            Attach::open(read, write, None, &params).await
+        })
+    });
+    let (ev_tx, mut ev_rx) = mpsc::channel(64);
+    let mut pane = Pane::new(ev_tx, open);
+    pane.want(Some(Spec {
+        terminal: "host-a/t9".into(),
+        role: Role::Standby,
+    }));
+    let (mut core, _) = timeout(T, reqs.recv()).await.unwrap().unwrap();
+    core.serve_attach(testcore::attach_result(
+        CH,
+        testcore::minimal_terminal(),
+        true,
+    ))
+    .await;
+    let t0 = Instant::now();
+    // Initial paint completes at t0.
+    core.send_stream(CH, Kind::Data, b"ready\x1b[?9001l").await;
+    while !pane.has_fresh_paint() {
+        let ev = timeout(T, ev_rx.recv()).await.unwrap().unwrap();
+        pane.on_event(ev, t0);
+    }
+    pane.set_off_tab(true);
+    // Below threshold stays live.
+    let small = vec![b'x'; 1024];
+    assert!(
+        !pane
+            .pacing
+            .note_off_tab_remote_bytes(small.len(), t0 + Duration::from_secs(1))
+    );
+    assert!(matches!(pane.state, State::Live(_)));
+    // Reset and feed a sustained flood over the 15s / 512 KiB thresholds via on_data.
+    pane.pacing.off_tab_since = Some(t0);
+    pane.pacing.off_tab_remote_bytes = OFF_TAB_REMOTE_SUSPEND_BYTES - 16;
+    let burst = vec![b'y'; 32];
+    pane.on_data(&burst, t0 + OFF_TAB_REMOTE_SUSPEND_AFTER);
+    assert!(pane.lazy_suspended);
+    assert!(matches!(pane.state, State::Down { .. }));
+    // Returning on-tab clears lazy suspension and requests recovery open.
+    pane.set_off_tab(false);
+    assert!(!pane.lazy_suspended);
+    assert!(matches!(pane.state, State::Opening { .. }));
+    let (_core2, reopen) = timeout(T, reqs.recv()).await.unwrap().unwrap();
+    assert!(reopen.resumed);
 }

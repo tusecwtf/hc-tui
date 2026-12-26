@@ -98,6 +98,17 @@ impl Pane {
         // Fresh VT built (or live bytes landed): input queued for this
         // incarnation encodes once, under the fresh post-paint modes.
         self.flush_pending();
+        // Sustainably noisy off-tab remote standbys suspend lazily so
+        // background output cannot saturate SSH mux bandwidth.
+        if role == Role::Standby
+            && self.has_fresh_paint()
+            && self.pacing.note_off_tab_remote_bytes(bytes.len(), now)
+            && let State::Live(live) = &self.state
+        {
+            let spec = live.spec.clone();
+            leave_live(live);
+            self.arm_down(spec, "paused noisy off-tab remote stream".into(), 0, now);
+        }
         outcome
     }
 

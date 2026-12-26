@@ -14,6 +14,13 @@ use super::*;
 /// next flush against the same epoch, so all their flushes land inside
 /// one `drain_pane_events` turn.
 pub(crate) const OFF_TAB_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+/// Wider coalescing interval for off-tab remote observers to keep
+/// background SSH streams from contending with foreground panes.
+pub(crate) const OFF_TAB_REMOTE_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+/// Off-tab remote standbys that keep streaming heavily past both
+/// thresholds are lazily suspended until revisited.
+pub(super) const OFF_TAB_REMOTE_SUSPEND_AFTER: Duration = Duration::from_secs(15);
+pub(super) const OFF_TAB_REMOTE_SUSPEND_BYTES: usize = 512 * 1024;
 const OFF_TAB_MAX_BUFFERED: usize = 64 * 1024;
 
 /// Replacement paint after `Output::Resize` bypasses pacing this long
@@ -32,23 +39,45 @@ const MARKER_TAIL: usize = 7;
 /// withheld share.
 const SIZE_LEASE_CREDIT_STEP: usize = hc_proto::frame::INITIAL_CREDIT as usize / 4;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum PacingMode {
+    #[default]
+    Live,
+    OffTabLocal,
+    OffTabRemote,
+}
+
+impl PacingMode {
+    fn flush_interval(self) -> Option<Duration> {
+        match self {
+            Self::Live => None,
+            Self::OffTabLocal => Some(OFF_TAB_FLUSH_INTERVAL),
+            Self::OffTabRemote => Some(OFF_TAB_REMOTE_FLUSH_INTERVAL),
+        }
+    }
+}
+
 /// The pane's pacing state: `off_tab` arrives from `App::sync_observers`
-/// each pass; `tx` carries the effective flag — off-tab AND painted —
+/// each pass; `tx` carries the effective mode — off-tab AND painted —
 /// to the attach actor's forward loop.
 pub(super) struct Pacing {
     pub(super) off_tab: bool,
     pub(super) remote: bool,
-    tx: tokio::sync::watch::Sender<bool>,
+    pub(super) off_tab_since: Option<Instant>,
+    pub(super) off_tab_remote_bytes: usize,
+    tx: tokio::sync::watch::Sender<PacingMode>,
     batch: Arc<Mutex<Batch>>,
     pub(super) received: u64,
 }
 
 impl Default for Pacing {
     fn default() -> Self {
-        let (tx, _rx) = tokio::sync::watch::channel(false);
+        let (tx, _rx) = tokio::sync::watch::channel(PacingMode::Live);
         Pacing {
             off_tab: false,
             remote: false,
+            off_tab_since: None,
+            off_tab_remote_bytes: 0,
             batch: Arc::default(),
             received: 0,
             tx,
@@ -62,7 +91,19 @@ impl Pacing {
         let reader = Reader::new(self.tx.subscribe());
         self.batch = reader.batch.clone();
         self.received = 0;
+        self.off_tab_since = None;
+        self.off_tab_remote_bytes = 0;
         reader
+    }
+
+    pub(super) fn note_off_tab_remote_bytes(&mut self, len: usize, now: Instant) -> bool {
+        if !(self.off_tab && self.remote) {
+            return false;
+        }
+        let since = *self.off_tab_since.get_or_insert(now);
+        self.off_tab_remote_bytes = self.off_tab_remote_bytes.saturating_add(len);
+        now.saturating_duration_since(since) >= OFF_TAB_REMOTE_SUSPEND_AFTER
+            && self.off_tab_remote_bytes >= OFF_TAB_REMOTE_SUSPEND_BYTES
     }
 
     fn take_ready(&self) -> Option<Vec<u8>> {
@@ -88,12 +129,12 @@ struct Batch {
 }
 
 pub(super) struct Reader {
-    paced: tokio::sync::watch::Receiver<bool>,
+    paced: tokio::sync::watch::Receiver<PacingMode>,
     batch: Arc<Mutex<Batch>>,
 }
 
 impl Reader {
-    pub(super) fn new(paced: tokio::sync::watch::Receiver<bool>) -> Self {
+    pub(super) fn new(paced: tokio::sync::watch::Receiver<PacingMode>) -> Self {
         Self {
             paced,
             batch: Arc::default(),
@@ -164,6 +205,12 @@ impl Pane {
             self.reveal_pending();
         }
         self.pacing.off_tab = off_tab;
+        if off_tab {
+            self.pacing.off_tab_since.get_or_insert_with(Instant::now);
+        } else {
+            self.pacing.off_tab_since = None;
+            self.pacing.off_tab_remote_bytes = 0;
+        }
         if !off_tab && self.lazy_suspended {
             self.lazy_suspended = false;
             if let State::Down { spec, .. } = &self.state {
@@ -174,11 +221,17 @@ impl Pane {
         self.sync_pacing();
     }
 
-    /// The effective flag: off-tab AND first paint complete. A pane
-    /// still waiting on `?9001`/repaint stays unpaced so initial paint
+    /// The effective mode: off-tab AND first paint complete. A pane
+    /// still waiting on `?9001`/repaint stays live so initial paint
     /// and resize recovery never stall on a flush window.
     pub(super) fn sync_pacing(&self) {
-        let want = self.pacing.off_tab && self.has_fresh_paint();
+        let want = if !(self.pacing.off_tab && self.has_fresh_paint()) {
+            PacingMode::Live
+        } else if self.pacing.remote {
+            PacingMode::OffTabRemote
+        } else {
+            PacingMode::OffTabLocal
+        };
         self.pacing.tx.send_if_modified(|cur| {
             let changed = *cur != want;
             *cur = want;
@@ -188,12 +241,12 @@ impl Pane {
 }
 
 /// The next shared-grid instant after `now`: every paced observer
-/// lands on the same tick.
-fn next_off_tab_tick(now: tokio::time::Instant) -> tokio::time::Instant {
+/// sharing `interval` lands on the same tick.
+fn next_off_tab_tick(now: tokio::time::Instant, interval: Duration) -> tokio::time::Instant {
     static EPOCH: std::sync::LazyLock<tokio::time::Instant> =
         std::sync::LazyLock::new(tokio::time::Instant::now);
     let elapsed_ms = now.saturating_duration_since(*EPOCH).as_millis() as u64;
-    let step = OFF_TAB_FLUSH_INTERVAL.as_millis() as u64;
+    let step = interval.as_millis() as u64;
     *EPOCH + Duration::from_millis(((elapsed_ms / step) + 1) * step)
 }
 
@@ -263,7 +316,7 @@ pub(super) async fn forward_stream(
                 match changed {
                     Err(_) => paced_open = false,
                     Ok(()) => {
-                        if !*reader.paced.borrow_and_update() {
+                        if *reader.paced.borrow_and_update() == PacingMode::Live {
                             flush!();
                         }
                     }
@@ -333,7 +386,8 @@ pub(super) async fn forward_stream(
                             repaint_until = None;
                             marker_tail.clear();
                         }
-                        if bypass || !*reader.paced.borrow_and_update() {
+                        let mode = *reader.paced.borrow_and_update();
+                        if bypass || mode == PacingMode::Live {
                             if flush_at.is_some() {
                                 flush!();
                             }
@@ -341,11 +395,12 @@ pub(super) async fn forward_stream(
                                 return;
                             }
                         } else {
+                            let interval = mode.flush_interval().unwrap_or(OFF_TAB_FLUSH_INTERVAL);
                             if reader.append(bytes) >= OFF_TAB_MAX_BUFFERED {
                                 flush!();
                             } else {
                                 flush_at.get_or_insert_with(|| {
-                                    next_off_tab_tick(tokio::time::Instant::now())
+                                    next_off_tab_tick(tokio::time::Instant::now(), interval)
                                 });
                             }
                             if ev.is_closed() {

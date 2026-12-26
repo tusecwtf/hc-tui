@@ -184,7 +184,7 @@ pub async fn attach_task(
     generation: u64,
     ev: mpsc::Sender<PaneEv>,
 ) {
-    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let (_tx, rx) = tokio::sync::watch::channel(super::pacing::PacingMode::Live);
     attach_task_paced(
         open,
         params,
