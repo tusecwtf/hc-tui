@@ -251,7 +251,7 @@ pub struct TerminalConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ExperimentalConfig {
-    /// Herdr 0.9.5 nesting override; hc-tui accepts and ignores it.
+    /// Allow launching `hc-tui` inside an existing terminal of the same core.
     pub allow_nested: bool,
     /// Deprecated compatibility key for `terminal.kitty_graphics`.
     pub kitty_graphics: Option<bool>,
@@ -259,11 +259,11 @@ pub struct ExperimentalConfig {
     pub switch_ascii_input_source_in_prefix: bool,
     /// Herdr-side session history flag; hc-tui accepts and ignores it.
     pub pane_history: Option<bool>,
-    /// Herdr 0.9.5 CJK IME cursor-reveal flag; hc-tui accepts and ignores it.
+    /// Reveal the focused non-scrolled-back pane cursor even when the program requested `?25l`.
     pub reveal_hidden_cursor_for_cjk_ime: bool,
-    /// Herdr 0.9.5 CJK IME agent allowlist; hc-tui accepts and ignores it.
+    /// Optional agent allowlist restricting `reveal_hidden_cursor_for_cjk_ime` (empty = all panes).
     pub cjk_ime_agents: Vec<String>,
-    /// Herdr 0.9.5 CJK IME cursor shape; hc-tui accepts and ignores it.
+    /// DECSCUSR cursor shape rendered when `reveal_hidden_cursor_for_cjk_ime` reveals the cursor.
     pub cjk_ime_cursor_shape: ImeCursorShape,
     /// Opt-in: register newly created spaces and single-terminal tabs in `herdr-app`.
     pub register_herdr_app_terminals: bool,
