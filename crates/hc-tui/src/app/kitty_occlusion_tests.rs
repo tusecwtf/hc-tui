@@ -69,7 +69,7 @@ fn placed_cells(out: &str) -> u32 {
 
 #[tokio::test]
 async fn a_popup_crops_the_image_behind_it_at_cell_boundaries() {
-    let mut app = big_app(|_| {});
+    let mut app = big_app(|shell| shell.popup_backdrop = crate::config::PopupBackdrop::None);
     let mut term = graphics_term();
     let first = frame(&mut app, &mut term);
     assert!(first.contains("a=p,i=10000,p=1,"), "{first:?}");
@@ -110,8 +110,8 @@ async fn a_popup_crops_the_image_behind_it_at_cell_boundaries() {
 
 #[tokio::test]
 async fn the_drop_shadow_crops_more_cells_than_the_bare_popup_frame() {
-    // Shadow on: the default configuration.
-    let mut app = big_app(|_| {});
+    // Shadow on, backdrop off so cell-boundary cropping stays visible.
+    let mut app = big_app(|shell| shell.popup_backdrop = crate::config::PopupBackdrop::None);
     let mut term = graphics_term();
     frame(&mut app, &mut term);
     open_popup(&mut app);
@@ -119,7 +119,10 @@ async fn the_drop_shadow_crops_more_cells_than_the_bare_popup_frame() {
     assert!(app.shell.popup_shadow, "fixture expects the default shadow");
 
     // Shadow off: same geometry, less occlusion.
-    let mut plain_app = big_app(|shell| shell.popup_shadow = false);
+    let mut plain_app = big_app(|shell| {
+        shell.popup_backdrop = crate::config::PopupBackdrop::None;
+        shell.popup_shadow = false;
+    });
     let mut plain_term = graphics_term();
     frame(&mut plain_app, &mut plain_term);
     open_popup(&mut plain_app);
@@ -137,7 +140,7 @@ async fn the_drop_shadow_crops_more_cells_than_the_bare_popup_frame() {
 
 #[tokio::test]
 async fn scrolling_under_an_open_popup_keeps_the_crop_without_uploading() {
-    let mut app = big_app(|_| {});
+    let mut app = big_app(|shell| shell.popup_backdrop = crate::config::PopupBackdrop::None);
     let mut term = graphics_term();
     frame(&mut app, &mut term);
     open_popup(&mut app);
@@ -164,6 +167,32 @@ async fn scrolling_under_an_open_popup_keeps_the_crop_without_uploading() {
     assert!(!out.contains("a=p,"), "nothing visible: {out:?}");
     assert!(out.contains("a=d,d=i,i=10000,p=1,"), "{out:?}");
     assert!(!out.contains("d=I"), "pixels stay cached: {out:?}");
+}
+
+#[tokio::test]
+async fn a_dimmed_popup_backdrop_occludes_underlying_images_whole() {
+    let mut app = big_app(|shell| shell.popup_backdrop = crate::config::PopupBackdrop::Dim);
+    let mut term = graphics_term();
+    let first = frame(&mut app, &mut term);
+    assert!(first.contains("a=p,i=10000,p=1,"), "{first:?}");
+
+    open_popup(&mut app);
+    let out = frame(&mut app, &mut term);
+    assert!(
+        !out.contains("a=p,"),
+        "dimmed backdrop must occlude underlying images whole: {out:?}"
+    );
+    assert!(
+        out.contains("a=d,d=i,i=10000,"),
+        "existing placement deleted while dimmed: {out:?}"
+    );
+
+    app.popup = None;
+    let restored = frame(&mut app, &mut term);
+    assert!(
+        restored.contains("a=p,i=10000,") && !restored.contains("a=t,"),
+        "closing popup restores the image without re-uploading: {restored:?}"
+    );
 }
 
 #[tokio::test]

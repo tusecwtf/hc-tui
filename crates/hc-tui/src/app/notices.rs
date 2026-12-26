@@ -236,7 +236,7 @@ pub(super) fn render(app: &mut App, buffer: &mut Buffer, area: Rect, card_offset
                 title,
                 Some(body),
                 dot,
-                false,
+                card_offset > 0,
                 palette,
             )
         } else {
@@ -264,7 +264,7 @@ pub(super) fn render(app: &mut App, buffer: &mut Buffer, area: Rect, card_offset
                 buffer,
                 area,
                 notification,
-                false,
+                card_offset > 0,
                 palette,
             )
         } else {
@@ -273,7 +273,7 @@ pub(super) fn render(app: &mut App, buffer: &mut Buffer, area: Rect, card_offset
                 area,
                 notification,
                 app.shell.toast_position,
-                0,
+                card_offset,
                 palette,
             )
         };
@@ -370,4 +370,58 @@ pub(super) fn active_machine_placeholder(app: &App, buf: &mut Buffer, pane_area:
         status,
         &app.shell.palette,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::notifications::{Notification, NotificationEvent, NotificationKind};
+    use crate::config::{ToastClipboardPosition, ToastHerdrPosition};
+
+    #[tokio::test]
+    async fn notices_apply_top_offset_and_render_before_copy_feedback() {
+        let mut app = crate::app::tests::app();
+        app.shell.startup_config_diagnostic = Some("bad config".into());
+        app.shell.toast_position = ToastHerdrPosition::TopRight;
+        app.shell.clipboard_toast_position = ToastClipboardPosition::TopRight;
+        app.copy_feedback = Some(CopyFeedback {
+            message: "copied to clipboard".into(),
+        });
+        app.notifications.visible = Some(Notification {
+            event: NotificationEvent {
+                kind: NotificationKind::Finished,
+                title: "agent finished".into(),
+                body: Some("done".into()),
+                sound: None,
+                agent: None,
+                pane_id: Some("t1".into()),
+                workspace_id: Some("w1".into()),
+                tab_id: Some("tab-1".into()),
+                endpoint_id: crate::chrome::snapshot::ClientEndpointId::Local,
+            },
+            deadline: Instant::now() + Duration::from_secs(5),
+        });
+        // Start with empty previous notification_hit — the very first frame
+        // must still place copy_feedback below the notification card.
+        app.notification_hit = Rect::default();
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|frame| crate::app::draw::draw(&mut app, frame, Instant::now()))
+            .unwrap();
+        let notice_hit = app.notification_hit;
+        assert_eq!(notice_hit.y, 1, "shifted below the 1-row config diagnostic");
+        let buf = term.backend().buffer();
+        let copy_row = (0..24)
+            .find(|&y| {
+                (0..80)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("copied to clipboard")
+            })
+            .expect("copy feedback rendered");
+        assert!(
+            copy_row >= notice_hit.bottom(),
+            "copy_feedback row {copy_row} overlapped notice {notice_hit:?}"
+        );
+    }
 }

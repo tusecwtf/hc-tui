@@ -33,6 +33,7 @@ pub(crate) enum GlobalMenuAction {
 pub(crate) struct GlobalMenuItem {
     pub label: &'static str,
     pub action: GlobalMenuAction,
+    pub badge: bool,
 }
 
 /// The open menu — only the highlight; the items derive from live state
@@ -51,7 +52,11 @@ pub(crate) fn items_for_shell(
     pinned_agents: bool,
     focused_agent_pinned: bool,
 ) -> Vec<GlobalMenuItem> {
-    let item = |label, action| GlobalMenuItem { label, action };
+    let item = |label, action| GlobalMenuItem {
+        label,
+        action,
+        badge: action == GlobalMenuAction::WhatsNew && update_ready,
+    };
     let mut items = vec![
         item("settings", GlobalMenuAction::Settings),
         item("keybinds", GlobalMenuAction::Keybinds),
@@ -108,8 +113,7 @@ pub(crate) fn render(
     let width = items
         .iter()
         .map(|item| {
-            let text = display_width(item.label)
-                + u16::from(item.action == GlobalMenuAction::WhatsNew) * 2;
+            let text = display_width(item.label) + u16::from(item.badge) * 2;
             text + 1 // the leading space
         })
         .max()
@@ -153,7 +157,7 @@ pub(crate) fn render(
             Style::default().fg(palette.text).bg(bg)
         };
         buffer.set_style(row, style);
-        if item.action == GlobalMenuAction::WhatsNew {
+        if item.badge {
             let badge_style = if row_highlighted {
                 style
             } else {
@@ -187,4 +191,47 @@ pub(crate) fn render(
         area: geom.outer,
         rows,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rendered_text(buf: &Buffer, area: Rect) -> String {
+        let mut out = String::new();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn whats_new_badge_draws_only_when_update_is_ready() {
+        let palette = Palette::catppuccin();
+        let launcher = Rect::new(20, 12, 6, 1);
+
+        let notes_only = items_for_shell(false, true, false, false);
+        assert!(notes_only.iter().all(|item| !item.badge));
+        let mut buf_notes = Buffer::empty(Rect::new(0, 0, 40, 15));
+        let rendered = render(&mut buf_notes, launcher, 0, &notes_only, &palette, false).unwrap();
+        let text = rendered_text(&buf_notes, rendered.area);
+        assert!(text.contains("what's new"));
+        assert!(!text.contains('●'));
+
+        let update_ready = items_for_shell(true, true, false, false);
+        assert!(
+            update_ready
+                .iter()
+                .any(|item| item.action == GlobalMenuAction::WhatsNew && item.badge)
+        );
+        let mut buf_update = Buffer::empty(Rect::new(0, 0, 40, 15));
+        let rendered =
+            render(&mut buf_update, launcher, 0, &update_ready, &palette, false).unwrap();
+        let text = rendered_text(&buf_update, rendered.area);
+        assert!(text.contains("update ready"));
+        assert!(text.contains('●'));
+    }
 }

@@ -6,7 +6,7 @@
 //! marking pass knows whether the cached pane interiors may be skipped.
 
 use super::*;
-use crate::chrome::popup_frame::{cover_popup, cover_popup_start};
+use crate::chrome::popup_frame::{cover_backdrop, cover_popup, cover_popup_start};
 
 /// Clears extended underline modifier bits (12..15) at most once per frame
 /// before painting overlays that reconstruct wire cells through ratatui.
@@ -143,6 +143,7 @@ pub(super) fn render_overlays_and_cursor(
             app.shell.popup_backdrop,
             None,
         );
+        cover_backdrop(occlusion, buf.area, app.shell.popup_backdrop);
         crate::chrome::help::render_help_overlay_with_shadow(
             buf,
             &app.help_state,
@@ -204,10 +205,12 @@ pub(super) fn render_overlays_and_cursor(
                 .collect()
         })
         .unwrap_or_default();
-    // The `copied to clipboard` card sits under the popup and the
-    // notices — the reference composes it after its toast and before
-    // the popup. The notification hit from the last frame is the toast
-    // it must not overlap.
+    // `composition.rs`: notices render BEFORE copy_feedback so the copy card
+    // measures against this frame's `notification_hit` without a 1-frame jump.
+    let card_offset = u16::from(!config_covered.is_empty()) + u16::from(!banner_covered.is_empty());
+    let notice_rect = crate::app::notices::render(app, buf, area, card_offset);
+    overlay_painted |= !notice_rect.is_empty();
+    occlusion.cover(notice_rect);
     if let Some(feedback) = app.copy_feedback.as_ref() {
         overlay_painted = true;
         // Same ratatui rebuild as the other overlays: extended underline
@@ -236,14 +239,11 @@ pub(super) fn render_overlays_and_cursor(
         );
         occlusion.cover(rect);
     }
-    overlay_painted |= app.popup.is_some() || app.peek.is_some();
+    if app.popup.is_some() || app.peek.is_some() {
+        overlay_painted = true;
+        cover_backdrop(occlusion, buf.area, app.shell.popup_backdrop);
+    }
     app.draw_popups(buf, _now, occlusion);
-    // herdr: the card sits below the diagnostic and the banner.
-    let card_offset =
-        (u16::from(!config_covered.is_empty()) + u16::from(!banner_covered.is_empty())).max(1);
-    let notice_rect = crate::app::notices::render(app, buf, area, card_offset);
-    overlay_painted |= !notice_rect.is_empty();
-    occlusion.cover(notice_rect);
     if let Some(bar) = mode_bar {
         for (offset, cell) in mode_bar_cells.into_iter().enumerate() {
             *buf.cell_mut((bar.x + offset as u16, bar.y))
@@ -292,6 +292,7 @@ pub(super) fn render_overlays_and_cursor(
             app.shell.popup_backdrop,
             None,
         );
+        cover_backdrop(occlusion, buf.area, app.shell.popup_backdrop);
         crate::chrome::navigator_render::render_navigator_overlay_with_shadow(
             buf,
             navigator,
@@ -323,6 +324,7 @@ pub(super) fn render_overlays_and_cursor(
             app.shell.popup_backdrop,
             None,
         );
+        cover_backdrop(occlusion, buf.area, app.shell.popup_backdrop);
         crate::chrome::settings_render::render_settings_overlay_with_shadow(
             buf,
             settings,
@@ -344,6 +346,7 @@ pub(super) fn render_overlays_and_cursor(
             app.shell.popup_backdrop,
             None,
         );
+        cover_backdrop(occlusion, buf.area, app.shell.popup_backdrop);
         crate::chrome::worktree_render::render_worktree_overlay_with_shadow(
             buf,
             worktree,
@@ -373,6 +376,7 @@ pub(super) fn render_overlays_and_cursor(
             app.shell.popup_backdrop,
             None,
         );
+        cover_backdrop(occlusion, buf.area, app.shell.popup_backdrop);
         let view = crate::app::update_modal::view(
             modal,
             &app.update_state,
@@ -396,6 +400,7 @@ pub(super) fn render_overlays_and_cursor(
     // Quick Preview modal for clicked file links (hc-tui only).
     if app.render_file_preview(buf) {
         overlay_painted = true;
+        cover_backdrop(occlusion, buf.area, app.shell.popup_backdrop);
         cover_popup_start(occlusion, app.file_preview_hits.area, buf.area, &app.shell);
         let rect = crate::app::notices::render(app, buf, area, card_offset);
         occlusion.cover(rect);
@@ -405,11 +410,15 @@ pub(super) fn render_overlays_and_cursor(
     let machines_area = app.render_machines(buf);
     if !machines_area.is_empty() {
         overlay_painted = true;
+        cover_backdrop(occlusion, buf.area, app.shell.popup_backdrop);
         cover_popup(occlusion, machines_area, buf.area, &app.shell);
         let rect = crate::app::notices::render(app, buf, area, card_offset);
         occlusion.cover(rect);
     }
-    overlay_painted |= app.dialog.is_some();
+    if app.dialog.is_some() {
+        overlay_painted = true;
+        cover_backdrop(occlusion, buf.area, app.shell.popup_backdrop);
+    }
     app.render_dialog(buf);
     cover_popup(occlusion, app.dialog_hits.area, buf.area, &app.shell);
     // The global command menu hangs above the sidebar footer's `menu`

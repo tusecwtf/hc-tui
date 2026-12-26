@@ -129,6 +129,18 @@ fn cover_shadow(
     }
 }
 
+/// Occludes underlying Kitty graphics across `region` when backdrop dimming
+/// is enabled, so bright images never poke through a dimmed overlay backdrop.
+pub(crate) fn cover_backdrop(
+    occlusion: &mut crate::kitty_graphics::Occlusion,
+    region: Rect,
+    mode: PopupBackdrop,
+) {
+    if mode != PopupBackdrop::None {
+        occlusion.cover(region);
+    }
+}
+
 /// Covers a popup and its drop shadow in `occlusion`.
 pub(crate) fn cover_popup(
     occlusion: &mut crate::kitty_graphics::Occlusion,
@@ -319,5 +331,109 @@ fn draw_rounded_border(buf: &mut Buffer, b: Rect, style: Style) {
     for y in b.y + 1..bot {
         buf[(b.x, y)].set_symbol("│").set_style(style);
         buf[(b.right() - 1, y)].set_symbol("│").set_style(style);
+    }
+}
+
+#[cfg(test)]
+mod backdrop_occlusion_tests {
+    use super::*;
+    use crate::kitty_graphics::{HostGraphics, Occlusion, Wanted};
+    use hc_vt::{KittyFormat, KittyImage, KittyImageInfo, KittyPlacement};
+
+    fn wanted_at(pane: &str, id: u32, x: u16, y: u16, overlay_content: bool) -> Wanted {
+        Wanted {
+            pane: pane.into(),
+            area: Rect::new(x, y, 6, 4),
+            cell: (10, 20),
+            image: KittyImageInfo {
+                id,
+                width: 2,
+                height: 2,
+                format: KittyFormat::Rgba,
+                generation: 1,
+            },
+            placement: KittyPlacement {
+                image_id: id,
+                placement_id: id,
+                z: 0,
+                col: 0,
+                row: 0,
+                cols: 4,
+                rows: 2,
+                pixel_width: 40,
+                pixel_height: 40,
+                source_x: 0,
+                source_y: 0,
+                source_width: 2,
+                source_height: 2,
+                x_offset: 0,
+                y_offset: 0,
+            },
+            duplicate: 0,
+            overlay_content,
+        }
+    }
+
+    fn load_img(w: &Wanted) -> Option<KittyImage> {
+        Some(KittyImage {
+            info: w.image,
+            data: vec![255; 16],
+        })
+    }
+
+    #[test]
+    fn cover_backdrop_occludes_only_when_dimming_is_enabled() {
+        let pane = Rect::new(0, 0, 40, 20);
+        let under = wanted_at("t1", 7, 2, 2, false);
+        let overlay_img = wanted_at("preview", 9, 12, 6, true);
+        let shell = ClientShellConfig::from_config(
+            &crate::config::Config::default(),
+            None,
+            None,
+            std::path::PathBuf::new(),
+        );
+
+        let mut host = HostGraphics::default();
+        let mut none_occ = Occlusion::default();
+        cover_backdrop(&mut none_occ, pane, PopupBackdrop::None);
+        let none_out =
+            host.encode_with_occlusion(std::slice::from_ref(&under), &none_occ, &mut load_img);
+        assert!(
+            none_out.windows(4).any(|w| w == b"a=p,"),
+            "{}",
+            String::from_utf8_lossy(&none_out)
+        );
+
+        let mut host = HostGraphics::default();
+        let mut dim_occ = Occlusion::default();
+        cover_backdrop(&mut dim_occ, pane, PopupBackdrop::Dim);
+        let dim_out =
+            host.encode_with_occlusion(std::slice::from_ref(&under), &dim_occ, &mut load_img);
+        assert!(
+            !dim_out.windows(4).any(|w| w == b"a=p,"),
+            "{}",
+            String::from_utf8_lossy(&dim_out)
+        );
+
+        let mut host = HostGraphics::default();
+        let mut preview_occ = Occlusion::default();
+        cover_backdrop(&mut preview_occ, pane, PopupBackdrop::Dim);
+        cover_popup_start(&mut preview_occ, Rect::new(10, 4, 20, 12), pane, &shell);
+        let prev_out =
+            host.encode_with_occlusion(&[under, overlay_img], &preview_occ, &mut load_img);
+        let text = String::from_utf8_lossy(&prev_out);
+        assert_eq!(
+            text.matches("a=p,").count(),
+            1,
+            "only overlay image placed: {text:?}"
+        );
+        assert!(
+            text.contains("\x1b[7;13H"),
+            "overlay image placed at (12,6): {text:?}"
+        );
+        assert!(
+            !text.contains("\x1b[3;3H"),
+            "underlying image occluded: {text:?}"
+        );
     }
 }
