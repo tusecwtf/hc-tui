@@ -186,33 +186,20 @@ pub(super) fn render(app: &mut App, buffer: &mut Buffer, area: Rect, card_offset
     app.update_toast_hit = Rect::default();
     // A different program grid is a normal local viewport. Its action
     // lives in the header and must not block notifications or cover cells.
-    let pane = app
-        .pane
-        .notice()
-        .filter(|n| !n.take_control || app.shell.auto_claim_size);
+    let pane = app.pane.notice().filter(|n| !n.take_control);
     let offline = match &app.view.link {
         hc_proto::watch::Link::Offline { error, .. } => Some(crate::sidebar::clean(error)),
         hc_proto::watch::Link::Stopped => Some("The inventory connection stopped".into()),
         _ => None,
     };
     let notice = if let Some(notice) = app.notice.as_ref() {
-        Some((
-            notice.title.as_str(),
-            notice.body.as_str(),
-            false,
-            notice.update,
-        ))
+        Some((notice.title.as_str(), notice.body.as_str(), notice.update))
     } else if let Some(notice) = pane.as_ref() {
-        Some((
-            notice.title,
-            notice.body.as_str(),
-            notice.take_control,
-            false,
-        ))
+        Some((notice.title, notice.body.as_str(), false))
     } else {
         offline
             .as_ref()
-            .map(|error| ("Connection lost", error.as_str(), false, false))
+            .map(|error| ("Connection lost", error.as_str(), false))
     };
     let mobile = area.width <= app.shell.mobile_width_threshold;
     let palette = &app.shell.palette;
@@ -227,7 +214,7 @@ pub(super) fn render(app: &mut App, buffer: &mut Buffer, area: Rect, card_offset
         }
     }
     let mut painted = Rect::default();
-    if let Some((title, body, take_control, update)) = notice {
+    if let Some((title, body, update)) = notice {
         let dot = if update { palette.accent } else { palette.red };
         let rect = if mobile {
             crate::chrome::notice_render::render_mobile_notice_banner(
@@ -251,9 +238,6 @@ pub(super) fn render(app: &mut App, buffer: &mut Buffer, area: Rect, card_offset
                 palette,
             )
         };
-        if take_control {
-            app.take_control_hit = rect;
-        }
         if update {
             app.update_toast_hit = rect;
         }

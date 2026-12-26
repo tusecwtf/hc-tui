@@ -439,10 +439,22 @@ async fn fit_badge_shows_with_auto_claim_size_clamps_pan_and_fills_mobile_header
     app.shell.auto_claim_size = true;
     term.backend_mut().resize(120, 24);
     draw_now(&mut app, &mut term);
+    let hit = app.take_control_hit;
     assert!(
-        !app.take_control_hit.is_empty(),
+        !hit.is_empty(),
         "Fit button must show on mismatch even when auto_claim_size = true"
     );
+    assert_eq!(hit.height, 1);
+    let buf = term.backend().buffer();
+    let full_text: String = buf.content.iter().map(|c| c.symbol()).collect();
+    assert!(
+        !full_text.contains("Terminal size"),
+        "Terminal size card must not cover the Fit button or badge when auto_claim_size = true"
+    );
+    let fit_text: String = (hit.x..hit.right())
+        .map(|x| buf[(x, hit.y)].symbol())
+        .collect();
+    assert_eq!(fit_text.trim(), "Fit");
     assert!(!app.size_badge_rect.is_empty());
 
     // Clamped +pan uses first_column(pane_width, None) rather than raw offset.
@@ -467,19 +479,24 @@ async fn fit_badge_shows_with_auto_claim_size_clamps_pan_and_fills_mobile_header
         assert_eq!(badge.trim(), "100×30");
     }
 
-    // Mobile 2-row header fills both rows of the 5-col reserved Fit area.
-    app.shell.auto_claim_size = false;
-    term.backend_mut().resize(40, 24);
-    draw_now(&mut app, &mut term);
-    let hit = app.take_control_hit;
-    assert!(!hit.is_empty());
-    assert_eq!(hit.height, 2);
-    let buf = term.backend().buffer();
-    assert_eq!(buf[(hit.x, hit.y + 1)].bg, app.shell.palette.surface1);
-    let row0 = (hit.x..hit.right())
-        .map(|x| buf[(x, hit.y)].symbol())
-        .collect::<String>();
-    assert_eq!(row0.trim(), "Fit");
+    // Mobile 2-row header fills both rows of the 5-col reserved Fit area
+    // regardless of auto_claim_size, without a Terminal size card overwrite.
+    for auto_claim in [true, false] {
+        app.shell.auto_claim_size = auto_claim;
+        term.backend_mut().resize(40, 24);
+        draw_now(&mut app, &mut term);
+        let hit = app.take_control_hit;
+        assert!(!hit.is_empty());
+        assert_eq!(hit.height, 2);
+        let buf = term.backend().buffer();
+        let full_text: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(!full_text.contains("Terminal size"));
+        assert_eq!(buf[(hit.x, hit.y + 1)].bg, app.shell.palette.surface1);
+        let row0 = (hit.x..hit.right())
+            .map(|x| buf[(x, hit.y)].symbol())
+            .collect::<String>();
+        assert_eq!(row0.trim(), "Fit");
+    }
 
     // Non-claiming event translates by hit.origin when mouse_would_resize() is false.
     let mut pane_vt = hc_vt::Vt::new(100, 30, 1024);
