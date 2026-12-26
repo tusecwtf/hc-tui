@@ -67,6 +67,30 @@ pub(crate) fn parse_viewport_doc(value: &Value) -> ViewportDoc {
         .unwrap_or_default()
 }
 
+/// Whether two anchors identify the same logical position (ignoring `updated_ms`).
+fn same_anchor_position(a: &ViewportAnchor, b: &ViewportAnchor) -> bool {
+    match (a, b) {
+        (ViewportAnchor::Tail, ViewportAnchor::Tail) => true,
+        (
+            ViewportAnchor::Pinned {
+                logical_line_hash: h1,
+                char_offset_in_line: o1,
+                neighbor_hashes: n1,
+                incarnation: i1,
+                ..
+            },
+            ViewportAnchor::Pinned {
+                logical_line_hash: h2,
+                char_offset_in_line: o2,
+                neighbor_hashes: n2,
+                incarnation: i2,
+                ..
+            },
+        ) => h1 == h2 && o1 == o2 && n1 == n2 && i1 == i2,
+        _ => false,
+    }
+}
+
 /// Inserts or updates `local_id` only if `entry.updated_ms` is at least as new,
 /// prunes entries absent from `live_local_ids` when supplied, and enforces
 /// [`MAX_VIEWPORT_DOC_ENTRIES`] keeping the newest entries.
@@ -86,6 +110,11 @@ pub(crate) fn merge_viewport_entry(
     }
     match doc.entries.get(&local_id) {
         Some(existing) if existing.updated_ms > entry.updated_ms => {}
+        Some(existing)
+            if matches!(
+                (&existing.anchor, &entry.anchor),
+                (ViewportAnchor::Tail, ViewportAnchor::Tail)
+            ) => {}
         Some(existing) if existing == &entry => {}
         _ => {
             doc.entries.insert(local_id, entry);
@@ -327,6 +356,12 @@ impl App {
                 .get(&key)
                 .filter(|doc| doc.read && !doc.fetching && doc.error.is_none())
                 .map(|doc| (doc.value.clone(), doc.version));
+            if let Some((value, _)) = &initial_doc
+                && let Some(existing) = parse_viewport_doc(value).entries.get(&local_id)
+                && same_anchor_position(&existing.anchor, &anchor)
+            {
+                continue;
+            }
             let _ = tx.try_send(ViewportWrite {
                 machine,
                 core_id: core_id.clone(),

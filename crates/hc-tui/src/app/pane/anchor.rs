@@ -53,18 +53,24 @@ impl Pane {
     }
 
     /// Extracts the best available anchor before replacing `self.vt`.
+    /// Returns `None` on the alternate screen, where full-screen apps own
+    /// their own scrolling and host scrollback anchors do not apply.
     pub(crate) fn capture_viewport_anchor(&self) -> Option<ViewportAnchor> {
-        if let Some(vt) = self.vt.as_ref()
-            && let Some(anchor) =
+        if let Some(vt) = self.vt.as_ref() {
+            if vt.alt_screen() == Ok(true) {
+                return None;
+            }
+            if let Some(anchor) =
                 viewport_anchor::capture_anchor(vt, self.incarnation, now_epoch_ms())
-        {
-            if matches!(anchor, ViewportAnchor::Pinned { .. }) {
+            {
+                if matches!(anchor, ViewportAnchor::Pinned { .. }) {
+                    return Some(anchor);
+                }
+                if matches!(self.saved_anchor, Some(ViewportAnchor::Pinned { .. })) {
+                    return self.saved_anchor.clone();
+                }
                 return Some(anchor);
             }
-            if matches!(self.saved_anchor, Some(ViewportAnchor::Pinned { .. })) {
-                return self.saved_anchor.clone();
-            }
-            return Some(anchor);
         }
         self.saved_anchor.clone()
     }
@@ -79,6 +85,9 @@ impl Pane {
             self.saved_anchor = Some(anchor.clone());
             return false;
         };
+        if vt.alt_screen() == Ok(true) {
+            return false;
+        }
         // A short local view can pin a row inside the active native grid,
         // even with no native scrollback. Ghostty alone cannot express it.
         let height = self.allocated.1.max(1);

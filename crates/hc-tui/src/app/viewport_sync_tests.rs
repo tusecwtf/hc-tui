@@ -43,11 +43,20 @@ fn viewport_doc_round_trip_and_64_entry_cap() {
 fn merge_keeps_newer_updated_ms_and_prunes_dead_entries() {
     let mut base = ViewportDoc::default();
     let live: HashSet<String> = ["t1".into(), "t2".into()].into_iter().collect();
+    let pinned = ViewportAnchor::Pinned {
+        center_ratio: 0.5,
+        logical_line_hash: 11,
+        logical_line_prefix: "line-1".into(),
+        char_offset_in_line: 0,
+        neighbor_hashes: (None, None),
+        incarnation: None,
+        updated_ms: 200,
+    };
     merge_viewport_entry(
         &mut base,
         "t1".into(),
         ViewportDocEntry {
-            anchor: ViewportAnchor::Tail,
+            anchor: pinned.clone(),
             updated_ms: 200,
         },
         None,
@@ -66,7 +75,7 @@ fn merge_keeps_newer_updated_ms_and_prunes_dead_entries() {
         &mut base,
         "t1".into(),
         ViewportDocEntry {
-            anchor: ViewportAnchor::Tail,
+            anchor: pinned.clone(),
             updated_ms: 100,
         },
         Some(&live),
@@ -75,15 +84,40 @@ fn merge_keeps_newer_updated_ms_and_prunes_dead_entries() {
     assert!(!base.entries.contains_key("dead"));
 
     let mut incoming = ViewportDoc::default();
+    let mut newer_pinned = pinned;
+    if let ViewportAnchor::Pinned { updated_ms, .. } = &mut newer_pinned {
+        *updated_ms = 500;
+    }
     incoming.entries.insert(
         "t1".into(),
         ViewportDocEntry {
-            anchor: ViewportAnchor::Tail,
+            anchor: newer_pinned,
             updated_ms: 500,
         },
     );
     assert!(merge_viewport_docs(&mut base, &incoming, Some(&live)));
     assert_eq!(base.entries["t1"].updated_ms, 500);
+
+    // Timestamp-only Tail -> Tail bumps are treated as unchanged.
+    assert!(merge_viewport_entry(
+        &mut base,
+        "t2".into(),
+        ViewportDocEntry {
+            anchor: ViewportAnchor::Tail,
+            updated_ms: 100,
+        },
+        Some(&live),
+    ));
+    assert!(!merge_viewport_entry(
+        &mut base,
+        "t2".into(),
+        ViewportDocEntry {
+            anchor: ViewportAnchor::Tail,
+            updated_ms: 900,
+        },
+        Some(&live),
+    ));
+    assert_eq!(base.entries["t2"].updated_ms, 100);
 }
 
 #[test]
@@ -256,4 +290,75 @@ async fn apply_remote_anchor_schedules_redraw_and_invalidates_render_cache() {
     );
     // Second call with same updated_ms is a no-op.
     assert!(!app.apply_remote_viewport_anchors());
+}
+
+#[tokio::test]
+async fn alt_screen_and_unchanged_tail_skip_redundant_viewport_sync_writes() {
+    let mut app = crate::app::tests::app();
+    app.shell.viewport_sync = true;
+    app.view.link = Link::Online;
+    app.view.rpc = Link::Online;
+    app.view.core = Some(hc_proto::hello::CoreInfo {
+        id: "core-1".into(),
+        name: "local".into(),
+        hostname: None,
+    });
+    app.focused = Some("t1".into());
+    let (tx, mut rx) = mpsc::channel(8);
+    app.viewport_sync_tx = Some(tx);
+
+    // 1. Alternate-screen pane never captures or accepts viewport anchors.
+    let mut alt_vt = hc_vt::Vt::new(80, 24, 1_000_000);
+    alt_vt.feed(b"\x1b[?1049hfullscreen");
+    app.pane.install_test_vt(alt_vt);
+    assert!(app.pane.capture_viewport_anchor().is_none());
+    let pinned = ViewportAnchor::Pinned {
+        center_ratio: 0.5,
+        logical_line_hash: 1,
+        logical_line_prefix: "row".into(),
+        char_offset_in_line: 0,
+        neighbor_hashes: (None, None),
+        incarnation: None,
+        updated_ms: 10,
+    };
+    assert!(!app.pane.apply_viewport_anchor(&pinned));
+    let now = Instant::now();
+    app.viewport_dirty.insert("t1".into(), now);
+    app.tick_viewport_sync(now);
+    assert!(
+        rx.try_recv().is_err(),
+        "alt-screen pane must not emit hc-tui-viewport writes"
+    );
+
+    // 2. Primary-screen Tail -> Tail skips redundant doc.set RPC.
+    let mut prim_vt = hc_vt::Vt::new(80, 24, 1_000_000);
+    prim_vt.feed(b"primary output");
+    app.pane.install_test_vt(prim_vt);
+    let mut doc = ViewportDoc::default();
+    doc.entries.insert(
+        "t1".into(),
+        ViewportDocEntry {
+            anchor: ViewportAnchor::Tail,
+            updated_ms: 50,
+        },
+    );
+    app.view.documents_mut().insert(
+        DocKey {
+            machine: None,
+            name: VIEWPORT_DOC_NAME.into(),
+        },
+        Arc::new(Document {
+            value: serde_json::to_value(&doc).unwrap(),
+            version: 1,
+            read: true,
+            fetching: false,
+            error: None,
+        }),
+    );
+    app.viewport_dirty.insert("t1".into(), now);
+    app.tick_viewport_sync(now);
+    assert!(
+        rx.try_recv().is_err(),
+        "unchanged Tail must not emit redundant hc-tui-viewport writes"
+    );
 }
