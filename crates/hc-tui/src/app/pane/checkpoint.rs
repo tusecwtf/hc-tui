@@ -12,6 +12,9 @@ const RESTART_WINDOW: Duration = Duration::from_secs(2);
 const IDLE_FALLBACK: Duration = Duration::from_secs(1);
 const CONTINUOUS_FALLBACK: Duration = Duration::from_secs(10);
 const LANDMARK_CHARS: usize = 48;
+const MIN_RELATIVE_REWIND_LINES: u16 = 4;
+// Long enough to bridge `\x1b[1234A` or `\x1b[1;1H` across DATA chunk boundaries.
+const TAIL_BYTES: usize = 10;
 const REWINDS: [&[u8]; 8] = [
     b"\x1b[2J",
     b"\x1b[3J",
@@ -28,9 +31,47 @@ pub(super) struct Checkpoint {
     armed: Instant,
     started: Option<Instant>,
     deadline: Option<Instant>,
-    // A rewind sequence (up to 6 bytes: `\x1b[1;1H` / `\x1b[1;1f`) can
-    // straddle any two DATA frames.
-    tail: [u8; 6],
+    tail: [u8; TAIL_BYTES],
+    relative_up_seen: bool,
+}
+
+fn scan_relative_rewind(data: &[u8], start_limit: usize, relative_up_seen: &mut bool) -> bool {
+    let mut i = 0;
+    while i < start_limit && i + 2 < data.len() {
+        if data[i] == 0x1b && data[i + 1] == b'[' {
+            let mut j = i + 2;
+            let digit_start = j;
+            while j < data.len() && data[j].is_ascii_digit() {
+                j += 1;
+            }
+            let digits = &data[digit_start..j];
+            if j < data.len() && digits.len() <= 4 {
+                match data[j] {
+                    b'A' | b'F' => {
+                        let lines: u16 = if digits.is_empty() {
+                            1
+                        } else {
+                            std::str::from_utf8(digits)
+                                .ok()
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0)
+                        };
+                        if lines >= MIN_RELATIVE_REWIND_LINES {
+                            *relative_up_seen = true;
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                    b'J' if *relative_up_seen && (digits.is_empty() || digits == b"0") => {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn compact(text: &str) -> String {
@@ -111,25 +152,33 @@ impl Checkpoint {
             armed: now,
             started: None,
             deadline: None,
-            tail: [0; 6],
+            tail: [0; TAIL_BYTES],
+            relative_up_seen: false,
         })
     }
 
     fn rewound(&mut self, bytes: &[u8]) -> bool {
-        let mut bridge = [0; 12];
-        let n = bytes.len().min(6);
-        bridge[..6].copy_from_slice(&self.tail);
-        bridge[6..6 + n].copy_from_slice(&bytes[..n]);
-        self.tail.copy_from_slice(&bridge[n..n + 6]);
-        if bytes.len() > 6 {
-            self.tail.copy_from_slice(&bytes[bytes.len() - 6..]);
+        let mut bridge = [0; TAIL_BYTES * 2];
+        let n = bytes.len().min(TAIL_BYTES);
+        bridge[..TAIL_BYTES].copy_from_slice(&self.tail);
+        bridge[TAIL_BYTES..TAIL_BYTES + n].copy_from_slice(&bytes[..n]);
+        let bridge_slice = &bridge[..TAIL_BYTES + n];
+        if bytes.len() >= TAIL_BYTES {
+            self.tail
+                .copy_from_slice(&bytes[bytes.len() - TAIL_BYTES..]);
+        } else {
+            self.tail
+                .copy_from_slice(&bridge[bytes.len()..bytes.len() + TAIL_BYTES]);
         }
         let has_rewind = |data: &[u8]| {
             data.iter()
                 .enumerate()
                 .any(|(at, &b)| b == 0x1b && REWINDS.iter().any(|seq| data[at..].starts_with(seq)))
         };
-        has_rewind(&bridge[..6 + n]) || has_rewind(bytes)
+        has_rewind(bridge_slice)
+            || has_rewind(bytes)
+            || scan_relative_rewind(bridge_slice, TAIL_BYTES, &mut self.relative_up_seen)
+            || scan_relative_rewind(bytes, bytes.len(), &mut self.relative_up_seen)
     }
 
     fn observe(&mut self, bytes: &[u8], now: Instant) {
@@ -244,7 +293,8 @@ impl Pane {
             if let Some(checkpoint) = live.checkpoint.as_mut() {
                 checkpoint.started = None;
                 checkpoint.deadline = None;
-                checkpoint.tail = [0; 6];
+                checkpoint.tail = [0; TAIL_BYTES];
+                checkpoint.relative_up_seen = false;
             }
         } else {
             live.checkpoint = None;

@@ -438,3 +438,40 @@ async fn inline_tool_with_ticking_spinner_status_releases_immediately_without_id
     );
     assert!(rendered(&term).contains("Working 13s"));
 }
+
+#[tokio::test]
+async fn relative_cursor_up_erase_triggers_checkpoint_and_small_up_does_not() {
+    for (chunks, should_freeze) in [
+        (vec![&b"\x1b[10A\x1b[Jrewinding"[..]], true),
+        (vec![&b"\x1b[6F\r\x1b[0Jrewinding"[..]], true),
+        (
+            vec![
+                &b"\x1b[1"[..],
+                &b"0A\r\x1b[2K"[..],
+                &b"\x1b[0"[..],
+                &b"Jrewinding"[..],
+            ],
+            true,
+        ),
+        (vec![&b"\x1b[2A\x1b[Jspinner"[..]], false),
+    ] {
+        let (mut app, mut term, mut core) = transcript().await;
+        fit(&mut app, &mut core).await;
+        let now = Instant::now();
+        for chunk in chunks {
+            feed(&mut app, &mut core, chunk, now).await;
+        }
+        draw_now(&mut app, &mut term);
+        assert_eq!(app.pane.replaying(), should_freeze);
+        if should_freeze {
+            assert!(rendered(&term).contains("checkpoint-300"));
+            assert!(!rendered(&term).contains("rewinding"));
+            let mut replay = numbered(0..300);
+            replay.extend_from_slice(b"checkpoint-300\r\n> caught-up");
+            feed(&mut app, &mut core, &replay, now).await;
+            draw_now(&mut app, &mut term);
+            assert!(!app.pane.replaying());
+            assert!(rendered(&term).contains("caught-up"));
+        }
+    }
+}
