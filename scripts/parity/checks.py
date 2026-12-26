@@ -275,7 +275,7 @@ def _popup_depth_cells(reference, candidate, badge):
         if len(bgs) == 1 and next(iter(bgs)) is not None and all(
             cand_rows[y]['cells'][x]['text'] == ref_rows[y]['cells'][x]['text']
             or (cand_rows[y]['cells'][x]['text'] == ' '
-                and ref_rows[y]['cells'][x].get('wide') in ('Head', 'SpacerTail'))
+                and ref_rows[y]['cells'][x].get('wide') in ('Wide', 'SpacerTail'))
             for (y, x) in diff_shadows
         ):
             shadow_set = diff_shadows
@@ -296,7 +296,7 @@ def _popup_depth_cells(reference, candidate, badge):
         (y, x) for (y, x) in seam_candidates - frame_set - shadow_set
         if ref_rows[y]['cells'][x] != cand_rows[y]['cells'][x]
         and cand_rows[y]['cells'][x]['text'] == ' '
-        and ref_rows[y]['cells'][x].get('wide') in ('Head', 'SpacerTail')
+        and ref_rows[y]['cells'][x].get('wide') in ('Wide', 'SpacerTail')
     }
 
     backdrop_set = set()
