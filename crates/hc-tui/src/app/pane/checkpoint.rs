@@ -12,12 +12,14 @@ const RESTART_WINDOW: Duration = Duration::from_secs(2);
 const IDLE_FALLBACK: Duration = Duration::from_secs(1);
 const CONTINUOUS_FALLBACK: Duration = Duration::from_secs(10);
 const LANDMARK_CHARS: usize = 48;
-const REWINDS: [&[u8]; 6] = [
+const REWINDS: [&[u8]; 8] = [
     b"\x1b[2J",
     b"\x1b[3J",
     b"\x1b[H",
     b"\x1b[1;1H",
     b"\x1b[;H",
+    b"\x1b[1;1f",
+    b"\x1b[f",
     b"\x1bc",
 ];
 
@@ -26,8 +28,9 @@ pub(super) struct Checkpoint {
     armed: Instant,
     started: Option<Instant>,
     deadline: Option<Instant>,
-    // A rewind sequence can straddle any two DATA frames.
-    tail: [u8; 5],
+    // A rewind sequence (up to 6 bytes: `\x1b[1;1H` / `\x1b[1;1f`) can
+    // straddle any two DATA frames.
+    tail: [u8; 6],
 }
 
 fn compact(text: &str) -> String {
@@ -45,50 +48,63 @@ impl Checkpoint {
             return None;
         }
         let end = (bar.total.saturating_sub(bar.len) + u64::from(y) + 1) as usize;
-        let lines = vt.screen_line_window(end.saturating_sub(8), end).ok()?;
+        let span = (bar.len as usize).min(64);
+        let lines = vt.screen_line_window(end.saturating_sub(span), end).ok()?;
         let mut landmarks = Vec::new();
-        for row in lines.iter().rev() {
-            let text = compact(&row.text);
-            if text.len() < 6 || text.chars().filter(|c| c.is_alphanumeric()).take(3).count() < 3 {
-                continue;
+        let collect = |rows: &[hc_vt::ScreenLineRow], landmarks: &mut Vec<String>| {
+            for row in rows.iter().rev() {
+                let text = compact(&row.text);
+                if text.len() < 6
+                    || text.chars().filter(|c| c.is_alphanumeric()).take(3).count() < 3
+                {
+                    continue;
+                }
+                let suffix = text
+                    .char_indices()
+                    .rev()
+                    .nth(LANDMARK_CHARS - 1)
+                    .map_or(0, |(i, _)| i);
+                let mark = &text[suffix..];
+                if !landmarks.iter().any(|s| s == mark) {
+                    landmarks.push(mark.to_owned());
+                }
+                if landmarks.len() == 2 {
+                    break;
+                }
             }
-            let suffix = text
-                .char_indices()
-                .rev()
-                .nth(LANDMARK_CHARS - 1)
-                .map_or(0, |(i, _)| i);
-            let mark = &text[suffix..];
-            if !landmarks.iter().any(|s| s == mark) {
-                landmarks.push(mark.to_owned());
-            }
-            if landmarks.len() == 2 {
-                break;
-            }
+        };
+        collect(&lines, &mut landmarks);
+        // Inline tools can park the cursor above a multi-line prompt or footer.
+        if landmarks.len() < 2
+            && end < bar.total as usize
+            && let Ok(below) = vt.screen_line_window(end, bar.total as usize)
+        {
+            collect(&below, &mut landmarks);
         }
         (!landmarks.is_empty()).then_some(Self {
             landmarks,
             armed: now,
             started: None,
             deadline: None,
-            tail: [0; 5],
+            tail: [0; 6],
         })
     }
 
     fn rewound(&mut self, bytes: &[u8]) -> bool {
-        let mut bridge = [0; 10];
-        let n = bytes.len().min(5);
-        bridge[..5].copy_from_slice(&self.tail);
-        bridge[5..5 + n].copy_from_slice(&bytes[..n]);
-        self.tail.copy_from_slice(&bridge[n..n + 5]);
-        if bytes.len() > 5 {
-            self.tail.copy_from_slice(&bytes[bytes.len() - 5..]);
+        let mut bridge = [0; 12];
+        let n = bytes.len().min(6);
+        bridge[..6].copy_from_slice(&self.tail);
+        bridge[6..6 + n].copy_from_slice(&bytes[..n]);
+        self.tail.copy_from_slice(&bridge[n..n + 6]);
+        if bytes.len() > 6 {
+            self.tail.copy_from_slice(&bytes[bytes.len() - 6..]);
         }
         let has_rewind = |data: &[u8]| {
             data.iter()
                 .enumerate()
                 .any(|(at, &b)| b == 0x1b && REWINDS.iter().any(|seq| data[at..].starts_with(seq)))
         };
-        has_rewind(&bridge[..5 + n]) || has_rewind(bytes)
+        has_rewind(&bridge[..6 + n]) || has_rewind(bytes)
     }
 
     fn observe(&mut self, bytes: &[u8], now: Instant) {
@@ -203,13 +219,16 @@ impl Pane {
             if let Some(checkpoint) = live.checkpoint.as_mut() {
                 checkpoint.started = None;
                 checkpoint.deadline = None;
-                checkpoint.tail = [0; 5];
+                checkpoint.tail = [0; 6];
             }
         } else {
             live.checkpoint = None;
         }
         if primary && let Some(anchor @ ViewportAnchor::Pinned { .. }) = self.saved_anchor.clone() {
             self.apply_viewport_anchor(&anchor);
+            if let Some(cache) = self.render_cache.as_mut() {
+                cache.invalidated = true;
+            }
         }
         self.sync_pacing();
         true

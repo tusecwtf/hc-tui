@@ -25,7 +25,15 @@ impl Live {
     /// The writer accepted this resize. Both explicit and input-driven
     /// claims use the same registration and echo bookkeeping. Legacy
     /// inventory updates can lag behind output at the new grid.
-    fn sent_resize(&mut self, vt: &mut Option<Vt>, grid: (u16, u16), displayed: bool) {
+    fn sent_resize(
+        &mut self,
+        vt: &mut Option<Vt>,
+        grid: (u16, u16),
+        displayed: bool,
+        incarnation: Option<(u64, Option<u32>)>,
+        saved_anchor: &mut Option<crate::app::viewport_anchor::ViewportAnchor>,
+        tracked_anchor: &mut Option<hc_vt::TrackedRow>,
+    ) {
         if displayed {
             self.before_resize(vt.as_ref(), grid, Instant::now());
         }
@@ -39,7 +47,14 @@ impl Live {
             && !self.paint_gate.await_paint()
             && let Some(vt) = vt
             && vt.size() != Ok(grid)
-            && let Err(error) = vt.resize(grid.0, grid.1)
+            && let Err(error) = Pane::resize_vt_preserving_anchor(
+                vt,
+                grid,
+                true,
+                incarnation,
+                saved_anchor,
+                tracked_anchor,
+            )
         {
             self.vt_broken = Some(error.to_string());
         }
@@ -166,6 +181,9 @@ impl Pane {
                                 &mut self.vt,
                                 (cols, rows),
                                 self.render_cache.is_some(),
+                                self.incarnation,
+                                &mut self.saved_anchor,
+                                &mut self.tracked_anchor,
                             );
                             self.owned_incarnation = self.incarnation;
                         }
@@ -208,6 +226,9 @@ impl Pane {
                                             &mut self.vt,
                                             (cols, rows),
                                             self.render_cache.is_some(),
+                                            self.incarnation,
+                                            &mut self.saved_anchor,
+                                            &mut self.tracked_anchor,
                                         );
                                         self.owned_incarnation = self.incarnation;
                                     }

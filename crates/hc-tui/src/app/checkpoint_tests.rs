@@ -232,3 +232,168 @@ fn assert_no_replay_timer(app: &App) {
         assert!(cfg!(windows) && wake <= Instant::now() + std::time::Duration::from_millis(100));
     }
 }
+
+#[tokio::test]
+async fn inline_tool_with_tall_footer_captures_landmarks_and_freezes_replay() {
+    let (mut app, mut requests) = test_app(vec![make_term("t1", "tab", 1, 80, 24)]);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    app.focused = Some("t1".into());
+    app.reconcile_published_view();
+    let (mut core, _) = serve_next(&mut requests, &app).await;
+    let mut bytes = numbered(0..200);
+    bytes.extend_from_slice(b"transcript-tail-199\r\n");
+    for _ in 0..12 {
+        bytes.extend_from_slice(
+            b"\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\n",
+        );
+    }
+    // Move cursor above the 12-row divider footer before initial paint ends.
+    bytes.extend_from_slice(b"\x1b[12A\x1b[?9001l");
+    core.send_stream(CH, Kind::Data, &bytes).await;
+    while !app.pane.has_fresh_paint() {
+        drive_one(&mut app).await;
+    }
+    draw_now(&mut app, &mut term);
+    assert!(rendered(&term).contains("transcript-tail-199"));
+
+    fit(&mut app, &mut core).await;
+    let now = Instant::now();
+    feed(
+        &mut app,
+        &mut core,
+        b"\x1b[2J\x1b[3J\x1b[Hreplay-start",
+        now,
+    )
+    .await;
+    draw_now(&mut app, &mut term);
+    assert!(app.pane.replaying());
+    assert!(rendered(&term).contains("transcript-tail-199"));
+    assert!(!rendered(&term).contains("replay-start"));
+
+    let mut restored = numbered(0..200);
+    restored.extend_from_slice(b"transcript-tail-199\r\nafter-footer-replay");
+    feed(&mut app, &mut core, &restored, now).await;
+    draw_now(&mut app, &mut term);
+    assert!(!app.pane.replaying());
+    assert!(rendered(&term).contains("after-footer-replay"));
+}
+
+#[tokio::test]
+async fn split_hvp_home_sequence_triggers_rewind_freeze() {
+    let (mut app, mut term, mut core) = transcript().await;
+    fit(&mut app, &mut core).await;
+    let now = Instant::now();
+    feed(&mut app, &mut core, b"\x1b[1;", now).await;
+    draw_now(&mut app, &mut term);
+    assert!(!app.pane.replaying());
+    // Overwrite every row of the resized screen with EL (no 2J/3J/H) so only
+    // the split `\x1b[1;1f` HVP home sequence can trigger the rewind freeze.
+    let rows = app.pane.vt_ref().unwrap().size().unwrap().1;
+    let mut overwrite = b"1f".to_vec();
+    for i in 0..rows {
+        overwrite.extend_from_slice(format!("\x1b[Kbegin-hvp-replay-{i}\r\n").as_bytes());
+    }
+    feed(&mut app, &mut core, &overwrite, now).await;
+    draw_now(&mut app, &mut term);
+    assert!(app.pane.replaying());
+    assert!(rendered(&term).contains("checkpoint-300"));
+    assert!(!rendered(&term).contains("begin-hvp-replay-0"));
+}
+
+#[tokio::test]
+async fn pinned_breakpoint_survives_two_local_resize_replays() {
+    let (mut app, mut term, mut core) = transcript().await;
+    app.pane_scroll_to_offset("t1", 120);
+    draw_now(&mut app, &mut term);
+    let anchor = app.pane.vt_ref().unwrap().scrollbar().unwrap().offset as u32;
+    let line = app
+        .pane
+        .vt_ref()
+        .unwrap()
+        .screen_row_text(anchor, 80)
+        .unwrap();
+    assert!(rendered(&term).contains(&line));
+
+    // First resize replay restores the pinned breakpoint.
+    fit(&mut app, &mut core).await;
+    let now = Instant::now();
+    feed(&mut app, &mut core, b"\x1b[2J\x1b[3J\x1b[Hfirst-top", now).await;
+    draw_now(&mut app, &mut term);
+    assert!(app.pane.replaying());
+    assert!(rendered(&term).contains(&line));
+    let mut replay1 = numbered(0..300);
+    replay1.extend_from_slice(b"checkpoint-300\r\n> ");
+    feed(&mut app, &mut core, &replay1, now).await;
+    draw_now(&mut app, &mut term);
+    assert!(!app.pane.replaying());
+    assert!(rendered(&term).contains(&line));
+
+    // Second local resize from that same breakpoint preserves it again.
+    app.pane.allocate(100, 30, pane::SizeIntent::Claim);
+    let payload = read_kind(&mut core, Kind::Resize).await.payload;
+    core.send_stream(CH, Kind::Resize, &payload).await;
+    loop {
+        let ev = timeout(testcore::DEADLINE, app.pane_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let echoed = matches!(
+            &ev,
+            PaneEv::Out {
+                out: hc_proto::client::Output::Resize { .. },
+                ..
+            }
+        );
+        app.pane_event(ev, Instant::now());
+        if echoed {
+            break;
+        }
+    }
+    let now2 = Instant::now();
+    feed(&mut app, &mut core, b"\x1b[2J\x1b[3J\x1b[fsecond-top", now2).await;
+    draw_now(&mut app, &mut term);
+    assert!(app.pane.replaying());
+    assert!(rendered(&term).contains(&line));
+    let mut replay2 = numbered(0..300);
+    replay2.extend_from_slice(b"checkpoint-300\r\n> ");
+    feed(&mut app, &mut core, &replay2, now2).await;
+    draw_now(&mut app, &mut term);
+    assert!(!app.pane.replaying());
+    assert!(rendered(&term).contains(&line));
+}
+
+#[tokio::test]
+async fn legacy_non_size_control_sent_resize_preserves_pinned_breakpoint() {
+    let (mut app, mut term, mut core) = transcript().await;
+    app.pane_scroll_to_offset("t1", 120);
+    draw_now(&mut app, &mut term);
+    let anchor_before = app.pane.vt_ref().unwrap().scrollbar().unwrap().offset as u32;
+    let line = app
+        .pane
+        .vt_ref()
+        .unwrap()
+        .screen_row_text(anchor_before, 80)
+        .unwrap();
+    let prefix = line.trim().to_owned();
+    assert!(!prefix.is_empty());
+
+    // `transcript()` connects to a legacy core without `size_control`.
+    app.pane.allocate(96, 28, pane::SizeIntent::Claim);
+    let _ = read_kind(&mut core, Kind::Resize).await;
+    let bar = app.pane.vt_ref().unwrap().scrollbar().unwrap();
+    assert!(
+        bar.offset + bar.len < bar.total,
+        "legacy sent_resize must keep the reader pinned away from bottom"
+    );
+    let shown = app
+        .pane
+        .vt_ref()
+        .unwrap()
+        .screen_line_window(bar.offset as usize, bar.offset as usize + 3)
+        .unwrap();
+    let text: String = shown.iter().map(|r| r.text.as_str()).collect();
+    assert!(
+        text.contains(&prefix),
+        "expected pinned line {prefix:?}, got {text:?}"
+    );
+}
