@@ -63,7 +63,14 @@ async fn rig(paced: bool) -> Rig {
     let (paced_tx, paced_rx) = watch::channel(paced);
     let task_attach = attach.clone();
     let task = tokio::spawn(async move {
-        forward_stream(&task_attach, Role::Observe, 7, &ev_tx, paced_rx).await;
+        forward_stream(
+            &task_attach,
+            Role::Observe,
+            7,
+            &ev_tx,
+            Reader::new(paced_rx),
+        )
+        .await;
     });
     let core = server.await.expect("fake core serve_attach");
     Rig {
@@ -105,11 +112,11 @@ async fn unpaced_observe_forwards_data_immediately() {
 /// A paced burst lands inside one grid window and flushes as ONE
 /// merged `PaneEv::Out` — credit stays withheld in `unconsumed` until
 /// the consumer's `attach.consume`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn paced_observe_coalesces_a_burst_on_the_shared_tick() {
     let mut rig = rig(true).await;
     // Land the whole burst just after a grid edge so the next flush
-    // is ~500ms out and every chunk merges into one event.
+    // is one interval out and every chunk merges into one event.
     let edge = next_off_tab_tick(tokio::time::Instant::now());
     tokio::time::sleep_until(edge + Duration::from_millis(10)).await;
     let mut want = Vec::new();
@@ -141,12 +148,12 @@ async fn paced_observe_coalesces_a_burst_on_the_shared_tick() {
 
 /// Flipping `paced` true→false mid-window flushes the buffer
 /// immediately — a pane coming back on-screen never waits out the
-/// 500ms tick for already-buffered bytes.
-#[tokio::test]
+/// shared tick for already-buffered bytes.
+#[tokio::test(start_paused = true)]
 async fn unpacing_flushes_buffered_data_immediately() {
     let mut rig = rig(true).await;
     // This chunk's flush marks a grid edge just passed: the next tick
-    // is ~500ms out, so `held` must stay buffered until the flip.
+    // is one interval out, so `held` must stay buffered until the flip.
     rig.core.send_stream(CH, Kind::Data, b"first").await;
     let got = data(&mut rig, Duration::from_secs(2)).await;
     assert_eq!(got, b"first");
@@ -158,7 +165,7 @@ async fn unpacing_flushes_buffered_data_immediately() {
         "buffered data flushed without a tick or unpacing"
     );
     rig.paced.send(false).expect("paced channel closed");
-    let got = data(&mut rig, Duration::from_millis(100)).await;
+    let got = data(&mut rig, Duration::from_millis(25)).await;
     assert_eq!(got, b"held");
     rig.task.abort();
 }

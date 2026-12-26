@@ -115,6 +115,7 @@ impl Pane {
             return false;
         }
         self.outer_focus = outer_focus;
+        self.reveal_pending();
         self.pacing.off_tab = false;
         let changed = self.allocated != alloc;
         self.allocated = alloc;

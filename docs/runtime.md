@@ -67,8 +67,11 @@ session to `Role::Active` in place without opening a new attach or replaying
 the screen: the live VT, scrollback, one-shot cursor/palette state and cell
 render cache stay intact, while the outgoing pane demotes to `Role::Standby`
 and sends `FOCUS(false)` when needed. Up to 64 off-tab standby panes stay live
-in the LRU (with off-tab `DATA` coalesced onto a shared 500 ms flush grid). A
-wire recovery after transport/stream loss, a changed terminal incarnation, or a
+in the LRU. Off-tab panes group DATA on a shared 100 ms clock, flushing
+earlier at 64 KiB. No clock runs for an empty queue. Becoming visible consumes
+the pending local batch before drawing when earlier events have landed.
+Otherwise the reader flushes behind those events, preserving the order of
+control frames, output and credit. A wire recovery after transport/stream loss, a changed terminal incarnation, or a
 revisit after LRU eviction falls back to a cold attach with
 `attach_history_lines`. A standby pane evicted past the LRU drops its attach
 immediately — receiving zero background feeds while evicted.

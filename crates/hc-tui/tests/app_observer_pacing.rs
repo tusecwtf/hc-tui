@@ -1,7 +1,7 @@
 //! Off-tab observer credit pacing end to end (`r2-load-lag.md` R2-T5):
-//! four off-tab `Role::Observe` attaches stream 100 small DATA chunks
+//! four off-tab `Role::Standby` attaches stream 100 small DATA chunks
 //! over ~550ms; their attach actors coalesce the burst onto a shared
-//! 500ms grid, so `App::run` wakes a bounded few times instead of once
+//! 100ms grid, so `App::run` wakes a bounded few times instead of once
 //! per chunk — while bells and OSC 52 writes still drain through, and
 //! a pane coming back on-screen shows its retained output promptly.
 //! Same parked, injected transports as `app_loop.rs` — no sockets or
@@ -72,7 +72,7 @@ async fn off_tab_observers_pace_data_wakeups_on_the_shared_tick() {
     let (_reply_tx, mut replies) = mpsc::channel(1);
     let counters = probe.clone();
     let driver = tokio::spawn(async move {
-        // t1's active wire, observers t2..t5, five size leases — all
+        // t1's active wire and standbys t2..t5 — all
         // five terminals start on the focused tab "one".
         let mut session = loopcore::Session::connect(
             &mut subs,
@@ -160,6 +160,10 @@ async fn off_tab_observers_pace_data_wakeups_on_the_shared_tick() {
     assert_eq!(
         draws_mid, draws_before,
         "off-tab observer streams redrew the screen"
+    );
+    println!(
+        "100 chunks, 4 standbys, {wakeups} wakes, {} background draws",
+        draws_mid - draws_before
     );
     assert!(
         wakeups <= 15,

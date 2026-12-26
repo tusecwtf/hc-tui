@@ -91,7 +91,7 @@ impl Pane {
         self.sync_pacing();
         let requested_history = params.history;
         let task = tokio::spawn(tasks::attach_task_paced(
-            open, params, spec.role, generation, ev, paced, is_remote,
+            open, params, spec.role, generation, ev, paced,
         ));
         self.state = State::Opening {
             generation,

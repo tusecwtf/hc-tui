@@ -38,6 +38,11 @@ impl App {
             .sync_ownership(&self.pane, &self.observers, &self.size_leases, &self.view);
         self.sizing.forget_hidden_tiles(&infos);
         for info in infos {
+            // A sibling can become visible with the selected tab. Its
+            // first composition must include the local standby batch too.
+            if let Some(standby) = self.observers.get_mut(&info.id) {
+                standby.set_off_tab(false);
+            }
             let tile_inner = crate::chrome::panes::pane_inner_rect(info.rect, info.borders);
             let inner = self
                 .displayed_pane(&info.id)

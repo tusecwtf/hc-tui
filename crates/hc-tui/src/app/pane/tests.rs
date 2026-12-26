@@ -253,3 +253,6 @@ mod intent_tests;
 
 #[path = "size_control_tests.rs"]
 mod size_control_tests;
+
+#[path = "reveal_tests.rs"]
+mod reveal_tests;

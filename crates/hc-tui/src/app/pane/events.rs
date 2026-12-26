@@ -60,6 +60,7 @@ impl Pane {
                 self.on_opened(attach)
             }
             PaneEv::Out { generation, out } if generation == self.generation => {
+                self.pacing.received += 1;
                 applied = self.on_output(out, now)
             }
             PaneEv::Failed {

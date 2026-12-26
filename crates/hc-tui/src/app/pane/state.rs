@@ -105,6 +105,8 @@ pub enum PaneEv {
     },
     /// The stream drained after Close/Failed — the wire is over.
     Ended { generation: u64 },
+    /// A local standby batch produced bells or clipboard writes.
+    EffectsReady { generation: u64 },
     /// The writer completed a send — pending work may now fit.
     WriterProgress { generation: u64 },
     /// A writer send failed; the stream is dead or refusing.
@@ -121,6 +123,7 @@ impl PaneEv {
             | Self::Out { generation, .. }
             | Self::Failed { generation, .. }
             | Self::Ended { generation }
+            | Self::EffectsReady { generation }
             | Self::WriterProgress { generation }
             | Self::WriterFailed { generation, .. } => *generation,
             Self::RouteClosed { route, .. } => *route,

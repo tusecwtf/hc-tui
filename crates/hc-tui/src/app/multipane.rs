@@ -17,6 +17,7 @@ fn visible_pane_event(pane: &mut pane::Pane, event: PaneEv, now: Instant) -> boo
             pane.on_event(event, now);
             false
         }
+        PaneEv::EffectsReady { .. } => false,
         PaneEv::WriterProgress { .. } => {
             let before = (pane.input_backlog(), pane.notice().is_some());
             pane.on_event(event, now);

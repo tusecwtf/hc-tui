@@ -1,11 +1,8 @@
-//! Off-tab observer credit pacing. `App::sync_observers` keeps cached
-//! `Role::Observe` attaches alive off-tab; unpaced, every `Output::Data`
-//! chunk would cross `pane_rx` and wake `App::run`. Coalescing chunks
-//! onto a shared 500ms flush grid bounds those wakes to ~2/s total and
-//! keeps `Attach::consume` withheld in `Stream::unconsumed` until the
-//! flush — capping in-flight bytes per window while dropping nothing.
+//! Off-tab panes combine small DATA chunks on a shared clock. The VT
+//! consumes completed batches without drawing. Bringing a pane on screen
+//! can take the current batch immediately if all preceding events landed.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hc_proto::client::{Attach, Output};
@@ -16,12 +13,8 @@ use super::*;
 /// The shared off-tab flush grid: every paced observer computes its
 /// next flush against the same epoch, so all their flushes land inside
 /// one `drain_pane_events` turn.
-pub(crate) const OFF_TAB_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
-/// Slower shared flush grid for off-tab *remote* standby panes so background
-/// output bursts cannot starve the focused pane over 5G/Tailscale links.
-pub(crate) const OFF_TAB_REMOTE_FLUSH_INTERVAL: Duration = Duration::from_millis(2000);
-/// Credit step withheld on off-tab remote panes until flush or cap.
-const OFF_TAB_REMOTE_MAX_BUFFERED: usize = 64 * 1024;
+pub(crate) const OFF_TAB_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+const OFF_TAB_MAX_BUFFERED: usize = 64 * 1024;
 
 /// Replacement paint after `Output::Resize` bypasses pacing this long
 /// or until the `?9001` marker lands — a paced buffer must never stall
@@ -46,6 +39,8 @@ pub(super) struct Pacing {
     pub(super) off_tab: bool,
     pub(super) remote: bool,
     tx: tokio::sync::watch::Sender<bool>,
+    batch: Arc<Mutex<Batch>>,
+    pub(super) received: u64,
 }
 
 impl Default for Pacing {
@@ -54,23 +49,110 @@ impl Default for Pacing {
         Pacing {
             off_tab: false,
             remote: false,
+            batch: Arc::default(),
+            received: 0,
             tx,
         }
     }
 }
 
 impl Pacing {
-    /// The attach actor's live view of the effective paced flag.
-    pub(super) fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.tx.subscribe()
+    /// Each attach generation owns a distinct batch and event sequence.
+    pub(super) fn subscribe(&mut self) -> Reader {
+        let reader = Reader::new(self.tx.subscribe());
+        self.batch = reader.batch.clone();
+        self.received = 0;
+        reader
+    }
+
+    fn take_ready(&self) -> Option<Vec<u8>> {
+        let mut batch = self.batch.lock().unwrap_or_else(|e| e.into_inner());
+        if batch.after != self.received || batch.bytes.is_empty() {
+            return None;
+        }
+        Some(std::mem::take(&mut batch.bytes))
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffered_len(&self) -> usize {
+        self.batch.lock().unwrap().bytes.len()
+    }
+}
+
+/// Only unsent, contiguous DATA can be taken by the UI. After a RESIZE,
+/// CLOSE or earlier DATA was enqueued, its event must run first.
+#[derive(Default)]
+struct Batch {
+    after: u64,
+    bytes: Vec<u8>,
+}
+
+pub(super) struct Reader {
+    paced: tokio::sync::watch::Receiver<bool>,
+    batch: Arc<Mutex<Batch>>,
+    sent: u64,
+}
+
+impl Reader {
+    pub(super) fn new(paced: tokio::sync::watch::Receiver<bool>) -> Self {
+        Self {
+            paced,
+            batch: Arc::default(),
+            sent: 0,
+        }
+    }
+
+    fn append(&self, data: Vec<u8>) -> usize {
+        let mut batch = self.batch.lock().unwrap_or_else(|e| e.into_inner());
+        if batch.bytes.is_empty() {
+            batch.after = self.sent;
+            batch.bytes = data;
+        } else {
+            batch.bytes.extend_from_slice(&data);
+        }
+        batch.bytes.len()
+    }
+
+    fn take(&self) -> Vec<u8> {
+        let mut batch = self.batch.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut batch.bytes)
+    }
+
+    async fn send(&mut self, ev: &mpsc::Sender<PaneEv>, generation: u64, out: Output) -> bool {
+        self.sent += 1;
+        ev.send(PaneEv::Out { generation, out }).await.is_ok()
     }
 }
 
 impl Pane {
+    /// Run before the first foreground draw and before encoding input.
+    /// Taking ownership of the Vec also transfers its one credit obligation.
+    pub(super) fn reveal_pending(&mut self) {
+        if self.pacing.off_tab
+            && self.has_fresh_paint()
+            && let Some(bytes) = self.pacing.take_ready()
+        {
+            self.on_data(&bytes, Instant::now());
+            // The UI consumed this batch during navigation, outside a
+            // pane-event turn. A full channel already guarantees a drain.
+            if self.pending_bells != 0 || !self.pending_clipboard.is_empty() {
+                let _ = self.ev.try_send(PaneEv::EffectsReady {
+                    generation: self.generation,
+                });
+            }
+        }
+    }
+
     /// `App::sync_observers` marks observers outside the visible set;
     /// visible observers are rendered surfaces and stay live. Returning to
     /// visibility wakes a lazily suspended off-tab remote standby pane.
     pub(crate) fn set_off_tab(&mut self, off_tab: bool) {
+        if self.pacing.off_tab == off_tab && !self.lazy_suspended {
+            return;
+        }
+        if !off_tab {
+            self.reveal_pending();
+        }
         self.pacing.off_tab = off_tab;
         if !off_tab && self.lazy_suspended {
             self.lazy_suspended = false;
@@ -97,16 +179,11 @@ impl Pane {
 
 /// The next shared-grid instant after `now`: every paced observer
 /// lands on the same tick.
-#[cfg(test)]
 fn next_off_tab_tick(now: tokio::time::Instant) -> tokio::time::Instant {
-    next_grid_tick(now, OFF_TAB_FLUSH_INTERVAL)
-}
-
-fn next_grid_tick(now: tokio::time::Instant, interval: Duration) -> tokio::time::Instant {
     static EPOCH: std::sync::LazyLock<tokio::time::Instant> =
         std::sync::LazyLock::new(tokio::time::Instant::now);
     let elapsed_ms = now.saturating_duration_since(*EPOCH).as_millis() as u64;
-    let step = interval.as_millis().max(1) as u64;
+    let step = OFF_TAB_FLUSH_INTERVAL.as_millis() as u64;
     *EPOCH + Duration::from_millis(((elapsed_ms / step) + 1) * step)
 }
 
@@ -134,47 +211,22 @@ async fn sleep_until_opt(at: Option<tokio::time::Instant>) {
     }
 }
 
-/// One event onto the pane channel; `false` when the pane is gone.
-async fn send_out(ev: &mpsc::Sender<PaneEv>, generation: u64, out: Output) -> bool {
-    ev.send(PaneEv::Out { generation, out }).await.is_ok()
-}
-
 /// The attach→pane forward loop. A size holder consumes DATA inline
 /// and drops Control exactly as before; observers pace off-tab DATA
 /// onto the shared grid while every other event keeps wire order —
 /// a resize or close flushes the buffer ahead of itself.
-#[cfg(test)]
 pub(super) async fn forward_stream(
     attach: &Arc<Attach>,
     role: Role,
     generation: u64,
     ev: &mpsc::Sender<PaneEv>,
-    paced: tokio::sync::watch::Receiver<bool>,
+    mut reader: Reader,
 ) {
-    forward_stream_with_interval(attach, role, generation, ev, paced, false).await;
-}
-
-pub(super) async fn forward_stream_with_interval(
-    attach: &Arc<Attach>,
-    role: Role,
-    generation: u64,
-    ev: &mpsc::Sender<PaneEv>,
-    mut paced: tokio::sync::watch::Receiver<bool>,
-    remote: bool,
-) {
-    let flush_interval = if remote {
-        OFF_TAB_REMOTE_FLUSH_INTERVAL
-    } else {
-        OFF_TAB_FLUSH_INTERVAL
-    };
-    // Buffered bytes plus their flush instant ride one state: the
-    // tick flushes whatever accumulated since the arm.
-    let mut buffered: Vec<u8> = Vec::new();
     let mut flush_at: Option<tokio::time::Instant> = None;
     let mut paced_open = true;
     // Post-RESIZE bypass: replacement paint forwards unbuffered until
     // the `?9001` marker or the deadline — the pane's own repaint wait
-    // must never lose a race to a 500ms flush window.
+    // must never lose a race to a background flush window.
     let mut repaint_until: Option<tokio::time::Instant> = None;
     let mut marker_tail: Vec<u8> = Vec::new();
     // Consumed size-lease bytes not yet credited — released once the
@@ -182,10 +234,11 @@ pub(super) async fn forward_stream_with_interval(
     let mut lease_credit = 0usize;
     macro_rules! flush {
         () => {{
-            flush_at = None;
-            if !buffered.is_empty() {
-                let out = Output::Data(std::mem::take(&mut buffered));
-                if !send_out(ev, generation, out).await {
+            flush_at.take();
+            let bytes = reader.take();
+            if !bytes.is_empty() {
+                let out = Output::Data(bytes);
+                if !reader.send(ev, generation, out).await {
                     return;
                 }
             }
@@ -196,11 +249,11 @@ pub(super) async fn forward_stream_with_interval(
             biased;
             // Unpacing (visible again, or paint state lost) delivers
             // buffered bytes at once — never behind the next tick.
-            changed = paced.changed(), if paced_open && !buffered.is_empty() => {
+            changed = reader.paced.changed(), if paced_open && flush_at.is_some() => {
                 match changed {
                     Err(_) => paced_open = false,
                     Ok(()) => {
-                        if !*paced.borrow_and_update() {
+                        if !*reader.paced.borrow_and_update() {
                             flush!();
                         }
                     }
@@ -213,10 +266,7 @@ pub(super) async fn forward_stream_with_interval(
                 let Some(out) = out else {
                     // Terminal path: drained bytes precede `Ended` even
                     // when the channel is already gone.
-                    if !buffered.is_empty() {
-                        let out = Output::Data(std::mem::take(&mut buffered));
-                        let _ = send_out(ev, generation, out).await;
-                    }
+                    flush!();
                     let _ = ev.send(PaneEv::Ended { generation }).await;
                     return;
                 };
@@ -229,7 +279,7 @@ pub(super) async fn forward_stream_with_interval(
                                     lease_credit - lease_credit % SIZE_LEASE_CREDIT_STEP;
                                 if let Err(error) = attach.consume(step) {
                                     let out = Output::Failed(format!("credit: {error}"));
-                                    let _ = send_out(ev, generation, out).await;
+                                    let _ = reader.send(ev, generation, out).await;
                                     return;
                                 }
                                 lease_credit -= step;
@@ -239,7 +289,7 @@ pub(super) async fn forward_stream_with_interval(
                         Output::Control { .. } => continue,
                         _ => {}
                     }
-                    if !send_out(ev, generation, out).await {
+                    if !reader.send(ev, generation, out).await {
                         return;
                     }
                     continue;
@@ -248,7 +298,7 @@ pub(super) async fn forward_stream_with_interval(
                     Output::SizeControl { .. } => {
                         // Preserve exact stream order relative to buffered DATA.
                         flush!();
-                        if !send_out(ev, generation, out).await {
+                        if !reader.send(ev, generation, out).await {
                             return;
                         }
                     }
@@ -257,7 +307,7 @@ pub(super) async fn forward_stream_with_interval(
                         // replacement paint then bypasses pacing until
                         // the `?9001` marker or the bypass deadline.
                         flush!();
-                        if !send_out(ev, generation, out).await {
+                        if !reader.send(ev, generation, out).await {
                             return;
                         }
                         repaint_until = Some(tokio::time::Instant::now() + REPAINT_BYPASS);
@@ -273,22 +323,19 @@ pub(super) async fn forward_stream_with_interval(
                             repaint_until = None;
                             marker_tail.clear();
                         }
-                        if bypass || !*paced.borrow_and_update() {
-                            if buffered.is_empty() {
-                                if !send_out(ev, generation, Output::Data(bytes)).await {
-                                    return;
-                                }
-                            } else {
-                                buffered.extend_from_slice(&bytes);
+                        if bypass || !*reader.paced.borrow_and_update() {
+                            if flush_at.is_some() {
                                 flush!();
                             }
+                            if !reader.send(ev, generation, Output::Data(bytes)).await {
+                                return;
+                            }
                         } else {
-                            buffered.extend_from_slice(&bytes);
-                            if remote && buffered.len() >= OFF_TAB_REMOTE_MAX_BUFFERED {
+                            if reader.append(bytes) >= OFF_TAB_MAX_BUFFERED {
                                 flush!();
                             } else {
                                 flush_at.get_or_insert_with(|| {
-                                    next_grid_tick(tokio::time::Instant::now(), flush_interval)
+                                    next_off_tab_tick(tokio::time::Instant::now())
                                 });
                             }
                             if ev.is_closed() {
@@ -298,7 +345,7 @@ pub(super) async fn forward_stream_with_interval(
                     }
                     other => {
                         flush!();
-                        if !send_out(ev, generation, other).await {
+                        if !reader.send(ev, generation, other).await {
                             return;
                         }
                     }
