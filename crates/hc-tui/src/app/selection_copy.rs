@@ -13,7 +13,7 @@ impl App {
     ///   (and avoid duplicate native Win32 writes).
     /// - When local (`prefer_osc52 == false`): prefer native OS clipboard
     ///   (`SetClipboardData` on Windows so `Win+V` stays deduplicated;
-    ///   `wl-copy`/`xclip` on Linux) and fall back to OSC 52 if unavailable.
+    ///   `wl-copy`/`xclip` on Linux; `pbcopy` on macOS) and fall back to OSC 52 if unavailable.
     pub(super) fn write_host_clipboard(&mut self, bytes: &[u8]) {
         if self.prefer_osc52 {
             let sequence = crate::selection::osc52_sequence(bytes);
@@ -34,7 +34,15 @@ impl App {
                 let _ = (self.host_control)(sequence.as_bytes());
             }
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            (self.host_clipboard_write)(bytes);
+            if !crate::clipboard::write_text_native(bytes) {
+                let sequence = crate::selection::osc52_sequence(bytes);
+                let _ = (self.host_control)(sequence.as_bytes());
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             (self.host_clipboard_write)(bytes);
             let sequence = crate::selection::osc52_sequence(bytes);

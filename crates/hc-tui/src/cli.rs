@@ -251,6 +251,9 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
         Ok(())
     }));
     app.set_prefer_osc52(crate::selection::should_prefer_osc52());
+    // Linux and macOS invoke native wl-copy/xclip/pbcopy directly inside
+    // App::write_host_clipboard with OSC 52 fallback, so cli.rs only installs
+    // the Windows clipboard writer sink here.
     #[cfg(windows)]
     app.set_host_clipboard_write(Arc::new(|bytes: &[u8]| {
         let text = String::from_utf8_lossy(bytes).into_owned();

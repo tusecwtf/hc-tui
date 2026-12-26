@@ -252,3 +252,142 @@ pub(crate) fn write_text_native(bytes: &[u8]) -> bool {
     }
     false
 }
+
+/// Bounded UTF-8 text read on Linux: `wl-paste --no-newline` under Wayland,
+/// then `xclip -o -selection clipboard` under X11.
+pub(crate) fn read_text(env: &ClipboardEnv, timeout: Duration) -> Result<Option<String>, String> {
+    let mut timed_out = false;
+    let mut hung: Vec<&'static str> = Vec::new();
+    let candidates: [(bool, &'static str, &[&str]); 4] = [
+        (
+            env.wayland,
+            "wl-paste",
+            &["--no-newline", "--type", "text/plain;charset=utf-8"],
+        ),
+        (
+            env.wayland,
+            "wl-paste",
+            &["--no-newline", "--type", "text/plain"],
+        ),
+        (env.wayland, "wl-paste", &["--no-newline"]),
+        (env.display, "xclip", &["-o", "-selection", "clipboard"]),
+    ];
+    for (available, program, args) in candidates {
+        if !available || hung.contains(&program) {
+            continue;
+        }
+        match read_tool_limited(
+            tool_command(env, program, args),
+            timeout,
+            MAX_CLIPBOARD_TEXT_BYTES,
+        ) {
+            ReaderOutcome::Data(bytes) => {
+                if let Ok(text) = String::from_utf8(bytes) {
+                    return Ok(Some(text));
+                }
+            }
+            ReaderOutcome::TimedOut => {
+                timed_out = true;
+                hung.push(program);
+            }
+            ReaderOutcome::Oversized(_) | ReaderOutcome::Empty | ReaderOutcome::Missing => {}
+        }
+    }
+    if timed_out {
+        Err(TIMED_OUT.into())
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod read_text_tests {
+    use super::*;
+    use crate::test_support::TestDir;
+
+    fn make_stub(dir: &TestDir, name: &str, body: &str) {
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ -n \"$STUB_PROBE\" ] && exit 0\n{body}\n"),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..200 {
+            match Command::new(&path)
+                .env("STUB_PROBE", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                Ok(_) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("cannot exec stub {}: {e}", path.display()),
+            }
+        }
+    }
+
+    #[test]
+    fn reads_text_from_wl_paste_and_falls_back_to_xclip() {
+        let dir = TestDir::new("hc-tui-clip-text");
+        make_stub(&dir, "wl-paste", "printf 'wayland-text'");
+        let env = ClipboardEnv {
+            wsl: false,
+            wayland: true,
+            display: false,
+            path: Some(format!("{}:/usr/bin:/bin", dir.display()).into()),
+        };
+        assert_eq!(
+            read_text(&env, Duration::from_secs(2)).unwrap(),
+            Some("wayland-text".into())
+        );
+
+        let dir_x = TestDir::new("hc-tui-clip-xclip");
+        make_stub(
+            &dir_x,
+            "xclip",
+            "case \"$1:$2:$3\" in -o:-selection:clipboard) printf 'x11-text' ;; *) exit 1 ;; esac",
+        );
+        let env_x = ClipboardEnv {
+            wsl: false,
+            wayland: false,
+            display: true,
+            path: Some(format!("{}:/usr/bin:/bin", dir_x.display()).into()),
+        };
+        assert_eq!(
+            read_text(&env_x, Duration::from_secs(2)).unwrap(),
+            Some("x11-text".into())
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_and_times_out_hung_clipboard_text() {
+        let dir = TestDir::new("hc-tui-clip-text-big");
+        make_stub(
+            &dir,
+            "wl-paste",
+            "dd if=/dev/zero bs=1024 count=1025 2>/dev/null",
+        );
+        let env = ClipboardEnv {
+            wsl: false,
+            wayland: true,
+            display: false,
+            path: Some(format!("{}:/usr/bin:/bin", dir.display()).into()),
+        };
+        assert_eq!(read_text(&env, Duration::from_secs(2)).unwrap(), None);
+
+        let dir_hang = TestDir::new("hc-tui-clip-text-hang");
+        make_stub(&dir_hang, "xclip", "sleep 5");
+        let env_hang = ClipboardEnv {
+            wsl: false,
+            wayland: false,
+            display: true,
+            path: Some(format!("{}:/usr/bin:/bin", dir_hang.display()).into()),
+        };
+        assert!(read_text(&env_hang, Duration::from_millis(50)).is_err());
+    }
+}

@@ -22,6 +22,10 @@ use std::time::Instant;
 /// `terminal.put` accepts at most 8 MB of raw data — the bridge bound.
 pub(crate) const MAX_CLIPBOARD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum clipboard text payload pasted into modal inputs (1 MiB, matching herdr).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+
 /// About how long one clipboard read may run before its owner is
 /// declared hung. Kept a named constant so tests can shrink it.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -108,6 +112,28 @@ pub(crate) fn read_clipboard_image() -> ClipboardRead {
     }
 }
 
+/// Reads UTF-8 text from the local clipboard with byte and time bounds.
+/// Returns `Ok(None)` when no text/tool is available, or `Err` if reading timed out.
+pub(crate) fn read_text() -> Result<Option<String>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::read_text(&ClipboardEnv::current(), READER_TIMEOUT)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        read_macos_clipboard_text(&ClipboardEnv::current(), READER_TIMEOUT)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // wired to windows::read_text on integration
+        Ok(None)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Ok(None)
+    }
+}
+
 /// The bounded-read outcome of one spawned tool. `Oversized` keeps the
 /// capped prefix so a caller's signature check can tell "too large"
 /// apart from "not an image".
@@ -162,12 +188,8 @@ pub(crate) fn read_limited(
 /// never reports as "no image".
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 enum ReaderOutcome {
-    #[cfg(target_os = "linux")]
     Data(Vec<u8>),
-    #[cfg(target_os = "linux")]
-    Oversized(Vec<u8>),
-    #[cfg(target_os = "macos")]
-    NonEmpty,
+    Oversized(#[cfg_attr(target_os = "macos", allow(dead_code))] Vec<u8>),
     Empty,
     TimedOut,
     Missing,
@@ -178,7 +200,12 @@ enum ReaderOutcome {
 /// payload are `Empty`; a deadline kill is `TimedOut`; a stream that
 /// filled the cap is `Oversized` with the prefix retained.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn read_tool(mut command: Command, timeout: Duration) -> ReaderOutcome {
+fn read_tool(command: Command, timeout: Duration) -> ReaderOutcome {
+    read_tool_limited(command, timeout, MAX_CLIPBOARD_IMAGE_BYTES)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_tool_limited(mut command: Command, timeout: Duration, max_bytes: usize) -> ReaderOutcome {
     let mut child = match command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -197,7 +224,7 @@ fn read_tool(mut command: Command, timeout: Duration) -> ReaderOutcome {
     // a blocked read(), not just a still-running child.
     let (send, recv) = mpsc::channel();
     let drain = thread::spawn(move || {
-        let _ = send.send(read_limited(stdout, MAX_CLIPBOARD_IMAGE_BYTES));
+        let _ = send.send(read_limited(stdout, max_bytes));
     });
     let deadline = Instant::now() + timeout;
     let outcome = loop {
@@ -221,13 +248,7 @@ fn read_tool(mut command: Command, timeout: Duration) -> ReaderOutcome {
         let _ = child.kill();
         let _ = child.wait();
         let _ = drain.join();
-        #[cfg(target_os = "linux")]
         return ReaderOutcome::Oversized(prefix);
-        #[cfg(target_os = "macos")]
-        {
-            drop(prefix);
-            return ReaderOutcome::NonEmpty;
-        }
     }
     // stdout closed: give the child the rest of the deadline to exit,
     // then take its status like the reference does.
@@ -246,15 +267,7 @@ fn read_tool(mut command: Command, timeout: Duration) -> ReaderOutcome {
     let _ = drain.join();
     match (outcome, status) {
         (LimitedRead::Complete(bytes), Some(status)) if status.success() => {
-            #[cfg(target_os = "linux")]
-            {
-                ReaderOutcome::Data(bytes)
-            }
-            #[cfg(target_os = "macos")]
-            {
-                drop(bytes);
-                ReaderOutcome::NonEmpty
-            }
+            ReaderOutcome::Data(bytes)
         }
         _ => ReaderOutcome::Empty,
     }
@@ -343,10 +356,48 @@ fn read_macos_clipboard_image(env: &ClipboardEnv, timeout: Duration) -> Clipboar
             }
             _ => ClipboardRead::None,
         },
-        ReaderOutcome::NonEmpty => ClipboardRead::None,
+        ReaderOutcome::Data(_) | ReaderOutcome::Oversized(_) => ClipboardRead::None,
     };
     let _ = std::fs::remove_file(&path);
     image
+}
+
+// Derived from herdr src/platform/macos.rs (Apache-2.0).
+#[cfg(target_os = "macos")]
+fn read_macos_clipboard_text(
+    env: &ClipboardEnv,
+    timeout: Duration,
+) -> Result<Option<String>, String> {
+    match read_tool_limited(
+        tool_command(env, "pbpaste", &[]),
+        timeout,
+        MAX_CLIPBOARD_TEXT_BYTES,
+    ) {
+        ReaderOutcome::Data(bytes) => Ok(String::from_utf8(bytes).ok()),
+        ReaderOutcome::TimedOut => Err("The clipboard owner stopped answering".into()),
+        ReaderOutcome::Oversized(_) | ReaderOutcome::Empty | ReaderOutcome::Missing => Ok(None),
+    }
+}
+
+// Derived from herdr src/platform/macos.rs (Apache-2.0).
+#[cfg(target_os = "macos")]
+pub(crate) fn write_text_native(bytes: &[u8]) -> bool {
+    use std::io::Write;
+    let Ok(mut child) = Command::new("pbcopy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(bytes);
+    }
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    true
 }
 
 #[cfg(target_os = "macos")]

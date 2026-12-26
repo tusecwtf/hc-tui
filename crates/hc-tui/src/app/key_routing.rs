@@ -147,6 +147,11 @@ impl App {
         // Reprocessed repeats enter the same binding dispatcher. Only the key
         // sent to the program retains Repeat; routing itself tests the chord.
         let press = key.clone().with_action(Action::Press);
+        if self
+            .handle_modal_paste_shortcut_with(key, || crate::clipboard::read_text().ok().flatten())
+        {
+            return None;
+        }
         // The clipboard-image trigger precedes every consumer, popup
         // included: a matching press either starts an upload (consumed)
         // or, with no image on the clipboard, continues into normal
@@ -533,5 +538,234 @@ impl App {
         if let Some(action) = action {
             self.on_action(action, width);
         }
+    }
+
+    // Derived from herdr src/client/shell/input.rs (Apache-2.0).
+    fn modal_paste_target_active(&self) -> bool {
+        if self.keyboard_locked
+            || self.file_preview.is_some()
+            || self.popup.is_some()
+            || self.popup_pending.is_some()
+        {
+            return false;
+        }
+        if self.mode == Mode::Copy
+            && self
+                .copy_mode
+                .as_ref()
+                .is_some_and(|copy_mode| copy_mode.search_prompt.is_some())
+        {
+            return true;
+        }
+        matches!(
+            self.dialog.as_ref().map(|d| &d.body),
+            Some(super::dialogs::Body::Rename(_))
+        ) || matches!(
+            self.worktree.as_ref(),
+            Some(crate::chrome::worktree::WorktreeOverlay::Create(create)) if !create.creating
+        ) || matches!(
+            self.worktree.as_ref(),
+            Some(crate::chrome::worktree::WorktreeOverlay::Open(open))
+                if open.search_focused && !open.opening
+        ) || self
+            .navigator
+            .as_ref()
+            .is_some_and(|navigator| navigator.search_focused)
+            || (self.help && self.help_state.search_focused)
+    }
+
+    fn insert_modal_text(&mut self, text: &str) -> bool {
+        if self.insert_copy_search_text(text)
+            || self.insert_dialog_text(text)
+            || self.insert_worktree_text(text)
+        {
+            return true;
+        }
+        if self.help {
+            if self.help_state.search_focused && self.help_state.query.insert(text) {
+                self.help_state.scroll = 0;
+                return true;
+            }
+            return false;
+        }
+        if let Some(navigator) = self.navigator.as_mut()
+            && navigator.search_focused
+            && navigator.query.insert(text)
+        {
+            navigator.filter = None;
+            navigator.selected = None;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn handle_modal_paste_shortcut_with(
+        &mut self,
+        key: &TerminalKey,
+        read_clipboard_text: impl FnOnce() -> Option<String>,
+    ) -> bool {
+        if !is_modal_paste_shortcut(key) || !self.modal_paste_target_active() {
+            return false;
+        }
+        if key.input.action == Action::Press
+            && let Some(text) = read_clipboard_text()
+            && self.insert_modal_text(&text)
+        {
+            self.sched.mark_dirty(Instant::now());
+        }
+        true
+    }
+}
+
+// Derived from herdr src/client/shell/input.rs (Apache-2.0).
+pub(super) fn is_modal_paste_shortcut_for_platform(key: &TerminalKey, macos: bool) -> bool {
+    let tk = crate::input::terminal_key_of(key);
+    tk.generated_text.as_deref().is_none_or(str::is_empty)
+        && matches!(tk.code, KeyCode::Char('v' | 'V'))
+        && (tk.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::CONTROL
+            || macos && tk.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::SUPER)
+}
+
+fn is_modal_paste_shortcut(key: &TerminalKey) -> bool {
+    is_modal_paste_shortcut_for_platform(key, cfg!(target_os = "macos"))
+}
+
+#[cfg(test)]
+mod modal_paste_tests {
+    use super::*;
+    use hc_vt::{KeyInput, Mods};
+
+    fn chord(ch: char, mods: Mods) -> TerminalKey {
+        TerminalKey::new(KeyInput {
+            key: Key::Char(ch),
+            mods,
+            action: Action::Press,
+        })
+    }
+
+    #[test]
+    fn modal_paste_shortcut_matches_platform_rules() {
+        let ctrl_v = chord('v', Mods::CTRL);
+        let ctrl_shift_v = chord('V', Mods::CTRL.union(Mods::SHIFT));
+        let cmd_v = chord('v', Mods::SUPER);
+        assert!(is_modal_paste_shortcut_for_platform(&ctrl_v, false));
+        assert!(is_modal_paste_shortcut_for_platform(&ctrl_shift_v, false));
+        assert!(!is_modal_paste_shortcut_for_platform(&cmd_v, false));
+        assert!(is_modal_paste_shortcut_for_platform(&cmd_v, true));
+        let mut with_text = ctrl_v.clone();
+        with_text.text_commit = Some("v".into());
+        assert!(!is_modal_paste_shortcut_for_platform(&with_text, true));
+    }
+
+    #[tokio::test]
+    async fn modal_paste_inserts_into_all_five_targets() {
+        let ctrl_v = chord('v', Mods::CTRL);
+        let ctrl_shift_v = chord('V', Mods::CTRL.union(Mods::SHIFT));
+
+        // 1. Copy-mode search prompt
+        let mut app = crate::app::tests::app();
+        app.mode = Mode::Copy;
+        app.copy_mode = Some(crate::app::copy_mode::CopyModeState {
+            pane_id: "t1".into(),
+            content_revision: 0,
+            geometry: (80, 24),
+            alternate_screen_active: false,
+            cursor: crate::copy_mode::PaneTextPoint { row: 0, col: 0 },
+            offset_from_bottom: 0,
+            max_offset_from_bottom: 0,
+            entry_offset_from_bottom: 0,
+            selection: None,
+            search_prompt: Some(crate::app::copy_mode::CopySearchPrompt {
+                direction: crate::copy_mode::CopySearchDirection::Forward,
+                query: crate::chrome::text_editor::TextEditor::new("", false),
+            }),
+            search_query: String::new(),
+            search_direction: None,
+            search_matches: Vec::new(),
+            search_total: 0,
+            search_current: None,
+            search_current_global: None,
+        });
+        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Some("needle".into())));
+        assert_eq!(
+            app.copy_mode
+                .as_ref()
+                .unwrap()
+                .search_prompt
+                .as_ref()
+                .unwrap()
+                .query
+                .as_str(),
+            "needle"
+        );
+
+        // 2. Rename dialog input
+        let mut app = crate::app::tests::app();
+        app.machine_add();
+        assert!(app.handle_modal_paste_shortcut_with(&ctrl_shift_v, || Some("host-a".into())));
+        let Some(super::super::dialogs::Body::Rename(rename)) =
+            app.dialog.as_ref().map(|d| &d.body)
+        else {
+            panic!("expected rename dialog");
+        };
+        assert_eq!(rename.input.as_str(), "host-a");
+
+        // 3. Worktree create & open search
+        let mut app = crate::app::tests::app();
+        app.worktree = Some(crate::chrome::worktree::WorktreeOverlay::Create(
+            crate::chrome::worktree::WorktreeCreate {
+                machine: None,
+                repo_name: "acme-shop".into(),
+                repo_root: "/home/user/acme-shop".into(),
+                directory: "/home/user/wt".into(),
+                branch: crate::chrome::text_editor::TextEditor::new("", false),
+                checkout_path: String::new(),
+                error: None,
+                creating: false,
+            },
+        ));
+        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Some("feat/paste".into())));
+        let Some(crate::chrome::worktree::WorktreeOverlay::Create(create)) = app.worktree.as_ref()
+        else {
+            panic!("expected worktree create");
+        };
+        assert_eq!(create.branch.as_str(), "feat/paste");
+
+        app.worktree = Some(crate::chrome::worktree::WorktreeOverlay::Open(
+            crate::chrome::worktree::WorktreeOpen {
+                machine: None,
+                entries: Vec::new(),
+                selected: 0,
+                query: crate::chrome::text_editor::TextEditor::new("", false),
+                search_focused: true,
+                error: None,
+                opening: false,
+            },
+        ));
+        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Some("topic".into())));
+        let Some(crate::chrome::worktree::WorktreeOverlay::Open(open)) = app.worktree.as_ref()
+        else {
+            panic!("expected worktree open");
+        };
+        assert_eq!(open.query.as_str(), "topic");
+
+        // 4. Navigator search
+        let mut app = crate::app::tests::app();
+        let nav = crate::chrome::navigator::NavigatorState {
+            search_focused: true,
+            ..Default::default()
+        };
+        app.navigator = Some(nav);
+        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Some("worker".into())));
+        assert_eq!(app.navigator.as_ref().unwrap().query.as_str(), "worker");
+
+        // 5. Help search
+        let mut app = crate::app::tests::app();
+        app.help = true;
+        app.help_state.search_focused = true;
+        app.help_state.scroll = 5;
+        assert!(app.handle_modal_paste_shortcut_with(&ctrl_v, || Some("zoom".into())));
+        assert_eq!(app.help_state.query.as_str(), "zoom");
+        assert_eq!(app.help_state.scroll, 0);
     }
 }
