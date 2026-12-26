@@ -165,13 +165,14 @@ async fn run(scratch: &ScratchCore, client: &Client, name: &str, argv: Vec<Strin
         .unwrap_or_else(|e| panic!("terminal.run {name}: {e}"));
 }
 
-/// A shell that reports `state` once over OSC 7501, then stays — an
-/// agent (`status.is_some()`) that still answers typed input.
+/// Keep the reporting command alive while a child shell handles input.
+/// Replacing it with an interactive shell makes the core clear the OSC
+/// status on its next foreground sample, sometimes before the first draw.
 fn reporter(state: &str) -> Vec<String> {
     vec![
         "sh".into(),
         "-c".into(),
-        format!("printf '\\033]7501;state={state}\\033\\\\'; exec sh"),
+        format!("printf '\\033]7501;state={state}\\033\\\\'; sh; exit $?"),
     ]
 }
 
