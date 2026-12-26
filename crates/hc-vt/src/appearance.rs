@@ -5,6 +5,7 @@ use crate::{CursorShape, Error, Rgb, Vt, ffi};
 
 pub struct Appearance {
     shape: CursorShape,
+    blinking: bool,
     overridden: bool,
     cursor_revision: u64,
     palette: Vec<(usize, Rgb)>,
@@ -18,6 +19,7 @@ impl Vt {
         let palette = self.explicit_palette()?;
         Ok(Appearance {
             shape: frame.cursor.shape,
+            blinking: frame.cursor.blinking,
             overridden: frame.cursor.shape_overridden,
             cursor_revision: self.cursor_tracker.revision(),
             palette,
@@ -40,7 +42,7 @@ impl Vt {
             }
         }
         if saved.overridden && self.cursor_tracker.revision() == saved.cursor_revision {
-            let blink = self.frame(0)?.cursor.blinking;
+            let blink = saved.blinking;
             let style = match saved.shape {
                 CursorShape::Bar => {
                     if blink {
@@ -110,5 +112,36 @@ impl Vt {
             .enumerate()
             .filter(|(index, color)| sampled[*index] == *color)
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_appearance_preserves_steady_and_blinking_cursor_modes_across_decstr() {
+        for (csi, expected_shape, expected_blinking) in [
+            (1, CursorShape::Block, true),
+            (2, CursorShape::Block, false),
+            (3, CursorShape::Underline, true),
+            (4, CursorShape::Underline, false),
+            (5, CursorShape::Bar, true),
+            (6, CursorShape::Bar, false),
+        ] {
+            let mut vt = Vt::new(80, 24, 0);
+            vt.feed(format!("\x1b[{csi} q").as_bytes());
+            let saved = vt.capture_appearance().unwrap();
+            assert_eq!(saved.shape, expected_shape);
+            assert_eq!(saved.blinking, expected_blinking);
+
+            // DECSTR resets cursor style back to blinking block.
+            vt.feed(b"\x1b[!p");
+            vt.restore_appearance(&saved).unwrap();
+            let after = vt.frame(0).unwrap().cursor;
+            assert_eq!(after.shape, expected_shape, "CSI {csi} q shape");
+            assert_eq!(after.blinking, expected_blinking, "CSI {csi} q blinking");
+            assert!(after.shape_overridden, "CSI {csi} q overridden");
+        }
     }
 }
