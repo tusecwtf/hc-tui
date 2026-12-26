@@ -280,6 +280,7 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
         let Some(pane) = app.displayed_pane_mut(&info.id) else {
             continue;
         };
+        let sync_holding = pane.vt_ref().is_none_or(|vt| vt.mode(2026) == Ok(true));
         let (wish, cells_read, used_cache) =
             draw_terminal_region(pane, content, buf, now, suppressed, hit.origin);
         probe.cells_painted.fetch_add(cells_read, Ordering::Relaxed);
@@ -387,7 +388,15 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
             }
         }
         if info.is_focused {
-            cursor = wish;
+            cursor = apply_cjk_ime_cursor(
+                app,
+                &info.id,
+                sync_holding,
+                content,
+                scroll,
+                suppressed,
+                wish,
+            );
         }
         if !info.id.is_empty() {
             app.hit_map.panes.push(hit);
@@ -488,6 +497,262 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
 /// reference `UNDERLINE_STYLE_MASK`/`SHIFT` in protocol/wire.rs.
 const UNDERLINE_STYLE_SHIFT: u16 = 12;
 
+// Derived from herdr src/ui/tab_surface.rs (Apache-2.0).
+fn focused_pane_agent(app: &App, pane_id: &str) -> Option<crate::config::agent::Agent> {
+    app.agent_record_of(pane_id)
+        .and_then(|agent| agent.agent.as_deref())
+        .and_then(crate::config::agent::parse_agent_label)
+        .or_else(|| {
+            let term = app.view.inventory.get(pane_id)?;
+            crate::project::effective_status(term)
+                .map(|status| status.app.as_str())
+                .and_then(crate::config::agent::parse_agent_label)
+                .or_else(|| {
+                    term.foreground
+                        .as_ref()
+                        .map(|fg| fg.name.as_str())
+                        .and_then(crate::config::agent::parse_agent_label)
+                })
+        })
+}
+
+// Derived from herdr src/ui/tab_surface.rs (Apache-2.0).
+fn cjk_ime_reveal_applies(app: &App, pane_id: &str) -> bool {
+    if !app.shell.reveal_hidden_cursor_for_cjk_ime {
+        return false;
+    }
+    if !app.shell.cjk_ime_agent_filter_configured {
+        return true;
+    }
+    focused_pane_agent(app, pane_id).is_some_and(|agent| app.shell.cjk_ime_agents.contains(&agent))
+}
+
+// Derived from herdr src/ui/tab_surface.rs (Apache-2.0).
+fn apply_cjk_ime_cursor(
+    app: &App,
+    pane_id: &str,
+    sync_holding: bool,
+    content: Rect,
+    scroll: Option<crate::chrome::scroll::ScrollMetrics>,
+    suppressed: bool,
+    mut wish: CursorWish,
+) -> CursorWish {
+    let scrolled_back = scroll.is_some_and(|metrics| metrics.offset_from_bottom > 0);
+    if scrolled_back {
+        wish.pos = None;
+        return wish;
+    }
+    if suppressed || content.is_empty() || sync_holding || !cjk_ime_reveal_applies(app, pane_id) {
+        return wish;
+    }
+    let fits = |&(x, y): &(u16, u16)| x < content.width && y < content.height;
+    let pos = wish
+        .pos
+        .filter(fits)
+        .or(wish.anchor.filter(fits))
+        .unwrap_or((0, 0));
+    let (shape, blinking) = app.shell.cjk_ime_cursor_shape;
+    CursorWish {
+        pos: Some(pos),
+        anchor: Some(pos),
+        shape,
+        blinking,
+    }
+}
+
 #[path = "draw_style.rs"]
 mod draw_style;
 use draw_style::*;
+
+#[cfg(test)]
+mod cjk_ime_tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn render_pane_with(
+        toml_src: &str,
+        vt_bytes: &[u8],
+        app_label: Option<&str>,
+        scrolled_up: bool,
+    ) -> crate::ansi::HostCursor {
+        let dir = crate::test_support::TestDir::new("hctui-cjk-ime");
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, toml_src).unwrap();
+        let loaded = crate::config::load(&cfg);
+        let mut app = crate::app::tests::app();
+        app.shell = crate::chrome::ClientShellConfig::from_config(&loaded.config, None, None, cfg);
+        app.shell.draw_host_cursor = false;
+        let mut term_rec = crate::sidebar::fixture::term("t1");
+        term_rec.pid = Some(1);
+        term_rec.created_ms = 1;
+        term_rec
+            .labels
+            .insert("herdr.space".into(), "space-a".into());
+        term_rec.labels.insert("herdr.tab".into(), "tab-a".into());
+        if let Some(label) = app_label {
+            term_rec.status = Some(hc_proto::terminal::Status {
+                state: "working".into(),
+                app: label.into(),
+                ..Default::default()
+            });
+        }
+        let mut view = hc_proto::watch::View {
+            link: hc_proto::watch::Link::Online,
+            rpc: hc_proto::watch::Link::Online,
+            core: Some(hc_proto::hello::CoreInfo {
+                id: "id-host-a".into(),
+                name: "host-a".into(),
+                hostname: None,
+            }),
+            machines: Some(vec![]),
+            ..Default::default()
+        };
+        view.inventory_mut().replace(1, vec![term_rec]);
+        app.view = view;
+        app.focused = Some("t1".into());
+        app.refresh_projection();
+        let mut vt = hc_vt::Vt::new(53, 23, 100_000);
+        vt.feed(vt_bytes);
+        if scrolled_up {
+            vt.scroll_to_row(0);
+        }
+        let mut pane = app.new_pane();
+        pane.install_test_vt(vt);
+        app.observers.insert("t1".into(), pane);
+        app.sched.mark_dirty(Instant::now());
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        app.maybe_draw(&mut term, Instant::now()).unwrap();
+        app.resolve_host_cursor()
+    }
+
+    #[tokio::test]
+    async fn hidden_cursor_stays_hidden_by_default() {
+        let cursor = render_pane_with("", b"hi\x1b[?25l", None, false);
+        assert!(!cursor.visible);
+    }
+
+    #[tokio::test]
+    async fn enabled_with_empty_agents_reveals_hidden_cursor_in_configured_shape() {
+        let cursor = render_pane_with(
+            "[experimental]\nreveal_hidden_cursor_for_cjk_ime = true\ncjk_ime_cursor_shape = \"steady_bar\"\n",
+            b"hi\x1b[?25l",
+            None,
+            false,
+        );
+        assert!(cursor.visible);
+        assert_eq!(cursor.shape, 6);
+        let blinking = render_pane_with(
+            "[experimental]\nreveal_hidden_cursor_for_cjk_ime = true\ncjk_ime_cursor_shape = \"block\"\n",
+            b"hi\x1b[?25l",
+            None,
+            false,
+        );
+        assert!(blinking.visible);
+        assert_eq!(blinking.shape, 1);
+    }
+
+    #[tokio::test]
+    async fn agent_allowlist_filters_non_matching_agents_and_unknown_only_lists() {
+        let cfg = "[experimental]\nreveal_hidden_cursor_for_cjk_ime = true\ncjk_ime_agents = [\"claude\"]\ncjk_ime_cursor_shape = \"steady_underline\"\n";
+        let matching = render_pane_with(cfg, b"hi\x1b[?25l", Some("claude"), false);
+        assert!(matching.visible);
+        assert_eq!(matching.shape, 4);
+
+        let non_matching = render_pane_with(cfg, b"hi\x1b[?25l", Some("codex"), false);
+        assert!(!non_matching.visible);
+
+        let unknown = render_pane_with(
+            "[experimental]\nreveal_hidden_cursor_for_cjk_ime = true\ncjk_ime_agents = [\"nonexistent\"]\n",
+            b"hi\x1b[?25l",
+            Some("claude"),
+            false,
+        );
+        assert!(!unknown.visible);
+    }
+
+    #[tokio::test]
+    async fn scrolled_back_pane_suppresses_cjk_ime_cursor_reveal() {
+        let mut bytes = Vec::new();
+        for i in 0..40 {
+            bytes.extend_from_slice(format!("line {i}\r\n").as_bytes());
+        }
+        bytes.extend_from_slice(b"\x1b[?25l");
+        let cursor = render_pane_with(
+            "[experimental]\nreveal_hidden_cursor_for_cjk_ime = true\n",
+            &bytes,
+            None,
+            true,
+        );
+        assert!(!cursor.visible);
+    }
+
+    #[tokio::test]
+    async fn reload_toggles_cjk_ime_reveal_live_on_cached_frame() {
+        let dir = crate::test_support::TestDir::new("hctui-cjk-ime-reload-live");
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, "").unwrap();
+        let mut app = crate::app::tests::app();
+        app.shell.local_config_path = cfg.clone();
+        app.shell.draw_host_cursor = false;
+        let mut term_rec = crate::sidebar::fixture::term("t1");
+        term_rec.pid = Some(1);
+        term_rec.created_ms = 1;
+        term_rec
+            .labels
+            .insert("herdr.space".into(), "space-a".into());
+        term_rec.labels.insert("herdr.tab".into(), "tab-a".into());
+        let mut view = hc_proto::watch::View {
+            link: hc_proto::watch::Link::Online,
+            rpc: hc_proto::watch::Link::Online,
+            core: Some(hc_proto::hello::CoreInfo {
+                id: "id-host-a".into(),
+                name: "host-a".into(),
+                hostname: None,
+            }),
+            machines: Some(vec![]),
+            ..Default::default()
+        };
+        view.inventory_mut().replace(1, vec![term_rec]);
+        app.view = view;
+        app.focused = Some("t1".into());
+        app.refresh_projection();
+        let mut vt = hc_vt::Vt::new(53, 23, 100_000);
+        vt.feed(b"hi\x1b[?25l");
+        let mut pane = app.new_pane();
+        pane.install_test_vt(vt);
+        app.observers.insert("t1".into(), pane);
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let t0 = Instant::now();
+
+        app.sched.mark_dirty(t0);
+        app.maybe_draw(&mut term, t0).unwrap();
+        assert!(!app.resolve_host_cursor().visible);
+
+        std::fs::write(
+            &cfg,
+            "[experimental]\nreveal_hidden_cursor_for_cjk_ime = true\ncjk_ime_cursor_shape = \"steady_bar\"\n",
+        )
+        .unwrap();
+        app.reload_config();
+        app.shell.draw_host_cursor = false;
+        let t1 = t0 + std::time::Duration::from_millis(50);
+        app.sched.mark_dirty(t1);
+        app.maybe_draw(&mut term, t1).unwrap();
+        let revealed = app.resolve_host_cursor();
+        assert!(revealed.visible);
+        assert_eq!(revealed.shape, 6);
+
+        std::fs::write(
+            &cfg,
+            "[experimental]\nreveal_hidden_cursor_for_cjk_ime = false\n",
+        )
+        .unwrap();
+        app.reload_config();
+        app.shell.draw_host_cursor = false;
+        let t2 = t1 + std::time::Duration::from_millis(50);
+        app.sched.mark_dirty(t2);
+        app.maybe_draw(&mut term, t2).unwrap();
+        assert!(!app.resolve_host_cursor().visible);
+    }
+}

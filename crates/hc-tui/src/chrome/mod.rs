@@ -185,6 +185,15 @@ pub struct ClientShellConfig {
     /// `[experimental] register_herdr_app_terminals` — opt-in registration of
     /// newly created workspaces and single-terminal tabs in `herdr-app`.
     pub register_herdr_app_terminals: bool,
+    /// `[experimental] reveal_hidden_cursor_for_cjk_ime` — expose the focused
+    /// pane's cursor even when the program requested `?25l`.
+    pub reveal_hidden_cursor_for_cjk_ime: bool,
+    /// Whether `[experimental] cjk_ime_agents` was configured non-empty.
+    pub cjk_ime_agent_filter_configured: bool,
+    /// Deduplicated agent allowlist for `reveal_hidden_cursor_for_cjk_ime`.
+    pub cjk_ime_agents: Vec<crate::config::agent::Agent>,
+    /// DECSCUSR-mapped `(shape, blinking)` for the forced CJK IME cursor.
+    pub cjk_ime_cursor_shape: (hc_vt::CursorShape, bool),
     pub right_click_passthrough_modifiers: Option<hc_vt::Mods>,
     pub redraw_on_focus_gained: bool,
     pub prompt_new_tab_name: bool,
@@ -327,6 +336,10 @@ impl ClientShellConfig {
             prompt_new_workspace_name: ui.prompt_new_workspace_name,
             confirm_close: ui.confirm_close,
             register_herdr_app_terminals: config.experimental.register_herdr_app_terminals,
+            reveal_hidden_cursor_for_cjk_ime: config.experimental.reveal_hidden_cursor_for_cjk_ime,
+            cjk_ime_agent_filter_configured: !config.experimental.cjk_ime_agents.is_empty(),
+            cjk_ime_agents: parse_cjk_ime_agents(&config.experimental.cjk_ime_agents),
+            cjk_ime_cursor_shape: ime_cursor_shape(config.experimental.cjk_ime_cursor_shape),
             worktree_directory: config.worktrees.directory.clone(),
             toast_delivery: ui.toast.delivery,
             toast_delay_seconds: ui.toast.delay_seconds,
@@ -391,6 +404,35 @@ impl ClientShellConfig {
         } else {
             SpaceIdentityMarkStyle::None
         }
+    }
+}
+
+// Derived from herdr src/app/mod.rs (Apache-2.0).
+/// Parse the configured agent name list into a deduplicated set of `Agent`
+/// values. Unknown agent names are silently dropped so a typo cannot disable
+/// other valid entries.
+pub(crate) fn parse_cjk_ime_agents(names: &[String]) -> Vec<crate::config::agent::Agent> {
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        if let Some(agent) = crate::config::agent::parse_agent_label(name)
+            && !out.contains(&agent)
+        {
+            out.push(agent);
+        }
+    }
+    out
+}
+
+// Derived from herdr src/config/model.rs (Apache-2.0).
+/// Map `ImeCursorShape` to `(hc_vt::CursorShape, blinking)` matching DECSCUSR 1-6.
+pub(crate) fn ime_cursor_shape(shape: crate::config::ImeCursorShape) -> (hc_vt::CursorShape, bool) {
+    match shape {
+        crate::config::ImeCursorShape::Block => (hc_vt::CursorShape::Block, true),
+        crate::config::ImeCursorShape::SteadyBlock => (hc_vt::CursorShape::Block, false),
+        crate::config::ImeCursorShape::Underline => (hc_vt::CursorShape::Underline, true),
+        crate::config::ImeCursorShape::SteadyUnderline => (hc_vt::CursorShape::Underline, false),
+        crate::config::ImeCursorShape::Bar => (hc_vt::CursorShape::Bar, true),
+        crate::config::ImeCursorShape::SteadyBar => (hc_vt::CursorShape::Bar, false),
     }
 }
 

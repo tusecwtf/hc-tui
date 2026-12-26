@@ -79,11 +79,24 @@ impl App {
                     loaded.config.kitty_graphics_explicit(),
                 ),
             };
-        next.register_herdr_app_terminals = if invalid("experimental") {
-            previous.register_herdr_app_terminals
+        if invalid("experimental") {
+            next.register_herdr_app_terminals = previous.register_herdr_app_terminals;
+            next.reveal_hidden_cursor_for_cjk_ime = previous.reveal_hidden_cursor_for_cjk_ime;
+            next.cjk_ime_agent_filter_configured = previous.cjk_ime_agent_filter_configured;
+            next.cjk_ime_agents = previous.cjk_ime_agents.clone();
+            next.cjk_ime_cursor_shape = previous.cjk_ime_cursor_shape;
         } else {
-            loaded.config.experimental.register_herdr_app_terminals
-        };
+            next.register_herdr_app_terminals =
+                loaded.config.experimental.register_herdr_app_terminals;
+            next.reveal_hidden_cursor_for_cjk_ime =
+                loaded.config.experimental.reveal_hidden_cursor_for_cjk_ime;
+            next.cjk_ime_agent_filter_configured =
+                !loaded.config.experimental.cjk_ime_agents.is_empty();
+            next.cjk_ime_agents =
+                crate::chrome::parse_cjk_ime_agents(&loaded.config.experimental.cjk_ime_agents);
+            next.cjk_ime_cursor_shape =
+                crate::chrome::ime_cursor_shape(loaded.config.experimental.cjk_ime_cursor_shape);
+        }
         // Reload does not reset startup preferences or a user's current collapse state.
         next.sidebar_start_collapsed = previous.sidebar_start_collapsed;
         next.select_reporting_panes = previous.select_reporting_panes;
@@ -266,5 +279,56 @@ remote_image_paste = "not-a-key"
                 "missing diagnostic on reload for:\n{snippet}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn reload_updates_and_guards_experimental_cjk_ime_and_input_source() {
+        let dir = crate::test_support::TestDir::new("hctui-reload-experimental");
+        let cfg = dir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+[experimental]
+reveal_hidden_cursor_for_cjk_ime = true
+cjk_ime_agents = ["claude", "codex", "unknown-agent", "claude"]
+cjk_ime_cursor_shape = "steady_bar"
+switch_ascii_input_source_in_prefix = true
+"#,
+        )
+        .unwrap();
+        let mut app = crate::app::tests::app();
+        app.shell.local_config_path = cfg.clone();
+        app.reload_config();
+        assert!(app.shell.reveal_hidden_cursor_for_cjk_ime);
+        assert!(app.shell.cjk_ime_agent_filter_configured);
+        assert_eq!(
+            app.shell.cjk_ime_agents,
+            vec![
+                crate::config::agent::Agent::Claude,
+                crate::config::agent::Agent::Codex,
+            ]
+        );
+        assert_eq!(
+            app.shell.cjk_ime_cursor_shape,
+            (hc_vt::CursorShape::Bar, false)
+        );
+
+        std::fs::write(
+            &cfg,
+            r#"
+[experimental]
+reveal_hidden_cursor_for_cjk_ime = "bad"
+switch_ascii_input_source_in_prefix = false
+"#,
+        )
+        .unwrap();
+        app.reload_config();
+        assert!(app.shell.reveal_hidden_cursor_for_cjk_ime);
+        assert!(app.shell.cjk_ime_agent_filter_configured);
+        assert_eq!(
+            app.shell.cjk_ime_cursor_shape,
+            (hc_vt::CursorShape::Bar, false)
+        );
+        assert!(app.shell.startup_config_diagnostic.is_some());
     }
 }
