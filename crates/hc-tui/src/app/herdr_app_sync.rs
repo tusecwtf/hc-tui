@@ -379,10 +379,40 @@ impl App {
                     .map(|t| t.cwd.clone())
                     .unwrap_or_default()
             };
+            let auto_heal_names = if ws.custom_label {
+                Vec::new()
+            } else if let Some(adoption) = own
+                .adoptions
+                .get(&crate::project::layout_key(machine, &ws.workspace_id))
+                .or_else(|| {
+                    own.adoptions
+                        .values()
+                        .find(|a| a.machine.as_deref() == machine && a.space == raw_space)
+                })
+                .filter(|a| !a.custom_label)
+            {
+                let mut names = Vec::new();
+                if !adoption.name.is_empty() {
+                    names.push(adoption.name.clone());
+                }
+                if let Some(base) = folder
+                    .trim_end_matches(['/', '\\'])
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|seg| !seg.is_empty())
+                    && !names.iter().any(|n| n == base)
+                {
+                    names.push(base.to_owned());
+                }
+                names
+            } else {
+                Vec::new()
+            };
             spaces.push(DesiredSpace {
                 raw_space,
                 initial_name: ws.label.clone(),
                 custom_name: ws.custom_label.then(|| ws.label.clone()),
+                auto_heal_names,
                 folder,
                 tabs: desired_tabs,
             });

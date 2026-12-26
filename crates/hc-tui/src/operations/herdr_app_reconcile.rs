@@ -108,8 +108,18 @@ pub struct DesiredSpace {
     pub raw_space: String,
     pub initial_name: String,
     pub custom_name: Option<String>,
+    /// Legacy automatically populated names eligible to self-heal back to `""`
+    /// when `custom_name` is `None` and the space is auto-adopted.
+    pub auto_heal_names: Vec<String>,
     pub folder: String,
     pub tabs: Vec<DesiredTab>,
+}
+
+fn folder_basename(path: &str) -> Option<&str> {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|seg| !seg.is_empty())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -258,12 +268,30 @@ pub(crate) fn reconcile_document(
             .position(|s| s.get("id").and_then(Value::as_str) == Some(&d_space.raw_space));
         let space_idx = match space_idx {
             Some(idx) => {
-                if let Some(custom_name) = &d_space.custom_name
-                    && spaces[idx].get("name").and_then(Value::as_str) != Some(custom_name.as_str())
-                    && let Some(obj) = spaces[idx].as_object_mut()
-                {
-                    obj.insert("name".into(), Value::String(custom_name.clone()));
-                    changed = true;
+                if let Some(custom_name) = &d_space.custom_name {
+                    if spaces[idx].get("name").and_then(Value::as_str) != Some(custom_name.as_str())
+                        && let Some(obj) = spaces[idx].as_object_mut()
+                    {
+                        obj.insert("name".into(), Value::String(custom_name.clone()));
+                        changed = true;
+                    }
+                } else if !d_space.auto_heal_names.is_empty() {
+                    let existing = spaces[idx]
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let recorded_folder_base = spaces[idx]
+                        .get("folder")
+                        .and_then(Value::as_str)
+                        .and_then(folder_basename);
+                    if !existing.is_empty()
+                        && (d_space.auto_heal_names.iter().any(|n| n == existing)
+                            || recorded_folder_base == Some(existing))
+                        && let Some(obj) = spaces[idx].as_object_mut()
+                    {
+                        obj.insert("name".into(), Value::String(String::new()));
+                        changed = true;
+                    }
                 }
                 idx
             }

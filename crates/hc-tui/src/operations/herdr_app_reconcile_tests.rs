@@ -17,6 +17,7 @@ fn reconcile_bootstraps_preexisting_spaces_splits_and_custom_names() {
                 raw_space: "sp1".into(),
                 initial_name: "acme-shop".into(),
                 custom_name: None,
+                auto_heal_names: Vec::new(),
                 folder: "/home/user/acme-shop".into(),
                 tabs: vec![DesiredTab {
                     raw_tab: "tb1".into(),
@@ -29,6 +30,7 @@ fn reconcile_bootstraps_preexisting_spaces_splits_and_custom_names() {
                 raw_space: "sp2".into(),
                 initial_name: "ops".into(),
                 custom_name: Some("Prod Ops".into()),
+                auto_heal_names: Vec::new(),
                 folder: "/home/user/ops".into(),
                 tabs: vec![DesiredTab {
                     raw_tab: "tb2".into(),
@@ -122,6 +124,7 @@ fn reconcile_appends_splits_updates_renames_and_prunes_closed_preserving_mods() 
                 raw_space: "sp1".into(),
                 initial_name: "acme-shop".into(),
                 custom_name: Some("Renamed Space".into()),
+                auto_heal_names: Vec::new(),
                 folder: "/home/user/acme-shop".into(),
                 tabs: vec![DesiredTab {
                     raw_tab: "tb1".into(),
@@ -134,6 +137,7 @@ fn reconcile_appends_splits_updates_renames_and_prunes_closed_preserving_mods() 
                 raw_space: "sp-legacy".into(),
                 initial_name: "legacy".into(),
                 custom_name: None,
+                auto_heal_names: Vec::new(),
                 folder: "/home/user/legacy".into(),
                 tabs: vec![DesiredTab {
                     raw_tab: "tb-legacy".into(),
@@ -231,6 +235,7 @@ async fn sync_on_core_retries_cas_conflict_and_converges() {
             raw_space: "sp1".into(),
             initial_name: "remote-work".into(),
             custom_name: None,
+            auto_heal_names: Vec::new(),
             folder: "/home/user/remote-work".into(),
             tabs: vec![DesiredTab {
                 raw_tab: "tb1".into(),
@@ -265,6 +270,7 @@ fn reconcile_preserves_nested_col_and_row_split_weights() {
             raw_space: "sp1".into(),
             initial_name: "work".into(),
             custom_name: None,
+            auto_heal_names: Vec::new(),
             folder: "/home/user/work".into(),
             tabs: vec![DesiredTab {
                 raw_tab: "tb1".into(),
@@ -307,6 +313,7 @@ async fn sync_on_core_skips_initial_doc_get_when_cached() {
             raw_space: "sp1".into(),
             initial_name: "work".into(),
             custom_name: None,
+            auto_heal_names: Vec::new(),
             folder: "/home/user/work".into(),
             tabs: vec![DesiredTab {
                 raw_tab: "tb1".into(),
@@ -320,4 +327,96 @@ async fn sync_on_core_skips_initial_doc_get_when_cached() {
         .await
         .unwrap();
     server.await.unwrap();
+}
+
+#[test]
+fn reconcile_self_heals_legacy_auto_adopted_names_without_touching_manual_renames() {
+    let doc = json!({
+        "spaces": [
+            {
+                "id": "sp-auto",
+                "name": "acme-shop",
+                "folder": "/home/user/acme-shop",
+                "tabs": [{
+                    "id": "tb1",
+                    "name": "",
+                    "root": { "type": "block", "content": { "terminal": "t1" } }
+                }]
+            },
+            {
+                "id": "sp-manual",
+                "name": "Client Portal",
+                "folder": "/home/user/acme-shop",
+                "tabs": [{
+                    "id": "tb2",
+                    "name": "",
+                    "root": { "type": "block", "content": { "terminal": "t2" } }
+                }]
+            },
+            {
+                "id": "sp-unadopted",
+                "name": "ops",
+                "folder": "/home/user/ops",
+                "tabs": [{
+                    "id": "tb3",
+                    "name": "",
+                    "root": { "type": "block", "content": { "terminal": "t3" } }
+                }]
+            }
+        ]
+    });
+    let plan = SyncPlan {
+        machine: None,
+        live_local_terminals: BTreeSet::from(["t1".into(), "t2".into(), "t3".into()]),
+        spaces: vec![
+            DesiredSpace {
+                raw_space: "sp-auto".into(),
+                initial_name: "beta".into(),
+                custom_name: None,
+                auto_heal_names: vec!["acme-shop".into(), "beta".into()],
+                folder: "/home/user/beta".into(),
+                tabs: vec![DesiredTab {
+                    raw_tab: "tb1".into(),
+                    custom_name: None,
+                    local_terminals: vec!["t1".into()],
+                    layout: None,
+                }],
+            },
+            DesiredSpace {
+                raw_space: "sp-manual".into(),
+                initial_name: "beta".into(),
+                custom_name: None,
+                auto_heal_names: vec!["acme-shop".into(), "beta".into()],
+                folder: "/home/user/beta".into(),
+                tabs: vec![DesiredTab {
+                    raw_tab: "tb2".into(),
+                    custom_name: None,
+                    local_terminals: vec!["t2".into()],
+                    layout: None,
+                }],
+            },
+            DesiredSpace {
+                raw_space: "sp-unadopted".into(),
+                initial_name: "ops".into(),
+                custom_name: None,
+                auto_heal_names: Vec::new(),
+                folder: "/home/user/ops".into(),
+                tabs: vec![DesiredTab {
+                    raw_tab: "tb3".into(),
+                    custom_name: None,
+                    local_terminals: vec!["t3".into()],
+                    layout: None,
+                }],
+            },
+        ],
+    };
+
+    let patched = reconcile_document(&doc, 2, &plan)
+        .unwrap()
+        .expect("legacy auto-adopted name should self-heal");
+    assert_eq!(patched["spaces"][0]["name"], "");
+    assert_eq!(patched["spaces"][1]["name"], "Client Portal");
+    assert_eq!(patched["spaces"][2]["name"], "ops");
+    // Second pass is idempotent.
+    assert!(reconcile_document(&patched, 3, &plan).unwrap().is_none());
 }
