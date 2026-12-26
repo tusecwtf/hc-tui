@@ -710,7 +710,7 @@ async fn remote_structural_actions_route_to_owner_core_preserving_owner_focus() 
         assert_eq!(w4["params"]["on"], "host-a");
         let d4 = Document::decode(w4["params"]["value"].clone()).unwrap();
         assert_eq!(d4.closed.get("t1"), Some(&5));
-        assert_eq!(d4.focus.as_deref(), Some("t2"));
+        assert_eq!(d4.focus, None);
         assert!(d4.tabs.contains_key(&owner_tab));
         assert!(!d4.tabs.contains_key(&viewer_tab_server));
         core.reply(&w4["id"], json!({"version": 14})).await;
@@ -801,6 +801,7 @@ async fn remote_structural_actions_route_to_owner_core_preserving_owner_focus() 
         .unwrap()
         .unwrap_written();
     assert_eq!(res4.machine.as_deref(), Some("host-a"));
+    assert_eq!(res4.local_effect.close_next.as_deref(), Some("host-a/t2"));
 
     server.await.unwrap();
 }

@@ -381,18 +381,17 @@ pub struct Written {
 }
 
 pub struct Store {
-    send: mpsc::Sender<Request>,
+    interactive: mpsc::Sender<Request>,
+    worktree: mpsc::Sender<Request>,
+    upload: mpsc::Sender<Request>,
     pub results: mpsc::Receiver<Result<Outcome, String>>,
-    task: JoinHandle<()>,
+    tasks: [JoinHandle<()>; 3],
 }
 
 /// The per-action deadline: `PutImage` pushes up to ~11 MB of base64
 /// through the link, so it borrows the protocol call-timeout scale
 /// (hc-proto's `CALL_TIMEOUT` = 120 s) instead of the interactive
 /// default. `WorktreeAdd` checks out a whole tree on the machine.
-/// ceiling: the store runs one action at a time, so a slow checkout
-/// queues other actions behind it; the upgrade path is a dedicated
-/// worktree lane like the branch probe's.
 fn action_deadline(action: &Action) -> std::time::Duration {
     match action {
         Action::Create(creation) if creation.register_herdr_app => {
@@ -407,46 +406,75 @@ fn action_deadline(action: &Action) -> std::time::Duration {
     }
 }
 
+fn spawn_lane(
+    open: OpenRpc,
+    mut receive: mpsc::Receiver<Request>,
+    result: mpsc::Sender<Result<Outcome, String>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut client = None;
+        while let Some(request) = receive.recv().await {
+            let work = tokio::time::timeout(
+                action_deadline(&request.action),
+                rpc::run(&open, &mut client, request),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err("Action timed out; its outcome may be unknown. It was not replayed.".into())
+            });
+            if work.is_err() {
+                client = None;
+            }
+            if result.send(work).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
 impl Store {
     pub fn new(open: OpenRpc) -> Self {
-        let (send, mut receive) = mpsc::channel::<Request>(16);
-        let (result, results) = mpsc::channel(16);
-        let task = tokio::spawn(async move {
-            let mut client = None;
-            while let Some(request) = receive.recv().await {
-                let work = tokio::time::timeout(
-                    action_deadline(&request.action),
-                    rpc::run(&open, &mut client, request),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err("Action timed out; its outcome may be unknown. It was not replayed.".into())
-                });
-                if work.is_err() {
-                    client = None;
-                }
-                if result.send(work).await.is_err() {
-                    break;
-                }
-            }
-        });
+        let (interactive, interactive_rx) = mpsc::channel::<Request>(16);
+        let (worktree, worktree_rx) = mpsc::channel::<Request>(8);
+        let (upload, upload_rx) = mpsc::channel::<Request>(8);
+        let (result, results) = mpsc::channel(32);
+        // Dedicated lanes keep slow `Worktree*` and `PutImage` operations from
+        // head-of-line blocking interactive layout/focus/close actions while
+        // preserving FIFO order within each lane (callers already await
+        // `WorktreeRecheck` -> `Close` -> `WorktreeRemove` sequentially).
+        let tasks = [
+            spawn_lane(open.clone(), interactive_rx, result.clone()),
+            spawn_lane(open.clone(), worktree_rx, result.clone()),
+            spawn_lane(open, upload_rx, result),
+        ];
         Self {
-            send,
+            interactive,
+            worktree,
+            upload,
             results,
-            task,
+            tasks,
         }
     }
 
     pub fn submit(&self, request: Request) -> Result<(), String> {
-        self.send
-            .try_send(request)
+        let lane = match &request.action {
+            Action::WorktreePrepare { .. }
+            | Action::WorktreeAdd { .. }
+            | Action::WorktreeRecheck { .. }
+            | Action::WorktreeRemove { .. } => &self.worktree,
+            Action::PutImage { .. } => &self.upload,
+            _ => &self.interactive,
+        };
+        lane.try_send(request)
             .map_err(|_| "Actions are busy; try again after the pending action finishes".into())
     }
 }
 
 impl Drop for Store {
     fn drop(&mut self) {
-        self.task.abort();
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 

@@ -483,28 +483,31 @@ pub(super) async fn run(
                     });
                 last = Some(
                     update_on(client, on, |document| {
-                        let prev_active = on.is_some().then(|| document.active.clone());
-                        for (key, tab) in &fallback {
-                            if crate::structure::scope::layout_key_machine(key) != on {
-                                continue;
+                        let apply = |document: &mut Document| {
+                            for (key, tab) in &fallback {
+                                if crate::structure::scope::layout_key_machine(key) != on {
+                                    continue;
+                                }
+                                let (owner_key, owner_tab) = match on {
+                                    Some(m) => (
+                                        crate::structure::scope::to_owner_key(key, m),
+                                        crate::structure::scope::strip_tab_layout(tab, m),
+                                    ),
+                                    None => (key.clone(), tab.clone()),
+                                };
+                                document.tabs.entry(owner_key).or_insert(owner_tab);
                             }
-                            let (owner_key, owner_tab) = match on {
-                                Some(m) => (
-                                    crate::structure::scope::to_owner_key(key, m),
-                                    crate::structure::scope::strip_tab_layout(tab, m),
-                                ),
-                                None => (key.clone(), tab.clone()),
-                            };
-                            document.tabs.entry(owner_key).or_insert(owner_tab);
+                            edit::hide(document, local_term, created_ms);
+                            if document.focus.is_none() {
+                                document.focus = next_for_owner.clone();
+                            }
+                            Ok(())
+                        };
+                        if on.is_some() {
+                            apply_remote_preserving_focus(document, apply)
+                        } else {
+                            apply(document)
                         }
-                        edit::hide(document, local_term, created_ms);
-                        if document.focus.is_none() {
-                            document.focus = next_for_owner.clone();
-                        }
-                        if let Some(prev_active) = prev_active {
-                            document.active = prev_active;
-                        }
-                        Ok(())
                     })
                     .await?,
                 );
@@ -615,4 +618,33 @@ fn validate_creation(
         _ => return Err("Invalid creation placement".into()),
     }
     edit.apply(&mut probe)
+}
+
+#[cfg(test)]
+mod remote_close_tests {
+    use super::*;
+
+    #[test]
+    fn apply_remote_preserving_focus_keeps_focus_and_active() {
+        let mut doc = Document {
+            focus: Some("t9".into()),
+            ..Document::default()
+        };
+        doc.active.insert("0:/s1".into(), "0:/s1/tab:1".into());
+        apply_remote_preserving_focus(&mut doc, |doc| {
+            edit::hide(doc, "t9", 5);
+            if doc.focus.is_none() {
+                doc.focus = Some("t2".into());
+            }
+            doc.active.insert("0:/s1".into(), "0:/s1/tab:2".into());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(doc.focus.as_deref(), Some("t9"));
+        assert_eq!(
+            doc.active.get("0:/s1").map(String::as_str),
+            Some("0:/s1/tab:1")
+        );
+        assert_eq!(doc.closed.get("t9"), Some(&5));
+    }
 }
