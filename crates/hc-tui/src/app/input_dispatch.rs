@@ -344,19 +344,32 @@ impl App {
 
 // Derived from herdr src/client/terminal_setup.rs (Apache-2.0).
 #[cfg(not(windows))]
-fn host_modify_other_keys_mode() -> Option<&'static str> {
-    if std::env::var_os("TMUX").is_some() {
+fn host_modify_other_keys_mode_with(
+    has_env: impl Fn(&str) -> bool,
+    term_program: Option<&str>,
+) -> Option<&'static str> {
+    if has_env("TMUX") {
         return Some("\x1b[>4;2m");
     }
-    if std::env::var_os("WEZTERM_PANE").is_some()
-        || std::env::var_os("ALACRITTY_WINDOW_ID").is_some()
-        || std::env::var("TERM_PROGRAM")
+    if has_env("WEZTERM_PANE")
+        || term_program
             .map(|p| p.eq_ignore_ascii_case("wezterm"))
             .unwrap_or(false)
     {
         return Some("\x1b[>4;1m");
     }
     None
+}
+
+#[cfg(not(windows))]
+fn host_modify_other_keys_mode() -> Option<&'static str> {
+    // ALACRITTY_WINDOW_ID is Windows-only for modifyOtherKeys; Unix Alacritty
+    // must not receive >4;1m (matching herdr 0.9.5 and term.rs).
+    let term_program = std::env::var("TERM_PROGRAM").ok();
+    host_modify_other_keys_mode_with(
+        |key| std::env::var_os(key).is_some(),
+        term_program.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -431,5 +444,28 @@ mod tests {
             joined.windows(10).any(|w| w == b"\x1b[<u\x1b[>31u"),
             "{joined:?}"
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn host_modify_other_keys_skips_unix_alacritty() {
+        assert_eq!(
+            host_modify_other_keys_mode_with(|k| k == "TMUX", None),
+            Some("\x1b[>4;2m")
+        );
+        assert_eq!(
+            host_modify_other_keys_mode_with(|k| k == "WEZTERM_PANE", None),
+            Some("\x1b[>4;1m")
+        );
+        assert_eq!(
+            host_modify_other_keys_mode_with(|_| false, Some("WezTerm")),
+            Some("\x1b[>4;1m")
+        );
+        // Unix Alacritty (ALACRITTY_WINDOW_ID / TERM_PROGRAM=Alacritty) must not receive modifyOtherKeys.
+        assert_eq!(
+            host_modify_other_keys_mode_with(|k| k == "ALACRITTY_WINDOW_ID", Some("Alacritty")),
+            None
+        );
+        assert_eq!(host_modify_other_keys_mode_with(|_| false, None), None);
     }
 }
