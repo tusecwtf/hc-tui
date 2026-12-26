@@ -242,6 +242,7 @@ pub struct App {
     next_tab_status: Option<Instant>,
     last_window_title: Option<String>,
     take_control_hit: ratatui::layout::Rect,
+    size_badge_rect: ratatui::layout::Rect,
     watcher: Watcher,
     pane: pane::Pane,
     pane_rx: mpsc::Receiver<PaneEv>,

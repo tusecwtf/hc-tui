@@ -307,6 +307,7 @@ impl Pane {
                     self.initial = initial;
                     self.render_cache = None;
                     self.tracked_anchor = None;
+                    self.horizontal_pan = None;
                     self.vt = Some(vt);
                     self.vt_current = true;
                     if let Some(

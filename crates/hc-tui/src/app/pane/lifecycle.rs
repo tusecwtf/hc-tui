@@ -383,12 +383,14 @@ impl Pane {
     /// The semantic key travels whole so generated text/shifted
     /// alternates encode against the live post-paint modes.
     pub fn key(&mut self, key: &crate::app::input::TerminalKey) -> bool {
+        self.reset_horizontal_pan();
         self.reset_scroll();
         self.push_pending(Pending::Key(key.clone()))
     }
 
     /// Pasted text: encoded against the terminal's paste mode.
     pub fn paste(&mut self, text: &[u8]) {
+        self.reset_horizontal_pan();
         self.reset_scroll();
         self.push_pending(Pending::Paste(text.to_vec()));
     }

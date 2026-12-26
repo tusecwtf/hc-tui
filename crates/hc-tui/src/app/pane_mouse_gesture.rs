@@ -10,6 +10,15 @@ use crate::chrome::render::PaneHit;
 use hc_vt::Mods;
 use ratatui::layout::Position;
 
+const HORIZONTAL_PAN_COLS: isize = 6;
+
+fn is_alt_scroll(mouse: MouseInput) -> bool {
+    mouse.mods.contains(Mods::ALT)
+        && !mouse
+            .mods
+            .intersects(Mods::CTRL.union(Mods::SHIFT).union(Mods::SUPER))
+}
+
 pub(super) struct Gesture {
     hit: PaneHit,
     generation: u64,
@@ -333,6 +342,13 @@ impl App {
                     .displayed_pane(&hit.pane_id)
                     .and_then(|p| p.vt_ref())
                     .is_some_and(|vt| matches!(vt.alt_screen(), Ok(false)));
+                let horizontal_delta = match mouse.kind {
+                    MouseEventKind::ScrollLeft => -HORIZONTAL_PAN_COLS,
+                    MouseEventKind::ScrollRight => HORIZONTAL_PAN_COLS,
+                    MouseEventKind::ScrollUp if is_alt_scroll(mouse) => -HORIZONTAL_PAN_COLS,
+                    MouseEventKind::ScrollDown if is_alt_scroll(mouse) => HORIZONTAL_PAN_COLS,
+                    _ => 0,
+                };
                 // Shift+wheel forces local scrollback on the primary screen,
                 // matching Shift+drag selection when a program leaves mouse
                 // tracking enabled outside the alternate screen.
@@ -356,6 +372,14 @@ impl App {
                     }
                 } else if reporting {
                     changed |= self.send_pane_mouse(&hit, mouse);
+                } else if horizontal_delta != 0
+                    && self
+                        .displayed_pane(&hit.pane_id)
+                        .is_some_and(|p| p.can_pan_horizontal(hit.inner_rect.width))
+                {
+                    if let Some(pane) = self.displayed_pane_mut(&hit.pane_id) {
+                        changed |= pane.pan_horizontal_by(horizontal_delta, hit.inner_rect.width);
+                    }
                 } else if self
                     .displayed_pane(&hit.pane_id)
                     .and_then(|p| p.vt_ref())

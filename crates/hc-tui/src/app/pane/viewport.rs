@@ -72,6 +72,11 @@ impl Pane {
         if width == 0 || columns <= width {
             return 0;
         }
+        if copy_column.is_none()
+            && let Some(pan) = self.horizontal_pan
+        {
+            return pan.min(columns - width);
+        }
         let cursor = match copy_column {
             Some(col) => col,
             None if self.tracked_anchor.is_some()
@@ -103,6 +108,51 @@ impl Pane {
         }
     }
 
+    pub(crate) fn program_grid(&self) -> Option<(u16, u16)> {
+        self.vt_ref()?.size().ok()
+    }
+
+    pub(crate) fn horizontal_pan_offset(&self) -> Option<u16> {
+        self.horizontal_pan
+    }
+
+    pub(crate) fn can_pan_horizontal(&self, width: u16) -> bool {
+        width > 0 && self.program_grid().is_some_and(|(cols, _)| cols > width)
+    }
+
+    pub(crate) fn reset_horizontal_pan(&mut self) -> bool {
+        if self.horizontal_pan.take().is_some() {
+            if let Some(cache) = self.render_cache.as_mut() {
+                cache.invalidated = true;
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn pan_horizontal_by(&mut self, delta: isize, width: u16) -> bool {
+        if delta == 0 || width == 0 {
+            return false;
+        }
+        let Some((columns, _)) = self.program_grid() else {
+            return false;
+        };
+        if columns <= width {
+            return false;
+        }
+        let max_pan = columns - width;
+        let current = self.first_column(width, None);
+        let next = (current as isize + delta).clamp(0, max_pan as isize) as u16;
+        if next == current && self.horizontal_pan == Some(next) {
+            return false;
+        }
+        self.horizontal_pan = Some(next);
+        if let Some(cache) = self.render_cache.as_mut() {
+            cache.invalidated = true;
+        }
+        true
+    }
+
     pub(crate) fn is_at_live_tail(&self) -> bool {
         self.has_fresh_paint()
             && self.tracked_anchor.is_none()
@@ -117,11 +167,12 @@ impl Pane {
     pub(crate) fn follow_live_tail(&mut self) -> bool {
         let height = self.allocated.1;
         let before = self.viewport(height).scroll;
+        let pan_changed = self.reset_horizontal_pan();
         self.mark_viewport_tail();
         if let Some(vt) = self.vt.as_mut() {
             vt.scroll_to_bottom();
         }
-        self.viewport(height).scroll != before
+        pan_changed || self.viewport(height).scroll != before
     }
 
     pub(crate) fn scroll_view_by(&mut self, delta: isize, height: u16) -> bool {

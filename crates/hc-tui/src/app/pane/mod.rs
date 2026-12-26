@@ -180,6 +180,8 @@ pub struct Pane {
     pub(crate) pending_clipboard: Vec<Vec<u8>>,
     /// Off-tab pacing; the watched flag is `off_tab && fresh paint`.
     pacing: pacing::Pacing,
+    /// Explicit local horizontal pan column offset for wide program grids.
+    horizontal_pan: Option<u16>,
     /// True when this pane belongs to a remote `--remote` core session.
     remote_core: bool,
     /// True when an off-tab remote `Standby` pane paused recovery after a
@@ -264,6 +266,7 @@ impl Pane {
             pending_bells: 0,
             pending_clipboard: Vec::new(),
             pacing: pacing::Pacing::default(),
+            horizontal_pan: None,
             remote_core: false,
             lazy_suspended: false,
             scrollback_bytes: crate::config::DEFAULT_SCROLLBACK_LIMIT_BYTES,

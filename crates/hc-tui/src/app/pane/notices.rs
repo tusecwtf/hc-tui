@@ -93,6 +93,7 @@ impl Pane {
     /// An explicit user request bypasses resize coalescing for a previous claim.
     /// Ownership remains only a suspicion until the core reports our grid.
     pub(crate) fn take_control(&mut self) {
+        self.reset_horizontal_pan();
         if let State::Live(live) = &mut self.state {
             if live.spec.role != Role::Active {
                 return;

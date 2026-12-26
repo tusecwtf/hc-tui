@@ -167,6 +167,7 @@ impl App {
             next_tab_status: None,
             last_window_title: None,
             take_control_hit: ratatui::layout::Rect::default(),
+            size_badge_rect: ratatui::layout::Rect::default(),
             watcher,
             pane,
             pane_rx,

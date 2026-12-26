@@ -46,6 +46,7 @@ impl App {
             self.sizing
                 .sync_ownership(&self.pane, &self.observers, &self.size_leases, &self.view);
             self.take_control_hit = Default::default();
+            self.size_badge_rect = Default::default();
             self.release_pane_mouse();
             let old_target = self.pane.target().map(str::to_owned);
             let outgoing = self.pane.generation();

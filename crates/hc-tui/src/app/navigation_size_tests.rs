@@ -264,3 +264,116 @@ async fn a_release_after_a_foreign_resize_targets_the_cropped_cell_or_pixel_with
         assert_no_claiming_or_focus_frames(&mut right, 30).await;
     }
 }
+
+#[tokio::test]
+async fn horizontal_pan_scrolls_wide_grid_without_claiming_and_resets_on_fit_or_typing() {
+    let (mut app, mut term, mut left, mut right) = split().await;
+    term.backend_mut().resize(80, 24);
+    draw_now(&mut app, &mut term);
+    // Wide split: left pane t1 is 100x30 inside a narrow tile.
+    let area = app
+        .hit_map
+        .panes
+        .iter()
+        .find(|p| p.pane_id == "t1")
+        .unwrap()
+        .inner_rect;
+    assert!(area.width < 100);
+    let max_pan = 100 - area.width;
+
+    // ScrollRight pans without claiming PTY size.
+    app.on_input(
+        mouse(MouseEventKind::ScrollRight, area.x + 1, area.y + 1),
+        80,
+    );
+    assert_eq!(app.pane.horizontal_pan_offset(), Some(6.min(max_pan)));
+    assert_no_claiming_or_focus_frames(&mut left, 30).await;
+
+    // Alt+ScrollDown also pans right; Alt+ScrollUp pans back left.
+    let alt_scroll = |kind| {
+        UiEvent::Mouse(MouseInput {
+            kind,
+            col: area.x + 1,
+            row: area.y + 1,
+            mods: Mods::ALT,
+            sgr_position: None,
+        })
+    };
+    app.on_input(alt_scroll(MouseEventKind::ScrollDown), 80);
+    assert_eq!(app.pane.horizontal_pan_offset(), Some(12.min(max_pan)));
+    app.on_input(alt_scroll(MouseEventKind::ScrollUp), 80);
+    assert_eq!(app.pane.horizontal_pan_offset(), Some(6.min(max_pan)));
+    app.on_input(
+        mouse(MouseEventKind::ScrollLeft, area.x + 1, area.y + 1),
+        80,
+    );
+    assert_eq!(app.pane.horizontal_pan_offset(), Some(0));
+    app.on_input(
+        mouse(MouseEventKind::ScrollLeft, area.x + 1, area.y + 1),
+        80,
+    );
+    assert_eq!(app.pane.horizontal_pan_offset(), Some(0));
+
+    // Clamp at right edge.
+    for _ in 0..30 {
+        app.on_input(
+            mouse(MouseEventKind::ScrollRight, area.x + 1, area.y + 1),
+            80,
+        );
+    }
+    assert_eq!(app.pane.horizontal_pan_offset(), Some(max_pan));
+    assert_no_claiming_or_focus_frames(&mut left, 30).await;
+    assert_no_claiming_or_focus_frames(&mut right, 30).await;
+
+    // Typing resets horizontal pan.
+    app.pane.key(&input::TerminalKey::new(KeyInput {
+        key: Key::Char('a'),
+        mods: Mods::NONE,
+        action: Action::Press,
+    }));
+    assert_eq!(app.pane.horizontal_pan_offset(), None);
+
+    // Fit resets horizontal pan on a wide grid as well.
+    let (mut app2, mut term2, _left2, _right2) = split().await;
+    term2.backend_mut().resize(80, 24);
+    draw_now(&mut app2, &mut term2);
+    let area2 = app2
+        .hit_map
+        .panes
+        .iter()
+        .find(|p| p.pane_id == "t1")
+        .unwrap()
+        .inner_rect;
+    app2.on_input(
+        mouse(MouseEventKind::ScrollRight, area2.x + 1, area2.y + 1),
+        80,
+    );
+    assert!(app2.pane.horizontal_pan_offset().is_some());
+    app2.pane.take_control();
+    assert_eq!(app2.pane.horizontal_pan_offset(), None);
+}
+
+#[tokio::test]
+async fn size_badge_appears_beside_fit_on_wide_bar_and_hides_on_narrow_bar() {
+    let (mut app, mut term, _left, _right) = split().await;
+    term.backend_mut().resize(120, 24);
+    draw_now(&mut app, &mut term);
+    let badge_rect = app.size_badge_rect;
+    assert!(!badge_rect.is_empty());
+    let buffer = term.backend().buffer();
+    let badge = (badge_rect.x..badge_rect.right())
+        .map(|x| buffer[(x, badge_rect.y)].symbol())
+        .collect::<String>();
+    assert_eq!(badge.trim(), "100×30");
+    let fit_hit = app.take_control_hit;
+    let action = (fit_hit.x..fit_hit.right())
+        .map(|x| buffer[(x, fit_hit.y)].symbol())
+        .collect::<String>();
+    assert_eq!(action.trim(), "Fit");
+    assert!(!badge_rect.intersects(fit_hit));
+
+    term.backend_mut().resize(40, 24);
+    draw_now(&mut app, &mut term);
+    assert!(app.size_badge_rect.is_empty());
+    assert!(!app.take_control_hit.is_empty());
+}

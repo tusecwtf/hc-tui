@@ -107,6 +107,7 @@ impl Pane {
     /// current and no attach may continue it.
     pub(super) fn wire_lost(&mut self) {
         self.sync_output.clear();
+        self.horizontal_pan = None;
         self.vt_current = false;
         self.await_warm = false;
         self.warm_expect = None;
