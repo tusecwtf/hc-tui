@@ -1098,4 +1098,66 @@ mod tests {
             sanitize_clipboard_paste(&"x".repeat(crate::app::input::MAX_INPUT_BYTES + 1)).is_err()
         );
     }
+
+    #[test]
+    fn ssh_vt_sgr_mouse_and_console_mouse_both_decode_without_vt_input() {
+        use crate::raw_events::{Decoded, events_from_framed_chunks};
+        use crate::raw_input::RawInputByteFramer;
+
+        let mut tr = WindowsTranslator::default();
+        let mut framer = RawInputByteFramer::for_host_input();
+        let mut raw = Vec::new();
+        let seq = "\x1b[<0;10;5M";
+        for (idx, ch) in seq.chars().enumerate() {
+            let rec = WinKeyRecord {
+                key_down: true,
+                repeat_count: 1,
+                vk: if idx == 0 { 0x1B } else { 0 },
+                scan_code: 0,
+                unicode: ch as u16,
+                control_key_state: 0,
+            };
+            let active = !raw.is_empty() || framer.needs_timeout();
+            for item in tr.translate_key(rec, None, active) {
+                match item {
+                    Translated::RawBytes(bytes) => raw.extend_from_slice(&bytes),
+                    other => panic!("expected RawBytes for VT mouse, got {other:?}"),
+                }
+            }
+        }
+        let events = events_from_framed_chunks(framer.push(&raw));
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Decoded::Ui(UiEvent::Mouse(MouseInput {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    col: 9,
+                    row: 4,
+                    ..
+                }))]
+            ),
+            "unexpected decoded VT mouse events: {events:?}"
+        );
+
+        let console_mouse = tr.translate_mouse(
+            WinMouseRecord {
+                x: 9,
+                y: 4,
+                button_state: FROM_LEFT_1ST_BUTTON_PRESSED,
+                control_key_state: 0,
+                event_flags: 0,
+            },
+            (0, 0),
+        );
+        assert_eq!(
+            console_mouse,
+            vec![MouseInput {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 9,
+                row: 4,
+                mods: Mods::NONE,
+                sgr_position: None,
+            }]
+        );
+    }
 }

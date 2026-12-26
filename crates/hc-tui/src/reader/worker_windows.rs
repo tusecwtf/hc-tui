@@ -200,8 +200,7 @@ fn drain_console_records(
     last_sent_mouse: &mut Option<MouseInput>,
     probe: &Arc<Probe>,
 ) -> io::Result<()> {
-    let mouse_enabled = crate::term::windows_mouse_capture_enabled()
-        && !crate::term::windows_uses_vt_mouse_reporting();
+    let mouse_enabled = crate::term::windows_mouse_capture_enabled();
     let mut total = 0usize;
     while total < MAX_DRAIN_PER_WAKE {
         let mut available = 0u32;

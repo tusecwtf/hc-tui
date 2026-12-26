@@ -97,8 +97,32 @@ fn is_ssh_session_for(has_ssh_connection: bool, has_ssh_tty: bool) -> bool {
 }
 
 #[cfg(any(windows, test))]
-fn windows_uses_vt_mouse_reporting_for(is_ssh: bool, vt_input_active: bool) -> bool {
-    is_ssh || vt_input_active
+fn windows_uses_vt_mouse_reporting_for(is_ssh: bool) -> bool {
+    is_ssh
+}
+
+#[cfg(any(windows, test))]
+fn compute_windows_console_input_mode(mode: u32, mouse_capture: bool) -> u32 {
+    const PROCESSED_INPUT: u32 = 0x0001;
+    const LINE_INPUT: u32 = 0x0002;
+    const ECHO_INPUT: u32 = 0x0004;
+    const WINDOW_INPUT: u32 = 0x0008;
+    const MOUSE_INPUT: u32 = 0x0010;
+    const QUICK_EDIT_MODE: u32 = 0x0040;
+    const EXTENDED_FLAGS: u32 = 0x0080;
+    const VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+    // ReadConsoleInputW clears ENABLE_VIRTUAL_TERMINAL_INPUT so Win32 key
+    // records remain faithful; keep ENABLE_MOUSE_INPUT aligned with
+    // mouse_capture so ConPTY/conhost still delivers MOUSE_EVENT records
+    // (including translated SSH SGR mouse input).
+    let mut desired = (mode | EXTENDED_FLAGS | WINDOW_INPUT)
+        & !(VIRTUAL_TERMINAL_INPUT | PROCESSED_INPUT | LINE_INPUT | ECHO_INPUT | QUICK_EDIT_MODE);
+    if mouse_capture {
+        desired |= MOUSE_INPUT;
+    } else {
+        desired &= !MOUSE_INPUT;
+    }
+    desired
 }
 
 #[cfg(any(windows, test))]
@@ -232,7 +256,6 @@ struct WindowsConsoleModes {
     stdin_mode: Option<u32>,
     stdout_mode: Option<u32>,
     original_quick_edit: bool,
-    vt_input_active: bool,
 }
 
 #[cfg(windows)]
@@ -242,20 +265,18 @@ impl WindowsConsoleModes {
     fn capture() -> Option<Self> {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Console::{
-            ENABLE_QUICK_EDIT_MODE, ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetStdHandle,
-            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            ENABLE_QUICK_EDIT_MODE, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
+            STD_OUTPUT_HANDLE,
         };
         let stdin_handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         let stdout_handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
         let mut stdin_mode = None;
         let mut original_quick_edit = false;
-        let mut vt_input_active = false;
         if !stdin_handle.is_null() && stdin_handle != INVALID_HANDLE_VALUE {
             let mut mode = 0u32;
             if unsafe { GetConsoleMode(stdin_handle, &mut mode) } != 0 {
                 stdin_mode = Some(mode);
                 original_quick_edit = (mode & ENABLE_QUICK_EDIT_MODE) != 0;
-                vt_input_active = (mode & ENABLE_VIRTUAL_TERMINAL_INPUT) != 0;
             }
         }
         let mut stdout_mode = None;
@@ -271,7 +292,6 @@ impl WindowsConsoleModes {
             stdin_mode,
             stdout_mode,
             original_quick_edit,
-            vt_input_active,
         })
     }
 
@@ -283,27 +303,26 @@ impl WindowsConsoleModes {
             ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
             SetConsoleMode,
         };
+        debug_assert_eq!(ENABLE_PROCESSED_INPUT, 0x0001);
+        debug_assert_eq!(ENABLE_LINE_INPUT, 0x0002);
+        debug_assert_eq!(ENABLE_ECHO_INPUT, 0x0004);
+        debug_assert_eq!(ENABLE_WINDOW_INPUT, 0x0008);
+        debug_assert_eq!(ENABLE_MOUSE_INPUT, 0x0010);
+        debug_assert_eq!(ENABLE_QUICK_EDIT_MODE, 0x0040);
+        debug_assert_eq!(ENABLE_EXTENDED_FLAGS, 0x0080);
+        debug_assert_eq!(ENABLE_VIRTUAL_TERMINAL_INPUT, 0x0200);
         WINDOWS_ORIGINAL_QUICK_EDIT.store(
             self.original_quick_edit,
             std::sync::atomic::Ordering::Release,
         );
         WINDOWS_VT_MOUSE_REPORTING.store(vt_mouse_reporting, std::sync::atomic::Ordering::Release);
+        WINDOWS_MOUSE_CAPTURE_ENABLED.store(false, std::sync::atomic::Ordering::Release);
         if let Some(mode) = self.stdin_mode
             && !self.stdin_handle.is_null()
             && self.stdin_handle != INVALID_HANDLE_VALUE
         {
-            let mut desired = (mode | ENABLE_EXTENDED_FLAGS | ENABLE_WINDOW_INPUT)
-                & !(ENABLE_VIRTUAL_TERMINAL_INPUT
-                    | ENABLE_PROCESSED_INPUT
-                    | ENABLE_LINE_INPUT
-                    | ENABLE_ECHO_INPUT
-                    | ENABLE_QUICK_EDIT_MODE);
-            if mouse_capture && !vt_mouse_reporting {
-                desired |= ENABLE_MOUSE_INPUT;
-            } else {
-                desired &= !ENABLE_MOUSE_INPUT;
-            }
-            if unsafe { SetConsoleMode(self.stdin_handle, desired) } != 0 && !vt_mouse_reporting {
+            let desired = compute_windows_console_input_mode(mode, mouse_capture);
+            if unsafe { SetConsoleMode(self.stdin_handle, desired) } != 0 {
                 WINDOWS_MOUSE_CAPTURE_ENABLED
                     .store(mouse_capture, std::sync::atomic::Ordering::Release);
             }
@@ -342,8 +361,8 @@ impl WindowsConsoleModes {
 #[cfg(windows)]
 fn is_windows_ssh_session() -> bool {
     is_ssh_session_for(
-        std::env::var_os("SSH_CONNECTION").is_some(),
-        std::env::var_os("SSH_TTY").is_some(),
+        std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty()),
+        std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty()),
     )
 }
 
@@ -362,17 +381,7 @@ fn windows_vt_input_enabled() -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn set_windows_mouse_capture(enabled: bool) -> io::Result<()> {
-    if windows_uses_vt_mouse_reporting() {
-        let mut out = io::stdout();
-        if !enabled {
-            crate::terminal_modes::clear_host_mouse_reporting(&mut out)?;
-        }
-        out.write_all(windows_mouse_reporting_sequence(enabled))?;
-        out.flush()?;
-        WINDOWS_MOUSE_CAPTURE_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
-        return Ok(());
-    }
+fn apply_windows_console_mouse_mode(enabled: bool) -> io::Result<()> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
         GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
@@ -390,6 +399,25 @@ pub(crate) fn set_windows_mouse_capture(enabled: bool) -> io::Result<()> {
     if desired != mode && unsafe { SetConsoleMode(handle, desired) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn set_windows_mouse_capture(enabled: bool) -> io::Result<()> {
+    if windows_uses_vt_mouse_reporting() {
+        // Keep console ENABLE_MOUSE_INPUT aligned when stdin is a ConPTY
+        // handle, because ENABLE_VIRTUAL_TERMINAL_INPUT stays off.
+        let _ = apply_windows_console_mouse_mode(enabled);
+        let mut out = io::stdout();
+        if !enabled {
+            crate::terminal_modes::clear_host_mouse_reporting(&mut out)?;
+        }
+        out.write_all(windows_mouse_reporting_sequence(enabled))?;
+        out.flush()?;
+        WINDOWS_MOUSE_CAPTURE_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+        return Ok(());
+    }
+    apply_windows_console_mouse_mode(enabled)?;
     WINDOWS_MOUSE_CAPTURE_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
     Ok(())
 }
@@ -565,12 +593,7 @@ impl TermGuard {
         #[cfg(windows)]
         let windows_modes = WindowsConsoleModes::capture();
         #[cfg(windows)]
-        let vt_mouse_reporting = windows_uses_vt_mouse_reporting_for(
-            is_windows_ssh_session(),
-            windows_modes
-                .as_ref()
-                .is_some_and(|modes| modes.vt_input_active),
-        );
+        let vt_mouse_reporting = windows_uses_vt_mouse_reporting_for(is_windows_ssh_session());
         let result = (|| {
             enable_raw_mode()?;
             #[cfg(windows)]
@@ -594,9 +617,9 @@ impl TermGuard {
                     crate::terminal_modes::clear_host_mouse_reporting(&mut out)?;
                     if mouse_capture {
                         out.write_all(windows_mouse_reporting_sequence(true))?;
-                        WINDOWS_MOUSE_CAPTURE_ENABLED
-                            .store(true, std::sync::atomic::Ordering::Release);
                     }
+                    WINDOWS_MOUSE_CAPTURE_ENABLED
+                        .store(mouse_capture, std::sync::atomic::Ordering::Release);
                 }
                 keyboard = false;
             }
@@ -968,17 +991,41 @@ mod tests {
     }
 
     #[test]
-    fn windows_vt_mouse_reporting_triggers_on_ssh_or_vt_input() {
-        assert!(windows_uses_vt_mouse_reporting_for(
-            is_ssh_session_for(true, false),
-            false
-        ));
-        assert!(windows_uses_vt_mouse_reporting_for(
-            is_ssh_session_for(false, true),
-            false
-        ));
-        assert!(windows_uses_vt_mouse_reporting_for(false, true));
-        assert!(!windows_uses_vt_mouse_reporting_for(false, false));
+    fn windows_console_input_mode_keeps_mouse_alive_without_vt_input() {
+        const PROCESSED: u32 = 0x0001;
+        const LINE: u32 = 0x0002;
+        const ECHO: u32 = 0x0004;
+        const WINDOW: u32 = 0x0008;
+        const MOUSE: u32 = 0x0010;
+        const QUICK_EDIT: u32 = 0x0040;
+        const EXTENDED: u32 = 0x0080;
+        const VT_INPUT: u32 = 0x0200;
+
+        let cooked = PROCESSED | LINE | ECHO | QUICK_EDIT | VT_INPUT;
+        let enabled = compute_windows_console_input_mode(cooked, true);
+        assert_eq!(enabled & VT_INPUT, 0);
+        assert_eq!(enabled & QUICK_EDIT, 0);
+        assert_eq!(enabled & (PROCESSED | LINE | ECHO), 0);
+        assert_ne!(enabled & EXTENDED, 0);
+        assert_ne!(enabled & WINDOW, 0);
+        assert_ne!(enabled & MOUSE, 0);
+
+        let disabled = compute_windows_console_input_mode(enabled, false);
+        assert_eq!(disabled & VT_INPUT, 0);
+        assert_eq!(disabled & MOUSE, 0);
+    }
+
+    #[test]
+    fn windows_vt_mouse_reporting_only_triggers_for_ssh_sessions() {
+        assert!(windows_uses_vt_mouse_reporting_for(is_ssh_session_for(
+            true, false
+        )));
+        assert!(windows_uses_vt_mouse_reporting_for(is_ssh_session_for(
+            false, true
+        )));
+        assert!(!windows_uses_vt_mouse_reporting_for(is_ssh_session_for(
+            false, false
+        )));
         assert_eq!(
             windows_mouse_reporting_sequence(true),
             b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"
