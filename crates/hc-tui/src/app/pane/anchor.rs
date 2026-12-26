@@ -93,8 +93,8 @@ impl Pane {
             return true;
         }
         let applied = viewport_anchor::restore_anchor(vt, anchor);
-        if applied {
-            self.render_cache = None;
+        if applied && let Some(cache) = self.render_cache.as_mut() {
+            cache.invalidated = true;
         }
         self.saved_anchor = Some(anchor.clone());
         self.tracked_anchor = match anchor {

@@ -17,6 +17,11 @@ impl Pane {
     /// before it reaches Ghostty's scrollback. Only the live tail follows
     /// the program cursor. Explicit pins always take precedence.
     pub(crate) fn viewport(&self, height: u16) -> Viewport {
+        if self.replaying()
+            && let Some(cache) = self.render_cache.as_ref()
+        {
+            return cache.window;
+        }
         let Some(vt) = self.vt_ref() else {
             return Viewport::default();
         };
@@ -53,6 +58,11 @@ impl Pane {
     /// narrower display reveal the caret, or the copy cursor during search.
     /// Scrollback starts at the left margin until the user navigates it.
     pub(crate) fn first_column(&self, width: u16, copy_column: Option<u16>) -> u16 {
+        if self.replaying()
+            && let Some(cache) = self.render_cache.as_ref()
+        {
+            return cache.window.origin.0;
+        }
         let Some(vt) = self.vt_ref() else {
             return 0;
         };

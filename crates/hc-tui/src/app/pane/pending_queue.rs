@@ -25,7 +25,10 @@ impl Live {
     /// The writer accepted this resize. Both explicit and input-driven
     /// claims use the same registration and echo bookkeeping. Legacy
     /// inventory updates can lag behind output at the new grid.
-    fn sent_resize(&mut self, vt: &mut Option<Vt>, grid: (u16, u16)) {
+    fn sent_resize(&mut self, vt: &mut Option<Vt>, grid: (u16, u16), displayed: bool) {
+        if displayed {
+            self.before_resize(vt.as_ref(), grid, Instant::now());
+        }
         self.registered_grid = grid;
         self.size_owned = true;
         if matches!(self.spec.role, Role::Active | Role::Standby) {
@@ -159,7 +162,11 @@ impl Pane {
                         Out::Facts(facts) => live.sent_facts = Some(facts),
                         Out::Focus(focused) => live.positive_focus_sent = focused,
                         Out::Resize(cols, rows) => {
-                            live.sent_resize(&mut self.vt, (cols, rows));
+                            live.sent_resize(
+                                &mut self.vt,
+                                (cols, rows),
+                                self.render_cache.is_some(),
+                            );
                             self.owned_incarnation = self.incarnation;
                         }
                         _ => {}
@@ -197,7 +204,11 @@ impl Pane {
                                 let (cols, rows) = self.allocated;
                                 match live.out.try_send(Out::Resize(cols, rows)) {
                                     Ok(()) => {
-                                        live.sent_resize(&mut self.vt, (cols, rows));
+                                        live.sent_resize(
+                                            &mut self.vt,
+                                            (cols, rows),
+                                            self.render_cache.is_some(),
+                                        );
                                         self.owned_incarnation = self.incarnation;
                                     }
                                     Err(_) => {

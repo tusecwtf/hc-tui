@@ -252,6 +252,9 @@ impl Pane {
                 }
             }
             if grid != live.core_grid {
+                if self.render_cache.is_some() {
+                    live.before_resize(self.vt.as_ref(), grid, Instant::now());
+                }
                 live.core_grid = grid;
                 self.vt_grid = grid;
                 if let Some(vt) = &mut self.vt
@@ -350,6 +353,7 @@ impl Pane {
             State::Down { retry_at, .. } if !self.lazy_suspended => Some(*retry_at),
             State::Live(live) => [
                 live.paint_gate.wake(),
+                live.checkpoint_deadline(),
                 live.repaint.as_ref().and_then(repaint::Repaint::deadline),
                 self.sync_output.wake(),
                 live.resize_echoes.wake(),
@@ -382,7 +386,13 @@ impl Pane {
         }
         let released = self.fire_paint_fallback(now);
         let settle_due = cfg!(windows) && self.cursor_settle.deadline().is_some_and(|at| at <= now);
-        released | self.fire_sync_output(now) | self.settle_resize_notice(now) | settle_due
+        let expired = matches!(&self.state, State::Live(live)
+            if live.checkpoint_deadline().is_some_and(|deadline| now >= deadline));
+        released
+            | self.fire_sync_output(now)
+            | self.settle_resize_notice(now)
+            | settle_due
+            | (expired && self.reconcile_checkpoint(now))
     }
 
     /// The retained screen, if any — the draw layer clips/pads it.
@@ -391,7 +401,7 @@ impl Pane {
     }
 
     pub(crate) fn has_fresh_paint(&self) -> bool {
-        matches!(&self.state, State::Live(live) if !live.paint_gate.await_paint() && live.repaint.is_none())
+        matches!(&self.state, State::Live(live) if !live.paint_gate.await_paint() && live.repaint.is_none() && !self.replaying())
             && self.vt.is_some()
     }
 

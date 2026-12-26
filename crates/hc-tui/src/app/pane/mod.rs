@@ -26,6 +26,7 @@
 //!   under, and encode only under the fresh post-paint VT.
 
 mod anchor;
+mod checkpoint;
 mod close;
 mod cursor_settle;
 mod down;

@@ -10,17 +10,18 @@ All notable changes to hc-tui are documented here. The format follows
 
 - A passive size mismatch now offers **Fit** in the tab bar or mobile header and **Fit terminal to pane** in the focused pane's menu. The action leaves terminal cells and notifications visible.
 - Each pane compares dirty VT rows against its local cell buffer, including styles and wide glyphs. Repeating an identical screen no longer clears the buffer. Diagnostics report actual cell changes in `loop.cells_updated`.
-- Live pane output no longer waits for a post-resize idle timer. Completed synchronized frames appear on the next draw, and hiding the cursor no longer delays ordinary output.
+- Ordinary pane output no longer waits for a post-resize idle timer. Completed synchronized frames appear on the next draw, and hiding the cursor no longer delays ordinary output.
 - Remote panes now receive history and live updates on one ordered attach. The first screen waits for that history once. A second snapshot can no longer replace the active pane during use.
 
 ### Fixed
 
+- Size takeover preserves a transcript's visible position while the program clears and reprints history. The existing pane buffer resumes at matching text, with bounded fallback if the program has replaced the screen.
 - Wheel navigation into a passive pane no longer claims its size. Mouse releases keep the correct cell or pixel position if a second viewer changes the program grid mid-drag.
 - Switching and immediately pasting now honors mode changes already delivered for the target pane. Explicit scrolling can reach the bottom of a tall grid even when the program parks its cursor at the top.
 - Passive viewing keeps local font metrics and in-band geometry reports out of the program's input. Taking control advertises the most recently measured cell size.
 - Returning to a background pane consumes its pending local output before drawing when no preceding event is outstanding. Background panes flush at most 100 ms after small updates arrive.
 - A small local pane now follows the live cursor and can scroll through a wider or taller program grid without resizing the application. Selection, links, inline images and copy mode follow that viewport.
-- Tiled pane and tab navigation now keeps the program grid stable by default, including first visits on hc 0.1.23 and returns after a local window or sidebar change. A focus click or hover over a passive mouse-reporting pane no longer takes size control. Clicking the size notice resizes only its pane.
+- Tiled pane and tab navigation now keeps the program grid stable by default, including first visits on hc 0.1.23 and returns after a local window or sidebar change. A focus click or hover over a passive mouse-reporting pane no longer takes size control. Fit resizes only the focused pane.
 
 ## 0.1.55 — 2026-12-23
 

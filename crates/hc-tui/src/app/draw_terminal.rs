@@ -56,6 +56,14 @@ pub(super) fn draw_terminal_region(
     if inner.is_empty() {
         return (no_cursor, 0, false);
     }
+    if let Some(cache) = pane.replay_surface() {
+        cache.blit(inner, buf);
+        let mut cursor = cache.cursor.filter(|_| !suppressed).unwrap_or(no_cursor);
+        let fits = |&(x, y): &(u16, u16)| x < inner.width && y < inner.height;
+        cursor.pos = cursor.pos.filter(fits);
+        cursor.anchor = cursor.anchor.filter(fits);
+        return (cursor, 0, true);
+    }
     let (paint, vt_cache) = pane.vt_and_cache();
     let Some((vt, cache)) = vt_cache else {
         // No live VT: the attach is opening/down/gone — say so instead
@@ -83,9 +91,9 @@ pub(super) fn draw_terminal_region(
         .as_ref()
         .filter(|c| c.vt_id == vt.id() && c.paint == paint && c.covers(view, grid))
         .map_or(view, |c| c.source);
-    let refresh = cache
-        .as_ref()
-        .is_none_or(|c| c.vt_id != vt.id() || c.paint != paint || c.source != source);
+    let refresh = cache.as_ref().is_none_or(|c| {
+        c.vt_id != vt.id() || c.paint != paint || c.source != source || c.invalidated
+    });
     let Ok((frame, cells_read)) = vt.viewport_region(
         source.x..source.right(),
         source.y..source.bottom(),
@@ -95,10 +103,7 @@ pub(super) fn draw_terminal_region(
         return (no_cursor, 0, false);
     };
 
-    if cache
-        .as_ref()
-        .is_none_or(|c| c.vt_id != vt.id() || c.source != source)
-    {
+    if cache.as_ref().is_none_or(|c| c.vt_id != vt.id()) {
         *cache = Some(PaneRenderCache::new(
             vt.id(),
             source,
@@ -107,7 +112,7 @@ pub(super) fn draw_terminal_region(
         ));
     }
     let surface = cache.as_mut().expect("surface initialized above");
-    surface.changed = 0;
+    surface.reproject(source);
     if !frame.rows.is_empty() {
         // One scratch row, including for a full update. No old frame queue,
         // no wholesale clear when hc redraws the same screen.

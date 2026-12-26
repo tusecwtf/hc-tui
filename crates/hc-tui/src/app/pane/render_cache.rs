@@ -22,6 +22,8 @@ pub(crate) struct PaneRenderCache {
     pub vt_id: u64,
     /// Covered rectangle in the VT. Host placement is independent of this.
     pub source: Rect,
+    pub window: super::Viewport,
+    pub cursor: Option<crate::app::draw::CursorWish>,
     /// Number of materialized cells changed by this update.
     pub changed: u64,
     /// The `Paint` inputs the styles resolved under.
@@ -29,8 +31,10 @@ pub(crate) struct PaneRenderCache {
     /// The VT defaults/palette at paint time — a program OSC change
     /// mismatches this and forces a full repaint.
     pub colors: hc_vt::Colors,
-    /// The painted cells, row-major over `(0, 0, width, height)`.
-    pub buf: ratatui::buffer::Buffer,
+    /// One buffer per pane, split into rows so changing the PTY's
+    /// stride preserves the cells already on the user's display.
+    rows: Vec<Vec<ratatui::buffer::Cell>>,
+    pub invalidated: bool,
     /// Per-row OSC 8 hyperlinks updated incrementally for dirty rows only.
     pub hyperlink_rows: Vec<Vec<hc_vt::ViewportHyperlink>>,
     /// Decoded `U+10EEEE` Kitty virtual placeholder cells per viewport row.
@@ -44,11 +48,34 @@ impl PaneRenderCache {
             source,
             paint,
             colors,
+            window: super::Viewport::default(),
+            cursor: None,
             changed: 0,
-            buf: Buffer::empty(Rect::new(0, 0, source.width, source.height)),
+            rows: vec![
+                vec![ratatui::buffer::Cell::default(); usize::from(source.width)];
+                usize::from(source.height)
+            ],
+            invalidated: false,
             hyperlink_rows: vec![Vec::new(); usize::from(source.height)],
             virtual_placeholder_rows: vec![Vec::new(); usize::from(source.height)],
         }
+    }
+
+    /// Reproject the same VT in place. Even when the visible source
+    /// moves, the old cells are the comparison baseline for this display.
+    pub(crate) fn reproject(&mut self, source: Rect) {
+        if self.source != source {
+            let height = usize::from(source.height);
+            self.rows.resize_with(height, Vec::new);
+            for line in &mut self.rows {
+                line.resize_with(usize::from(source.width), Default::default);
+            }
+            self.hyperlink_rows.resize_with(height, Vec::new);
+            self.virtual_placeholder_rows.resize_with(height, Vec::new);
+            self.source = source;
+        }
+        self.changed = 0;
+        self.invalidated = false;
     }
 
     /// A smaller local view can reuse an existing surface, including the
@@ -77,11 +104,12 @@ impl PaneRenderCache {
         }
         let left = visible.x - inner.x;
         for y in visible.top()..visible.bottom() {
-            let src = usize::from(y - inner.y) * usize::from(self.source.width) + usize::from(left);
+            let src = &self.rows[usize::from(y - inner.y)];
+            let start = usize::from(left);
             let dst = buf.index_of(visible.x, y);
             let span = usize::from(visible.width);
             let line = &mut buf.content[dst..dst + span];
-            line.clone_from_slice(&self.buf.content[src..src + span]);
+            line.clone_from_slice(&src[start..start + span]);
             // The cached wide glyph can straddle the clipped viewport.
             if left > 0 {
                 crate::chrome::wide::clear_diff_skip(&mut line[0]);
@@ -96,8 +124,7 @@ impl PaneRenderCache {
     /// Compare final cells (including attributes and wide-tail marks) and
     /// swap only the differences into this pane's single persistent buffer.
     pub(crate) fn patch_row(&mut self, y: u16, row: &mut Buffer, vt: &hc_vt::Vt) {
-        let start = usize::from(y) * usize::from(self.source.width);
-        let current = &mut self.buf.content[start..start + row.content.len()];
+        let current = &mut self.rows[usize::from(y)];
         for (old, new) in current.iter_mut().zip(&mut row.content) {
             if old != new {
                 std::mem::swap(old, new);

@@ -349,3 +349,24 @@ fn clipping_a_cached_wide_head_never_bleeds_or_corrupts_the_full_surface() {
     assert_eq!(n, 0);
     assert_eq!(first, restored);
 }
+
+#[test]
+fn a_new_pty_stride_keeps_the_last_cells_as_the_comparison_baseline() {
+    let mut pane = pane_with_vt(80, 24, b"line-one\r\nline-two\r\nprompt");
+    let area = Rect::new(0, 0, 110, 35);
+    let mut first = Buffer::empty(area);
+    draw_terminal_counted(&mut pane, area, &mut first, Instant::now(), false);
+    assert!(pane.changed_surface_cells() > 0);
+
+    pane.vt().unwrap().resize(110, 35).unwrap();
+    let mut expanded = Buffer::empty(area);
+    draw_terminal_counted(&mut pane, area, &mut expanded, Instant::now(), false);
+    assert_eq!(expanded, first);
+    assert_eq!(pane.changed_surface_cells(), 0);
+
+    pane.vt().unwrap().feed(b"!");
+    let mut next = Buffer::empty(area);
+    draw_terminal_counted(&mut pane, area, &mut next, Instant::now(), false);
+    assert_eq!(pane.changed_surface_cells(), 1);
+    assert_eq!(next[(6, 2)].symbol(), "!");
+}

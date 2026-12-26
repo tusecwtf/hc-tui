@@ -1245,3 +1245,6 @@ async fn auto_claim_size_suppresses_duplicate_in_flight_resize_on_repeated_draws
 
 #[path = "navigation_size_tests.rs"]
 mod navigation_size;
+
+#[path = "checkpoint_tests.rs"]
+mod checkpoint;

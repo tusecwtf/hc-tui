@@ -102,6 +102,7 @@ impl Pane {
             paint_started: false,
             staging: None,
             repaint: None,
+            checkpoint: None,
             expect_core_repaint: false,
             registered_grid: requested_grid,
             open_size: intent.size,

@@ -191,6 +191,8 @@ pub(super) struct Live {
     /// Offscreen initial-paint buffer held until `paint_gate` releases.
     pub(super) staging: Option<staging::Staging>,
     pub(super) repaint: Option<repaint::Repaint>,
+    /// Text landmarks for an application replay after an actual resize.
+    pub(super) checkpoint: Option<checkpoint::Checkpoint>,
     /// Set on `Role::Active` after `Output::Resize` so the next chunk checks
     /// for a `herdr-core` replacement paint (`\x18\x1b[!p`) without arming any
     /// idle timer.

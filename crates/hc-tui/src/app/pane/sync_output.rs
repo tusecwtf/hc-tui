@@ -272,6 +272,7 @@ pub(super) fn apply_ready(live: &mut Live, vt: &mut Option<Vt>, ready: &[u8], no
             }
         }
     } else {
+        live.note_live_output(ready, now);
         vt.feed(ready);
     }
 }

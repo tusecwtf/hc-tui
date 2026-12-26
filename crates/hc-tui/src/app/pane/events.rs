@@ -215,6 +215,9 @@ impl Pane {
                 // Core grid news ahead of replacement paint — apply it
                 // before the bytes arrive.
                 let grid = (cols.max(1), rows.max(1));
+                if self.render_cache.is_some() {
+                    live.before_resize(self.vt.as_ref(), grid, now);
+                }
                 if live.spec.role == Role::Observe
                     && !live.paint_gate.await_paint()
                     && let Some(vt) = &mut self.vt
@@ -302,6 +305,9 @@ impl Pane {
                 // Ordinary resizes do not trigger replacement paints; apply
                 // the grid in place to preserve soft wraps.
                 let grid = (cols.max(1), rows.max(1));
+                if self.render_cache.is_some() {
+                    live.before_resize(self.vt.as_ref(), grid, now);
+                }
                 live.expect_core_repaint = false;
                 live.core_grid = grid;
                 live.resize_echoes.reported(grid);

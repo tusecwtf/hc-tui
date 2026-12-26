@@ -1,0 +1,235 @@
+//! Continue showing a transcript at its last readable position during a
+//! destructive resize replay. The live VT consumes every byte in order.
+//! Only the existing pane surface stays on screen, with two short text
+//! landmarks to recognize when the program has caught up.
+use super::*;
+use crate::app::draw::CursorWish;
+use crate::app::viewport_anchor::ViewportAnchor;
+
+// A geometry change alone never starts a timer. Only a clear or rewind
+// close to that change can indicate a program replaying its transcript.
+const RESTART_WINDOW: Duration = Duration::from_secs(2);
+const IDLE_FALLBACK: Duration = Duration::from_secs(1);
+const CONTINUOUS_FALLBACK: Duration = Duration::from_secs(10);
+const LANDMARK_CHARS: usize = 48;
+const REWINDS: [&[u8]; 6] = [
+    b"\x1b[2J",
+    b"\x1b[3J",
+    b"\x1b[H",
+    b"\x1b[1;1H",
+    b"\x1b[;H",
+    b"\x1bc",
+];
+
+pub(super) struct Checkpoint {
+    landmarks: Vec<String>,
+    armed: Instant,
+    started: Option<Instant>,
+    deadline: Option<Instant>,
+    // A rewind sequence can straddle any two DATA frames.
+    tail: [u8; 5],
+}
+
+fn compact(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+impl Checkpoint {
+    fn capture(vt: &Vt, now: Instant) -> Option<Self> {
+        if vt.alt_screen() != Ok(false) {
+            return None;
+        }
+        let bar = vt.scrollbar()?;
+        let (_, y) = vt.active_cursor().ok()?;
+        if bar.total <= bar.len && y < 8 {
+            return None;
+        }
+        let end = (bar.total.saturating_sub(bar.len) + u64::from(y) + 1) as usize;
+        let lines = vt.screen_line_window(end.saturating_sub(8), end).ok()?;
+        let mut landmarks = Vec::new();
+        for row in lines.iter().rev() {
+            let text = compact(&row.text);
+            if text.len() < 6 || text.chars().filter(|c| c.is_alphanumeric()).take(3).count() < 3 {
+                continue;
+            }
+            let suffix = text
+                .char_indices()
+                .rev()
+                .nth(LANDMARK_CHARS - 1)
+                .map_or(0, |(i, _)| i);
+            let mark = &text[suffix..];
+            if !landmarks.iter().any(|s| s == mark) {
+                landmarks.push(mark.to_owned());
+            }
+            if landmarks.len() == 2 {
+                break;
+            }
+        }
+        (!landmarks.is_empty()).then_some(Self {
+            landmarks,
+            armed: now,
+            started: None,
+            deadline: None,
+            tail: [0; 5],
+        })
+    }
+
+    fn rewound(&mut self, bytes: &[u8]) -> bool {
+        let mut bridge = [0; 10];
+        let n = bytes.len().min(5);
+        bridge[..5].copy_from_slice(&self.tail);
+        bridge[5..5 + n].copy_from_slice(&bytes[..n]);
+        self.tail.copy_from_slice(&bridge[n..n + 5]);
+        if bytes.len() > 5 {
+            self.tail.copy_from_slice(&bytes[bytes.len() - 5..]);
+        }
+        let has_rewind = |data: &[u8]| {
+            data.iter()
+                .enumerate()
+                .any(|(at, &b)| b == 0x1b && REWINDS.iter().any(|seq| data[at..].starts_with(seq)))
+        };
+        has_rewind(&bridge[..5 + n]) || has_rewind(bytes)
+    }
+
+    fn observe(&mut self, bytes: &[u8], now: Instant) {
+        if self.started.is_none() && !self.rewound(bytes) {
+            return;
+        }
+        let start = *self.started.get_or_insert(now);
+        self.deadline = Some((now + IDLE_FALLBACK).min(start + CONTINUOUS_FALLBACK));
+    }
+
+    fn reached(&self, vt: &Vt, now: Instant) -> bool {
+        if self.deadline.is_some_and(|at| at <= now) || vt.alt_screen() != Ok(false) {
+            return true;
+        }
+        let Some(bar) = vt.scrollbar() else {
+            return true;
+        };
+        // Read only the active screen, even for a very deep scrollback or
+        // when the reader has pinned a historical row.
+        let end = bar.total as usize;
+        let start = end.saturating_sub(bar.len.min(128) as usize);
+        let Ok(rows) = vt.screen_line_window(start, end) else {
+            return true;
+        };
+        let mut seen = String::new();
+        for row in rows {
+            seen.extend(row.text.chars().filter(|c| !c.is_whitespace()));
+        }
+        // Match in order, including hard wraps injected by ConPTY.
+        let mut rest = seen.as_str();
+        for mark in self.landmarks.iter().rev() {
+            let Some((_, tail)) = rest.split_once(mark) else {
+                return false;
+            };
+            rest = tail;
+        }
+        true
+    }
+}
+
+impl Live {
+    pub(super) fn before_resize(&mut self, vt: Option<&Vt>, grid: (u16, u16), now: Instant) {
+        if !matches!(self.spec.role, Role::Active | Role::Standby)
+            || self.paint_gate.await_paint()
+            || self.checkpoint_deadline().is_some()
+        {
+            return;
+        }
+        if let Some(vt) = vt
+            && vt.size() != Ok(grid)
+        {
+            self.checkpoint = Checkpoint::capture(vt, now);
+        }
+    }
+
+    pub(super) fn note_live_output(&mut self, bytes: &[u8], now: Instant) {
+        let Some(checkpoint) = self.checkpoint.as_mut() else {
+            return;
+        };
+        if checkpoint.started.is_none()
+            && now.saturating_duration_since(checkpoint.armed) > RESTART_WINDOW
+        {
+            self.checkpoint = None;
+        } else {
+            checkpoint.observe(bytes, now);
+        }
+    }
+
+    pub(super) fn checkpoint_deadline(&self) -> Option<Instant> {
+        self.checkpoint.as_ref()?.deadline
+    }
+}
+
+impl Pane {
+    pub(crate) fn replaying(&self) -> bool {
+        self.render_cache.is_some()
+            && matches!(&self.state,
+            State::Live(live) if live.checkpoint_deadline().is_some())
+    }
+
+    /// Resolve at display rate, not once per incoming packet. A missing
+    /// checkpoint (e.g. a genuinely new screen) has a bounded escape hatch.
+    pub(crate) fn reconcile_checkpoint(&mut self, now: Instant) -> bool {
+        let State::Live(live) = &mut self.state else {
+            return false;
+        };
+        let Some(checkpoint) = &live.checkpoint else {
+            return false;
+        };
+        if checkpoint.started.is_none() {
+            return false;
+        }
+        if self.render_cache.is_some()
+            && self
+                .vt
+                .as_ref()
+                .is_some_and(|vt| !checkpoint.reached(vt, now))
+        {
+            return false;
+        }
+        let primary = self
+            .vt
+            .as_ref()
+            .is_some_and(|vt| vt.alt_screen() == Ok(false));
+        if primary
+            && now.saturating_duration_since(checkpoint.armed) <= RESTART_WINDOW
+            && checkpoint.deadline.is_some_and(|at| now < at)
+        {
+            // A home command can arrive one turn before the actual erase.
+            // Do not consume the resize's landmarks just because that first
+            // update still happens to show the old text.
+            if let Some(checkpoint) = live.checkpoint.as_mut() {
+                checkpoint.started = None;
+                checkpoint.deadline = None;
+                checkpoint.tail = [0; 5];
+            }
+        } else {
+            live.checkpoint = None;
+        }
+        if primary && let Some(anchor @ ViewportAnchor::Pinned { .. }) = self.saved_anchor.clone() {
+            self.apply_viewport_anchor(&anchor);
+        }
+        self.sync_pacing();
+        true
+    }
+
+    pub(crate) fn remember_window(&mut self, viewport: Viewport, cursor: CursorWish) {
+        if !self.replaying()
+            && let Some(cache) = self.render_cache.as_mut()
+        {
+            cache.window = viewport;
+            cache.cursor = Some(cursor);
+        }
+    }
+
+    pub(crate) fn replay_surface(&mut self) -> Option<&mut PaneRenderCache> {
+        if !self.replaying() {
+            return None;
+        }
+        let cache = self.render_cache.as_mut()?;
+        cache.changed = 0;
+        Some(cache)
+    }
+}

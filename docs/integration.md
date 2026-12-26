@@ -32,7 +32,11 @@ detach with restored terminal modes. On Linux, the navigation cases run
 Bash probes with long scrollback. They count actual SIGWINCH signals in the
 children, compare core grids and check attach traffic and cell counters on
 two differently sized clients. Each client has its own temporary HOME and XDG
-directories. The same suite covers fork and official builds.
+directories. The Linux replay test uses Python 3 to handle SIGWINCH, clear
+the screen and reprint 1200 lines. A FIFO stops it after 64 lines and a bell
+confirms receipt. Both clients must still display the checkpoint through a
+forced composition and show fresh output after the FIFO is released. The
+same suite covers fork and official builds.
 
 ```sh
 HC_TUI_TEST_CORE=$(command -v hc) \

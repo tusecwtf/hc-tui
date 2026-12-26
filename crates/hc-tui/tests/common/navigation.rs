@@ -138,7 +138,7 @@ async fn viewing_existing_tabs_never_resizes_the_child_on_open_or_return() {
 
 // Each client has its own HOME and XDG directories. Only the scratch
 // core socket and the intended terminal inventory are shared.
-fn viewer(
+pub(super) fn viewer(
     scratch: &ScratchCore,
     name: &str,
     cols: u16,

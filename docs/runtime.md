@@ -95,7 +95,8 @@ changes the view and the input destination. The program keeps its current grid
 even when this client previously sized it and the local window changed while
 the pane was hidden. A passive attach advertises the last known program grid
 because hc 0.1.23 can choose a resumed viewer when nobody has taken control.
-A focus click, hover or first wheel event over a passive mouse-reporting pane stays local.
+A focus click, hover or first wheel event over a passive mouse-reporting
+pane stays local.
 A subsequent click in the focused pane reaches the program as usual.
 `ui.auto_claim_size = true` retains automatic takeover on local navigation.
 
@@ -104,8 +105,8 @@ native column positions, so cursor-addressed output stays aligned. Copy mode
 can pan to either edge and search the full line. You can scroll through a tall
 program grid one row at a time, then continue into history. A scrolled view
 stays on its pinned line as output arrives. Scrolling to the last row also
-works when a program leaves its cursor above that row. Copy mode, selection, links and
-image placement use the same local window into the program grid.
+works when a program leaves its cursor above that row. Copy mode, selection,
+links and image placement use the same local window into the program grid.
 
 When the program grid differs from the pane, **Fit** appears in the tab
 bar or mobile header (hc-tui only). It takes no space from the terminal.
@@ -117,8 +118,7 @@ ordered `size_control` on `terminal.attach`, incoming `SIZE_CONTROL` notices
 drive grid resizes in place and authoritative leadership (`leads`) in exact
 stream order (including same-size handoffs). Passive viewport changes do not
 send `FACTS.size`. An owner reports the registered grid with its display facts.
-Locally
-generated mode 2048 (`CSI 48;...t`) replies are suppressed because the core
+Locally generated mode 2048 (`CSI 48;...t`) replies are suppressed because the core
 emits geometry from the leader's display facts.
 
 Each pane keeps a single cell buffer for its local view. The renderer
@@ -129,22 +129,27 @@ terminal then receives the differences in the composed screen, including
 chrome and overlays. The core still sends ordinary PTY bytes, so a program
 that redraws everything can still generate traffic.
 
-Live output updates the VT as it arrives. A resize, a cursor-hide sequence
-or a run of complete frames never starts a separate timer or byte queue.
-The draw scheduler coalesces visible damage at the normal frame rate.
+A PTY size takeover can cause the program to clear the screen and print
+its transcript again. Before a real grid change, hc-tui records up to two
+short text fragments near the live cursor. On a primary-screen rewind within
+two seconds, the pane keeps displaying its current cells while the same VT
+continues to process output, modes, queries and input. Once both fragments
+reappear in order, the pane restores a pinned reading position or follows
+the live cursor. It compares the updated rows against the existing buffer,
+even if the row width changed. No queue of historical frames is kept.
 
-Synchronized output (DECSET 2026) is honored per pane. A program that brackets a
-redraw in `CSI ? 2026 h` … `CSI ? 2026 l` has that frame's bytes held until the
-reset, so the pane's VT — and every paint of it, focused or observer, tab or
-split — only ever holds a complete frame. The mode set itself is fed
-immediately, so the VT's own mode state (and its DECRQM answer) stays truthful;
-a reset inside one DATA chunk paints the frame before it and starts holding the
-next, and a marker split across chunks is bridged. The hold is bounded: after one second (Ghostty's value) or 256 KiB of a single
-text frame (16 MiB when `terminal.kitty_graphics` is enabled on the pane) the
-bytes are fed anyway, so a program that forgets the reset costs a visible second
-instead of a frozen pane. Held synchronized chunks do not mark the scheduler
-dirty until the frame closes, and a new wire drops whatever the old program had
-held.
+The checkpoint applies only to local display. A blank or
+short screen may have no usable text, and changing programs may replace it
+entirely. Missing text releases the view after one second of silence or ten
+seconds of continuous output. Alternate screens switch immediately. Ordinary
+updates, including cursor visibility changes, do not wait for an idle timer.
+
+Synchronized output (DECSET 2026) is honored per pane. The VT receives the
+mode set immediately and the frame contents at the matching reset. A marker
+split across chunks is recognized. The fallback for a missing reset is one
+second or 2 MiB of text (16 MiB with Kitty graphics). Incoming remote chunks
+can extend the timeout to four seconds. A new wire discards incomplete
+frames from the old one.
 
 Broken connections retain the inventory and last pane paint, with a
 visible notice. Recovery has bounded backoff and waits for the complete first-paint mode

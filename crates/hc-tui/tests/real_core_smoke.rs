@@ -462,3 +462,7 @@ async fn real_core_never_stays_empty_and_two_clients_agree() {
 #[cfg(target_os = "linux")]
 #[path = "common/navigation.rs"]
 mod navigation;
+
+#[cfg(target_os = "linux")]
+#[path = "common/resize_replay.rs"]
+mod resize_replay;

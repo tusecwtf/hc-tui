@@ -61,8 +61,13 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
     let buf = frame.buffer_mut();
     // Source acknowledges a current visible surface during composition, so an
     // already viewed completion does not flash Done before its Idle frame.
-    let painted = app
-        .visible_panes()
+    let visible = app.visible_panes();
+    for id in &visible {
+        if let Some(pane) = app.displayed_pane_mut(id) {
+            pane.reconcile_checkpoint(now);
+        }
+    }
+    let painted = visible
         .into_iter()
         .filter(|id| app.displayed_pane(id).is_some_and(|p| p.has_fresh_paint()))
         .collect::<Vec<_>>();
@@ -279,6 +284,7 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
             );
         }
         if used_cache {
+            pane.remember_window(viewport, wish);
             probe
                 .cells_updated
                 .fetch_add(pane.changed_surface_cells(), Ordering::Relaxed);
