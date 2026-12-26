@@ -1070,6 +1070,20 @@ async fn auto_claim_size_claims_on_startup_focus_gain_and_tab_switch_without_pin
 }
 
 #[tokio::test]
+async fn auto_claim_size_claims_on_view_sync_startup_fallback() {
+    let (mut app, mut requests) = test_app(vec![make_term("t1", "tab1", 1, 150, 45)]);
+    app.shell.auto_claim_size = true;
+
+    app.reconcile_published_view();
+    assert_eq!(app.focused.as_deref(), Some("t1"));
+    let (_active, params) = serve_until(&mut requests, &app, "t1", false).await;
+    assert!(
+        !params.resumed,
+        "auto_claim_size must claim PTY size when view_sync picks the initial startup fallback"
+    );
+}
+
+#[tokio::test]
 async fn auto_claim_size_click_in_reporting_pane_draws_and_clears_layout_geometry() {
     let (mut app, mut requests) = test_app(vec![make_term("t1", "tab1", 1, 150, 45)]);
     app.shell.auto_claim_size = true;

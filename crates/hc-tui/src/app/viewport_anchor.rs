@@ -225,6 +225,52 @@ fn wrapped_sub_row(text: &str, char_offset: usize, cols: u16, phys_rows: usize) 
     row.min(phys_rows.saturating_sub(1))
 }
 
+/// Checks whether `lines[idx]` is the leading physical row of a hard-wrapped
+/// replay matching `prefix` (for example, when a narrow client receives
+/// core-wrapped history with `soft_wrapped = false`).
+fn hard_wrapped_prefix_match(
+    lines: &[LogicalLine],
+    idx: usize,
+    prefix: &str,
+    cols: usize,
+) -> Option<i32> {
+    let head = lines[idx].trimmed.as_str();
+    if prefix.is_empty() || head.chars().count() < 8 || !prefix.starts_with(head) {
+        return None;
+    }
+    let mut rem = prefix[head.len()..].trim_start();
+    // Case A: confirm continuation across up to 8 following physical rows.
+    for next in lines.iter().skip(idx + 1).take(8) {
+        if rem.is_empty() {
+            break;
+        }
+        let seg = next.trimmed.as_str();
+        if seg.is_empty() {
+            break;
+        }
+        if rem.starts_with(seg) {
+            rem = rem[seg.len()..].trim_start();
+        } else if seg.starts_with(rem) {
+            rem = "";
+            break;
+        } else {
+            break;
+        }
+    }
+    if rem.is_empty() {
+        return Some(50);
+    }
+    // Case B: single truncated row near the column edge (e.g. at window end).
+    let width: usize = head
+        .chars()
+        .map(|ch| codepoint_width(ch as u32).max(1) as usize)
+        .sum();
+    if width >= cols.saturating_sub(4).max(12) {
+        return Some(25);
+    }
+    None
+}
+
 /// Resolves `anchor` to a target physical top-row index inside `vt` without
 /// mutating scroll state. Returns `None` when `anchor` is `Tail` or the buffer
 /// has no scrollback.
@@ -249,7 +295,7 @@ pub(crate) fn resolve_anchor_row(vt: &Vt, anchor: &ViewportAnchor) -> Option<usi
     let (cols, _) = vt.size().ok()?;
     let est_center = (*center_ratio * total as f64).round() as usize;
     let est_top = est_center.saturating_sub(len / 2);
-    let radius = ((total as f64 * 0.15) as usize).max(MIN_SEARCH_RADIUS);
+    let radius = ((total as f64 * 0.25) as usize).max(MIN_SEARCH_RADIUS);
     let win_start = est_center.saturating_sub(radius);
     let win_end = est_center.saturating_add(radius + 1).min(total);
     let Ok(rows) = vt.screen_line_window(win_start, win_end) else {
@@ -263,6 +309,10 @@ pub(crate) fn resolve_anchor_row(vt: &Vt, anchor: &ViewportAnchor) -> Option<usi
             score += 100;
         } else if !logical_line_prefix.is_empty() && line.trimmed.starts_with(logical_line_prefix) {
             score += 30;
+        } else if let Some(wrapped_score) =
+            hard_wrapped_prefix_match(&lines, idx, logical_line_prefix, cols as usize)
+        {
+            score += wrapped_score;
         } else {
             continue;
         }

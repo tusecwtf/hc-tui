@@ -171,7 +171,12 @@ impl App {
                 } else if self.focused.is_some() || self.sizing.is_bootstrapped() {
                     self.sizing.mark_passive_focus();
                 } else if fallback.is_some() {
-                    self.sizing.mark_bootstrapped();
+                    if self.shell.auto_claim_size {
+                        self.sizing.authorize_local_focus();
+                        self.sizing.authorize_local_layout_geometry();
+                    } else {
+                        self.sizing.mark_bootstrapped();
+                    }
                 }
                 self.focused = fallback;
             }
