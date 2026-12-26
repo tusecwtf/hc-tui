@@ -104,6 +104,9 @@ fn scan_relative_rewind(
                                     scan.stacked_erase_pairs = 0;
                                 } else if lines == 1 {
                                     scan.pending_single_up = true;
+                                } else {
+                                    scan.pending_single_up = false;
+                                    scan.stacked_erase_pairs = 0;
                                 }
                             }
                             b'B' | b'E' => scan.reset(),
