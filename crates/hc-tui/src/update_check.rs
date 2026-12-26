@@ -58,7 +58,7 @@ pub type Report = oneshot::Receiver<CheckReport>;
 /// Arm the check; `None` on either opt-out — then no task, socket or
 /// wake is spent at all.
 pub fn kick(env: &Env, enabled: bool) -> Option<Report> {
-    if !enabled || env.get(OsStr::new(ENV_OPT_OUT)).is_some() {
+    if !enabled || env_get(env, ENV_OPT_OUT).is_some() {
         return None;
     }
     let cache = cache_path(env);
@@ -112,29 +112,28 @@ async fn check(
 /// exit; every failure mode returns `None` — the check is silent.
 async fn fetch_latest_tag() -> Option<String> {
     let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let output = tokio::time::timeout(
-        FETCH_TIMEOUT,
-        tokio::process::Command::new("curl")
-            .args([
-                "-fsSIL",
-                "-o",
-                null_device,
-                "-w",
-                "%{url_effective}",
-                "--connect-timeout",
-                "5",
-                "--max-time",
-                "5",
-                LATEST_URL,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let mut cmd = tokio::process::Command::new("curl");
+    cmd.args([
+        "-fsSIL",
+        "-o",
+        null_device,
+        "-w",
+        "%{url_effective}",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        "5",
+        LATEST_URL,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let output = tokio::time::timeout(FETCH_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -152,29 +151,40 @@ fn fresh_cached_tag(state: &crate::update_state::UpdateCheckState) -> Option<Str
     (fresh && semver(&tag).is_some()).then_some(tag)
 }
 
+fn env_get<'a>(env: &'a Env, name: &str) -> Option<&'a OsStr> {
+    env_get_for(env, name, cfg!(windows))
+}
+
+fn env_get_for<'a>(env: &'a Env, name: &str, case_insensitive: bool) -> Option<&'a OsStr> {
+    if let Some(value) = env.get(OsStr::new(name)) {
+        return Some(value.as_os_str());
+    }
+    if !case_insensitive {
+        return None;
+    }
+    env.iter().find_map(|(k, v)| {
+        k.to_str()
+            .is_some_and(|key| key.eq_ignore_ascii_case(name))
+            .then_some(v.as_os_str())
+    })
+}
+
 /// `$XDG_STATE_HOME/hc-tui/update-check.json`, falling back to
 /// `~/.local/state`, then Windows `%LOCALAPPDATA%` /
 /// `%USERPROFILE%\.local\state` — `None` when no root is set (the
 /// check still runs; it just doesn't persist).
 fn cache_path(env: &Env) -> Option<PathBuf> {
-    let root = env
-        .get(OsStr::new("XDG_STATE_HOME"))
-        .filter(|v| !v.is_empty())
+    cache_path_for(env, cfg!(windows))
+}
+
+fn cache_path_for(env: &Env, case_insensitive: bool) -> Option<PathBuf> {
+    let non_empty = |name| env_get_for(env, name, case_insensitive).filter(|v| !v.is_empty());
+    let root = non_empty("XDG_STATE_HOME")
         .map(PathBuf::from)
+        .or_else(|| non_empty("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .or_else(|| non_empty("LOCALAPPDATA").map(PathBuf::from))
         .or_else(|| {
-            env.get(OsStr::new("HOME"))
-                .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(".local/state"))
-        })
-        .or_else(|| {
-            env.get(OsStr::new("LOCALAPPDATA"))
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| {
-            env.get(OsStr::new("USERPROFILE"))
-                .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(".local/state"))
+            non_empty("USERPROFILE").map(|home| PathBuf::from(home).join(".local/state"))
         })?;
     Some(root.join("hc-tui/update-check.json"))
 }
@@ -359,6 +369,12 @@ mod tests {
             ))
         );
         assert_eq!(cache_path(&env_with(&[])), None);
+        let mixed = env_with(&[("LocalAppData", "/local"), ("UserProfile", "/prof")]);
+        assert_eq!(
+            cache_path_for(&mixed, true),
+            Some(PathBuf::from("/local/hc-tui/update-check.json"))
+        );
+        assert_eq!(cache_path_for(&mixed, false), None);
     }
 
     /// A fetch failure resolves to nothing — never an error, never a

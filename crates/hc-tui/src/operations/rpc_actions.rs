@@ -368,10 +368,13 @@ async fn put_abort(client: &Client, transfer: &str, reason: &str) -> String {
 }
 
 /// A transfer handle: 32 hex digits, inside the core's 16–64 range.
-/// `/dev/urandom` when it opens; the clock and process id otherwise, so
-/// two transfers never share a handle even then.
+/// `/dev/urandom` when it opens; a mixed monotonic counter, clock, and
+/// process id otherwise (always on Windows), so rapid uploads on coarse
+/// system clocks never share a handle.
 fn transfer_handle() -> String {
     use std::io::Read;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TRANSFER_SEQ: AtomicU64 = AtomicU64::new(0);
     let mut bytes = [0u8; 16];
     if std::fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
@@ -381,9 +384,27 @@ fn transfer_handle() -> String {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        bytes.copy_from_slice(&(nanos ^ (u128::from(std::process::id()) << 96)).to_be_bytes());
+        let seq = TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed);
+        bytes = transfer_handle_fallback(nanos, std::process::id(), seq);
     }
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn transfer_handle_fallback(nanos: u128, pid: u32, seq: u64) -> [u8; 16] {
+    let mix = |mut x: u64| {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    };
+    let lo = mix((nanos as u64) ^ seq);
+    let hi = mix(((nanos >> 64) as u64)
+        ^ u64::from(pid).rotate_left(32)
+        ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&hi.to_be_bytes());
+    bytes[8..].copy_from_slice(&lo.to_be_bytes());
+    bytes
 }
 
 /// A failed `terminal.send`. The core's `cancelled` kind (hc 0.1.21 and
@@ -424,4 +445,19 @@ pub(super) async fn verify_incarnation(
         return Err(format!("{what} target was replaced; reopen the menu"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_handle_fallback_is_distinct_for_same_timestamp_and_pid() {
+        let a = transfer_handle_fallback(123_456, 42, 0);
+        let b = transfer_handle_fallback(123_456, 42, 1);
+        assert_ne!(a, b);
+        let handle = transfer_handle();
+        assert_eq!(handle.len(), 32);
+        assert!(handle.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
 }

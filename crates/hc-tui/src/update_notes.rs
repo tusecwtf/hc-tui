@@ -70,27 +70,26 @@ pub(crate) fn parse_releases(json: &str, current: &str) -> Option<Releases> {
 /// the timeout and size bounds are enforced locally. Every failure is
 /// `None` — notes are best-effort, the modal shows its offline body.
 pub(crate) async fn fetch_releases_json() -> Option<String> {
-    let output = tokio::time::timeout(
-        FETCH_TIMEOUT,
-        tokio::process::Command::new("curl")
-            .args([
-                "-fsSL",
-                "--connect-timeout",
-                "5",
-                "--max-time",
-                "5",
-                "-H",
-                "Accept: application/vnd.github+json",
-                RELEASES_URL,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let mut cmd = tokio::process::Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        "5",
+        "-H",
+        "Accept: application/vnd.github+json",
+        RELEASES_URL,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let output = tokio::time::timeout(FETCH_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     if !output.status.success() || output.stdout.len() > MAX_BYTES {
         return None;
     }

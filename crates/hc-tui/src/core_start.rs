@@ -10,7 +10,7 @@ use std::io;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use std::time::Duration;
 
 use hc_proto::endpoint::{Endpoint, Env, Local};
@@ -91,6 +91,8 @@ async fn start(local: &Local, hc: &OsStr) -> Option<Notice> {
         .stdin(Stdio::null())
         .stdout(Stdio::null()) // a child's chatter must never reach the TUI
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     let child = match command.spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -173,7 +175,9 @@ fn first_line(stderr: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::test_support::TestDir;
+    #[cfg(unix)]
     use hc_proto::endpoint::Remote;
+    #[cfg(unix)]
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -186,6 +190,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn env_with(pairs: &[(&str, &str)]) -> Env {
         pairs
             .iter()
@@ -193,6 +198,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     fn local(socket: &Path) -> Endpoint {
         Endpoint::Local(Local {
             session: "scratch".into(),
@@ -207,6 +213,7 @@ mod tests {
     /// succeeds (`ok`) or fails (`fail`: two stderr lines, exit 1).
     /// The record path and mode are baked into the script — the child
     /// argv is `server start` exactly as production sends it.
+    #[cfg(unix)]
     fn fake_hc(dir: &Path, mode: &str) -> (OsString, PathBuf) {
         let script = dir.join("hc");
         let record = dir.join("record");
@@ -224,7 +231,6 @@ mod tests {
             ),
         )
         .unwrap();
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -238,6 +244,7 @@ mod tests {
     /// ETXTBSY. The sentinel probe runs the script as a no-op until
     /// that transient clears; once exec succeeds no writer can appear
     /// again. Same approach as `clipboard_tests::wait_executable`.
+    #[cfg(unix)]
     fn wait_executable(path: &Path) {
         for _ in 0..200 {
             match std::process::Command::new(path)
@@ -260,6 +267,7 @@ mod tests {
     /// The only latch consumer in the suite: a dead socket runs
     /// `hc server start` with the resolved session in `HC_SESSION`,
     /// and a second check in the same process runs nothing.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_dead_socket_runs_hc_server_start_once() {
         let scratch = Scratch::new();
@@ -276,6 +284,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&record).unwrap(), recorded);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_remote_endpoint_never_starts_a_local_core() {
         let remote = Endpoint::Remote(Remote {
@@ -287,6 +296,7 @@ mod tests {
         assert!(kick_with(&remote, &env_with(&[]), &hc).is_none());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_docker_endpoint_never_starts_a_local_or_container_core() {
         let docker = Endpoint::Docker(hc_proto::endpoint::Docker {
@@ -301,6 +311,7 @@ mod tests {
         assert!(!record.exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_set_hc_socket_never_starts_a_core() {
         let scratch = Scratch::new();
@@ -360,6 +371,7 @@ mod tests {
         assert!(body.contains(INSTALL_URL), "body: {body}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_start_reports_its_first_error_line() {
         let scratch = Scratch::new();

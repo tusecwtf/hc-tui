@@ -108,6 +108,8 @@ impl PipeChild {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         let display = program.to_string_lossy().into_owned();
         let mut child = cmd.spawn().map_err(|source| Error::Spawn {
             program: display,
