@@ -179,6 +179,7 @@ impl Control {
         self.queries.swap(0, Ordering::AcqRel)
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub(super) fn resize(&self, size: (u16, u16)) {
         *self.resize.lock().unwrap_or_else(|e| e.into_inner()) = Some(size);
         self.wake();

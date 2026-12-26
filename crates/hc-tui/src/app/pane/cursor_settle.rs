@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-pub(crate) const CURSOR_POSITION_SETTLE: Duration = Duration::from_millis(20);
+pub(crate) const CURSOR_POSITION_SETTLE: Duration = Duration::from_millis(12);
 const CURSOR_POSITION_MAX_HOLD: Duration = Duration::from_millis(100);
 
 /// Minimal cursor snapshot tracked by [`CursorPositionSettleState`].
@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(
             st.filter(Some(parked), t0 + Duration::from_millis(25)),
             Some(home),
-            "jump park must stay hidden past normal 20ms settle"
+            "jump park must stay hidden past normal 12ms settle"
         );
         // Returning to caret row before expiry cancels the jump.
         st.observe(Some(home), t0 + Duration::from_millis(30));
@@ -202,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn settles_normal_caret_step_after_20ms() {
+    fn settles_normal_caret_step_after_12ms() {
         let mut st = CursorPositionSettleState::default();
         let t0 = Instant::now();
         let a = SettledCursor {
@@ -217,7 +217,7 @@ mod tests {
         };
         st.observe(Some(a), t0);
         st.observe(Some(b), t0 + Duration::from_millis(1));
-        assert_eq!(st.filter(Some(b), t0 + Duration::from_millis(10)), Some(a));
-        assert_eq!(st.filter(Some(b), t0 + Duration::from_millis(25)), Some(b));
+        assert_eq!(st.filter(Some(b), t0 + Duration::from_millis(8)), Some(a));
+        assert_eq!(st.filter(Some(b), t0 + Duration::from_millis(15)), Some(b));
     }
 }

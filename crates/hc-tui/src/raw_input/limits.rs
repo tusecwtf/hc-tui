@@ -126,6 +126,7 @@ impl RawInputByteFramer {
 
     /// EOF resolves a complete trailing Escape/Alt introducer, but never
     /// promotes incomplete paste, UTF-8 or control payloads to typed keys.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn finish(&mut self) -> Vec<Vec<u8>> {
         self.host_color_replies_awaited = 0;
         self.host_cell_size_replies_awaited = 0;

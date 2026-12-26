@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::test_support::TestDir;
+#[cfg(unix)]
 use crate::update_install::canonical_exe;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

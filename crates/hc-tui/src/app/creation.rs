@@ -28,21 +28,25 @@ fn fallback_opaque_bytes() -> [u8; 16] {
 }
 
 fn opaque_id() -> Result<String, String> {
-    let mut bytes = [0u8; 16];
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut bytes))
-            .is_err()
+    let bytes = {
+        #[cfg(unix)]
         {
-            bytes = fallback_opaque_bytes();
+            use std::io::Read;
+            let mut buf = [0u8; 16];
+            if std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut buf))
+                .is_ok()
+            {
+                buf
+            } else {
+                fallback_opaque_bytes()
+            }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        bytes = fallback_opaque_bytes();
-    }
+        #[cfg(not(unix))]
+        {
+            fallback_opaque_bytes()
+        }
+    };
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 pub(super) fn raw_id(id: &str, kind: &str) -> Option<String> {

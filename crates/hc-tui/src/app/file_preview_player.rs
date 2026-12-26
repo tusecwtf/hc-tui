@@ -22,6 +22,7 @@ pub(crate) struct PlaybackRequest {
 
 /// Non-blocking liveness status returned by an active [`AudioPlayerHandle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) enum PlaybackPoll {
     Running,
     Finished,
@@ -271,6 +272,7 @@ pub(super) fn pcm_slice_range(req: &PlaybackRequest) -> (u64, u64) {
 }
 
 /// Builds a standard 44-byte RIFF PCM WAV header for `s16le` audio data.
+#[cfg_attr(windows, allow(dead_code))]
 pub(super) fn build_wav_header(sample_rate: u32, channels: u16, data_bytes: u32) -> [u8; 44] {
     let block_align = channels.saturating_mul(2);
     let byte_rate = sample_rate.saturating_mul(u32::from(block_align));

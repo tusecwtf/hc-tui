@@ -54,6 +54,7 @@ pub(crate) enum ClipboardRead {
 /// fakes so they never touch a real clipboard. Display-selection fields
 /// exist only where a reader consults them.
 #[derive(Debug, Default)]
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) struct ClipboardEnv {
     /// Inside WSL: `powershell.exe` answers the Windows clipboard first.
     #[cfg(target_os = "linux")]

@@ -30,6 +30,7 @@ const KEY_FLAGS: KeyboardEnhancementFlags = KeyboardEnhancementFlags::DISAMBIGUA
 
 /// `HOST_COLOR_SCHEME_REPORT_ENABLE_SEQUENCE` — host pushes `?997;Nn`
 /// when its dark/light scheme flips; the framer re-queries colors.
+#[cfg(not(windows))]
 const SCHEME_REPORT_ON: &str = "\x1b[?2031h";
 /// `HOST_COLOR_SCHEME_REPORT_DISABLE_SEQUENCE` — restore pair.
 const SCHEME_REPORT_OFF: &str = "\x1b[?2031l";
@@ -43,6 +44,7 @@ pub struct TermGuard {
     /// Whether `PushKeyboardEnhancementFlags` succeeded — `Pop` is
     /// sent whenever the push did (including a failed enter that got
     /// that far).
+    #[cfg_attr(windows, allow(dead_code))]
     keyboard: bool,
     /// The host's cooked-mode VERASE, read before raw mode — a `^H`
     /// erase makes a raw 0x08 the Backspace key (#3244).

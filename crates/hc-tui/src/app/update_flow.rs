@@ -13,6 +13,7 @@ pub(crate) type NotesFetch = Arc<dyn Fn() -> BoxFut<Option<Vec<CachedRelease>>> 
 
 /// What a background update worker reports back.
 #[derive(Debug)]
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) enum UpdateEvent {
     /// A GitHub releases fetch resolved. `releases` is `None` on any
     /// failure — the modal falls back to its offline body and the

@@ -2,23 +2,22 @@
 //! macOS `afplay`). Always compiled so clippy and cross-platform builds verify
 //! it, while tests inject a silent stub spawner.
 
-#[cfg(windows)]
-use std::io::Read;
 #[cfg(not(windows))]
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(not(windows))]
 use std::path::PathBuf;
-use std::process::{Child, ChildStderr};
 #[cfg(not(windows))]
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
+#[cfg(not(windows))]
 use std::sync::Arc;
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(not(windows))]
-use super::file_preview_player::build_wav_header;
 use super::file_preview_player::{
-    AudioPlayerHandle, FinishedHandle, PlaybackPoll, PlaybackRequest, pcm_slice_range,
+    AudioPlayerHandle, FinishedHandle, PlaybackRequest, pcm_slice_range,
 };
+#[cfg(not(windows))]
+use super::file_preview_player::{PlaybackPoll, build_wav_header};
 
 #[cfg_attr(test, allow(dead_code))]
 pub(super) fn spawn_host_audio_player(
@@ -43,6 +42,7 @@ pub(super) fn spawn_host_audio_player(
     }
 }
 
+#[cfg(not(windows))]
 struct HostProcessHandle {
     child: Option<Child>,
     stderr: Option<ChildStderr>,
@@ -52,6 +52,7 @@ struct HostProcessHandle {
     _temp_wav: Option<super::file_preview_audio::TempAudioFile>,
 }
 
+#[cfg(not(windows))]
 impl AudioPlayerHandle for HostProcessHandle {
     fn poll_status(&mut self) -> PlaybackPoll {
         let Some(child) = self.child.as_mut() else {
@@ -86,12 +87,14 @@ impl AudioPlayerHandle for HostProcessHandle {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for HostProcessHandle {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
+#[cfg(not(windows))]
 fn read_stderr_line(stderr: Option<ChildStderr>) -> Option<String> {
     let mut stderr = stderr?;
     let mut buf = Vec::new();

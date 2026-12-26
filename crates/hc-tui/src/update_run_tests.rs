@@ -1,7 +1,9 @@
 //! The installer pipeline and its process group, against real local
 //! processes (`sh`, `sleep`, `echo`) — never the network.
 use super::*;
+#[cfg(unix)]
 use crate::test_support::TestDir;
+#[cfg(unix)]
 use std::time::Instant;
 
 #[test]
