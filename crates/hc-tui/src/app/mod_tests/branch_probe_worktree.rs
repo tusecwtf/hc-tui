@@ -49,7 +49,7 @@ async fn group_worktrees_on_official_core_nests_linked_worktree_under_main() {
         workspace_menu(&mut app),
         [
             "Rename",
-            "Close",
+            "Close group",
             "New worktree",
             "Open worktree...",
             "Collapse"
@@ -96,7 +96,7 @@ async fn group_worktrees_on_official_core_nests_linked_worktree_under_main() {
         workspace_menu(&mut app),
         [
             "Rename",
-            "Close",
+            "Close group",
             "New worktree",
             "Open worktree...",
             "Expand"

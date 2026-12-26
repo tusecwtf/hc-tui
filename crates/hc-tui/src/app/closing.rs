@@ -117,35 +117,56 @@ impl App {
     }
 
     fn close_confirm(&mut self, action: Action, workspace_id: &str) {
-        let Some(space) = self
+        self.close_confirm_group(action, workspace_id, false);
+    }
+
+    fn close_confirm_group(&mut self, action: Action, workspace_id: &str, close_group: bool) {
+        let Some(snapshot) = self
             .projection
             .endpoints
             .iter()
             .filter_map(|e| e.snapshot.as_deref())
-            .flat_map(|s| &s.workspaces)
+            .find(|s| s.workspaces.iter().any(|w| w.workspace_id == workspace_id))
+        else {
+            return;
+        };
+        let Some(space) = snapshot
+            .workspaces
+            .iter()
             .find(|s| s.workspace_id == workspace_id)
         else {
             return;
         };
-        let count = self
-            .projection
-            .endpoints
+        let group_ids = if close_group {
+            super::context_menu_workspace::workspace_close_group_ids(snapshot, workspace_id)
+        } else {
+            vec![workspace_id.to_owned()]
+        };
+        let closes_group = group_ids.len() > 1;
+        let count = snapshot
+            .panes
             .iter()
-            .filter_map(|e| e.snapshot.as_deref())
-            .flat_map(|s| &s.panes)
-            .filter(|p| p.workspace_id == workspace_id)
+            .filter(|p| group_ids.iter().any(|id| id == &p.workspace_id))
             .count();
-        let detail = format!(
-            "{} — {} {}",
-            space.label,
-            count,
-            if count == 1 { "pane" } else { "panes" }
-        );
+        let panes = if count == 1 {
+            "1 pane".to_owned()
+        } else {
+            format!("{count} panes")
+        };
+        let scope = if closes_group {
+            format!("{} workspaces, {panes}", group_ids.len())
+        } else {
+            panes
+        };
         self.open_dialog(
             Target::Close(action),
             Body::Confirm(Confirm {
-                title: "Close workspace?".into(),
-                detail,
+                title: if closes_group {
+                    "Close worktree group?".into()
+                } else {
+                    "Close workspace?".into()
+                },
+                detail: format!("{} — {scope}", space.label),
             }),
         );
     }
@@ -239,23 +260,33 @@ impl App {
         }
     }
 
-    /// `request_workspace_close`: kill every pane of the workspace (close
-    /// group is identical for a single root), with the same confirmation.
+    /// `request_workspace_close`: kill every pane of the workspace — or the
+    /// whole parent + linked-worktree group when `workspace_close_is_group`
+    /// holds — with the same confirmation.
     pub(super) fn close_workspace(&mut self, workspace_id: &str) {
-        let ids = self
+        let Some(snapshot) = self
             .projection
             .endpoints
             .iter()
             .filter_map(|e| e.snapshot.as_deref())
-            .flat_map(|s| &s.panes)
-            .filter(|p| p.workspace_id == workspace_id)
+            .find(|s| s.workspaces.iter().any(|w| w.workspace_id == workspace_id))
+        else {
+            return;
+        };
+        let group_ids =
+            super::context_menu_workspace::workspace_close_group_ids(snapshot, workspace_id);
+        let closes_group = group_ids.len() > 1;
+        let ids = snapshot
+            .panes
+            .iter()
+            .filter(|p| group_ids.iter().any(|id| id == &p.workspace_id))
             .map(|p| p.pane_id.clone())
             .collect::<Vec<_>>();
         let Some(action) = self.close_action(workspace_id, None, ids) else {
             return;
         };
         if self.shell.confirm_close {
-            self.close_confirm(action, workspace_id);
+            self.close_confirm_group(action, workspace_id, closes_group);
         } else {
             self.submit_action(action);
         }
