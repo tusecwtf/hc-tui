@@ -100,6 +100,84 @@ pub(super) struct WindowsTranslator {
     mouse_buttons: MouseButtons,
 }
 
+/// Decision for a native Win32 `Ctrl+Shift+V` text-paste guard.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PasteChordAction {
+    /// Not part of a held `Ctrl+Shift+V` gesture; translate normally.
+    Pass,
+    /// First press of `Ctrl+Shift+V`; read clipboard text and emit `UiEvent::Paste`.
+    TriggerTextPaste,
+    /// Held repeat or matching release of a consumed `Ctrl+Shift+V`; swallow it.
+    Consume,
+}
+
+/// Tracks a consumed native `Ctrl+Shift+V` gesture so key repeats and the
+/// matching `V` key-up do not re-trigger paste or leak a stray release.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Default)]
+pub(super) struct WindowsPasteGuard {
+    held_vk_v: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl WindowsPasteGuard {
+    pub(super) fn on_focus(&mut self, focused: bool) {
+        if !focused {
+            self.held_vk_v = false;
+        }
+    }
+
+    pub(super) fn classify(&mut self, key: WinKeyRecord) -> PasteChordAction {
+        if key.vk != 0x56 {
+            return PasteChordAction::Pass;
+        }
+        if !key.key_down {
+            return if std::mem::take(&mut self.held_vk_v) {
+                PasteChordAction::Consume
+            } else {
+                PasteChordAction::Pass
+            };
+        }
+        if self.held_vk_v {
+            return PasteChordAction::Consume;
+        }
+        if is_windows_text_paste_chord(key) {
+            self.held_vk_v = true;
+            PasteChordAction::TriggerTextPaste
+        } else {
+            PasteChordAction::Pass
+        }
+    }
+}
+
+/// Returns `true` for a native Win32 `Ctrl+Shift+V` press, excluding Alt/AltGr
+/// chords so international keyboard layouts never trigger clipboard paste.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn is_windows_text_paste_chord(key: WinKeyRecord) -> bool {
+    key.key_down
+        && key.vk == 0x56
+        && (key.control_key_state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) == 0
+        && (key.control_key_state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0
+        && (key.control_key_state & SHIFT_PRESSED) != 0
+}
+
+// Derived from herdr src/client/hc/ui/windows_clipboard.rs (Apache-2.0).
+/// Validates Windows clipboard text before turning it into `UiEvent::Paste`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn sanitize_clipboard_paste(text: &str) -> Result<Vec<u8>, &'static str> {
+    if text.len() > crate::app::input::MAX_INPUT_BYTES {
+        return Err("Clipboard text exceeds the input limit");
+    }
+    if text
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+    {
+        return Err("Clipboard text contains terminal control characters");
+    }
+    Ok(text.as_bytes().to_vec())
+}
+
 impl WindowsTranslator {
     /// Extracts modifier flags while treating Windows AltGr (`RIGHT_ALT + LEFT_CTRL`
     /// without `RIGHT_CTRL`) as a character shift rather than `Ctrl+Alt`.
@@ -169,8 +247,19 @@ impl WindowsTranslator {
                     action: Action::Release,
                 })))];
             }
-            if (0x41..=0x5A).contains(&key.vk) {
-                let ch = (key.vk as u8 + 32) as char;
+            let fallback = match key.vk {
+                0x41..=0x5A => Some((key.vk as u8 + 32) as char),
+                0x30..=0x39 => Some(key.vk as u8 as char),
+                _ => match key.unicode {
+                    0x1B => Some('['),
+                    0x1C => Some('\\'),
+                    0x1D => Some(']'),
+                    0x1E => Some('^'),
+                    0x1F => Some('_'),
+                    _ => oem_char.map(|c| c.to_ascii_lowercase()),
+                },
+            };
+            if let Some(ch) = fallback {
                 return vec![Translated::Ui(UiEvent::Key(TerminalKey::new(KeyInput {
                     key: Key::Char(ch),
                     mods,
@@ -922,6 +1011,91 @@ mod tests {
                 .with_text_commit()
                 .with_vt_bytes(b"@".to_vec()),
             ))]
+        );
+    }
+
+    #[test]
+    fn key_up_falls_back_for_digits_oem_and_ctrl_punctuation() {
+        let mut tr = WindowsTranslator::default();
+        let digit = single_key(tr.translate_key(
+            WinKeyRecord {
+                key_down: false,
+                repeat_count: 1,
+                vk: 0x35,
+                scan_code: 0x06,
+                unicode: 0,
+                control_key_state: LEFT_CTRL_PRESSED,
+            },
+            None,
+            false,
+        ));
+        assert_eq!(digit.input.key, Key::Char('5'));
+        assert_eq!(digit.input.mods, Mods::CTRL);
+        assert_eq!(digit.input.action, Action::Release);
+
+        let oem = single_key(tr.translate_key(
+            WinKeyRecord {
+                key_down: false,
+                repeat_count: 1,
+                vk: 0xBD,
+                scan_code: 0x0C,
+                unicode: 0,
+                control_key_state: LEFT_CTRL_PRESSED,
+            },
+            Some('-'),
+            false,
+        ));
+        assert_eq!(oem.input.key, Key::Char('-'));
+        assert_eq!(oem.input.action, Action::Release);
+
+        let ctrl_bracket = single_key(tr.translate_key(
+            WinKeyRecord {
+                key_down: false,
+                repeat_count: 1,
+                vk: 0xDB,
+                scan_code: 0x1A,
+                unicode: 0x1B,
+                control_key_state: LEFT_CTRL_PRESSED,
+            },
+            None,
+            false,
+        ));
+        assert_eq!(ctrl_bracket.input.key, Key::Char('['));
+        assert_eq!(ctrl_bracket.input.action, Action::Release);
+    }
+
+    #[test]
+    fn paste_guard_triggers_once_ignores_altgr_and_sanitizes() {
+        let mut guard = WindowsPasteGuard::default();
+        let chord = key(0x56, 0x16, LEFT_CTRL_PRESSED | SHIFT_PRESSED);
+        let release = WinKeyRecord {
+            key_down: false,
+            ..chord
+        };
+        assert_eq!(guard.classify(chord), PasteChordAction::TriggerTextPaste);
+        assert_eq!(guard.classify(chord), PasteChordAction::Consume);
+        assert_eq!(guard.classify(release), PasteChordAction::Consume);
+        assert_eq!(guard.classify(release), PasteChordAction::Pass);
+
+        let alt_gr = key(
+            0x56,
+            0x16,
+            LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED | SHIFT_PRESSED,
+        );
+        assert_eq!(guard.classify(alt_gr), PasteChordAction::Pass);
+
+        assert_eq!(guard.classify(chord), PasteChordAction::TriggerTextPaste);
+        guard.on_focus(false);
+        assert_eq!(guard.classify(release), PasteChordAction::Pass);
+
+        assert_eq!(
+            sanitize_clipboard_paste("line1\n\tline2"),
+            Ok(b"line1\n\tline2".to_vec())
+        );
+        assert!(sanitize_clipboard_paste("bad\x1b[31m").is_err());
+        assert!(sanitize_clipboard_paste("bad\r").is_err());
+        assert!(
+            sanitize_clipboard_paste(&"x".repeat(crate::app::input::MAX_INPUT_BYTES + 1)).is_err()
         );
     }
 }

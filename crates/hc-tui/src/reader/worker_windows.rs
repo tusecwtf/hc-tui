@@ -20,15 +20,17 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Console::{
     CONSOLE_SCREEN_BUFFER_INFO, FOCUS_EVENT, GetConsoleMode, GetConsoleScreenBufferInfo,
-    GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD, KEY_EVENT, MOUSE_EVENT,
-    ReadConsoleInputW, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, WINDOW_BUFFER_SIZE_EVENT,
+    GetConsoleWindow, GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD, KEY_EVENT,
+    MOUSE_EVENT, ReadConsoleInputW, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, WINDOW_BUFFER_SIZE_EVENT,
 };
 use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindowVisible};
 
 use super::control::{APPEARANCE, CELL_SIZE, COLORS, Control, Delivery, MOUSE_CHANGED};
 use super::windows_translate::{
-    Translated, WinKeyRecord, WinMouseRecord, WindowsTranslator, push_coalesced_mouse,
+    PasteChordAction, Translated, WinKeyRecord, WinMouseRecord, WindowsPasteGuard,
+    WindowsTranslator, push_coalesced_mouse, sanitize_clipboard_paste,
 };
 use crate::app::input::{MouseEventKind, MouseInput};
 use crate::app::{Probe, UiEvent};
@@ -164,12 +166,29 @@ enum FlushOutcome {
     Closed,
 }
 
+// Derived from herdr src/client/hc/ui/windows_clipboard.rs (Apache-2.0).
+fn foreground_console_active() -> bool {
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_null() {
+        return false;
+    }
+    // A pseudoconsole's HWND is hidden; only reject queued keys for a visible
+    // classic console window that is no longer in the foreground.
+    let console = unsafe { GetConsoleWindow() };
+    if !console.is_null() && unsafe { IsWindowVisible(console) } != 0 && console != foreground {
+        return false;
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drain_console_records(
     handle: HANDLE,
     records: &mut [INPUT_RECORD; 64],
     raw_buf: &mut Vec<u8>,
     translator: &mut WindowsTranslator,
+    paste_guard: &mut WindowsPasteGuard,
+    focused: &mut bool,
     framer: &mut RawInputByteFramer,
     probed_flags: &mut Option<u16>,
     primary_attributes: &mut bool,
@@ -181,7 +200,8 @@ fn drain_console_records(
     last_sent_mouse: &mut Option<MouseInput>,
     probe: &Arc<Probe>,
 ) -> io::Result<()> {
-    let mouse_enabled = crate::term::windows_mouse_capture_enabled();
+    let mouse_enabled = crate::term::windows_mouse_capture_enabled()
+        && !crate::term::windows_uses_vt_mouse_reporting();
     let mut total = 0usize;
     while total < MAX_DRAIN_PER_WAKE {
         let mut available = 0u32;
@@ -246,7 +266,10 @@ fn drain_console_records(
                         last_sent_mouse,
                     );
                     let focus = unsafe { rec.Event.FocusEvent };
-                    if let Translated::Ui(ev) = translator.translate_focus(focus.bSetFocus != 0) {
+                    let is_focused = focus.bSetFocus != 0;
+                    *focused = is_focused;
+                    paste_guard.on_focus(is_focused);
+                    if let Translated::Ui(ev) = translator.translate_focus(is_focused) {
                         push_event(pending, Decoded::Ui(ev), last_sent_mouse);
                     }
                 }
@@ -286,6 +309,46 @@ fn drain_console_records(
                         unicode,
                         control_key_state: key.dwControlKeyState,
                     };
+                    match paste_guard.classify(win_key) {
+                        PasteChordAction::Consume => continue,
+                        PasteChordAction::TriggerTextPaste => {
+                            flush_raw(
+                                raw_buf,
+                                framer,
+                                probed_flags,
+                                primary_attributes,
+                                pending,
+                                deadline,
+                                last_sent_mouse,
+                            );
+                            if *focused && foreground_console_active() {
+                                match crate::clipboard::windows::read_text() {
+                                    Ok(Some(text)) => match sanitize_clipboard_paste(&text) {
+                                        Ok(bytes) => push_event(
+                                            pending,
+                                            Decoded::Ui(UiEvent::Paste(bytes)),
+                                            last_sent_mouse,
+                                        ),
+                                        Err(reason) => push_event(
+                                            pending,
+                                            Decoded::Ui(UiEvent::InputRejected(reason)),
+                                            last_sent_mouse,
+                                        ),
+                                    },
+                                    Ok(None) => {}
+                                    Err(_) => push_event(
+                                        pending,
+                                        Decoded::Ui(UiEvent::InputRejected(
+                                            "Windows clipboard text is unavailable",
+                                        )),
+                                        last_sent_mouse,
+                                    ),
+                                }
+                            }
+                            continue;
+                        }
+                        PasteChordAction::Pass => {}
+                    }
                     let oem_char = resolve_oem_char(win_key.vk, win_key.unicode);
                     let framer_active = !raw_buf.is_empty() || framer.needs_timeout();
                     for item in translator.translate_key(win_key, oem_char, framer_active) {
@@ -385,6 +448,8 @@ pub(super) fn run(
 ) -> io::Result<()> {
     let input = OwnedConsoleInput::open()?;
     let mut translator = WindowsTranslator::default();
+    let mut paste_guard = WindowsPasteGuard::default();
+    let mut focused = true;
     let mut framer = RawInputByteFramer::for_host_input();
     let mut probed_flags = None;
     let mut primary_attributes = false;
@@ -449,6 +514,8 @@ pub(super) fn run(
                             &mut records,
                             &mut raw_buf,
                             &mut translator,
+                            &mut paste_guard,
+                            &mut focused,
                             &mut framer,
                             &mut probed_flags,
                             &mut primary_attributes,
@@ -541,6 +608,8 @@ pub(super) fn run(
             &mut records,
             &mut raw_buf,
             &mut translator,
+            &mut paste_guard,
+            &mut focused,
             &mut framer,
             &mut probed_flags,
             &mut primary_attributes,
