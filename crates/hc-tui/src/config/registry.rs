@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use super::keybinds::{
     ActionKeybinds, BindingConfig, BindingTrigger, CustomCommandAction, CustomCommandKeybind,
     IndexedKeybind, KeyCombo, Keybinds, NavigateKeybinds, ParsedBinding, ResolvedBinding,
-    is_unmodified_printable, normalize_key_combo, parse_binding_string, parse_key_combo,
+    is_unmodified_printable, normalize_key_combo, parse_binding_string, parse_modifier_combo,
     parse_prefix_keys,
 };
 use super::{CommandKeybindType, Config, shell_command};
@@ -286,10 +286,6 @@ fn append_legacy_indexed_bindings(
             label: binding.label,
         });
     }
-}
-
-fn parse_modifier_combo(raw: &str) -> Option<KeyModifiers> {
-    parse_key_combo(raw.trim()).map(|(_, modifiers)| modifiers)
 }
 
 fn reject_navigate_binding(

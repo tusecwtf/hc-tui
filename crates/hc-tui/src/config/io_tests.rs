@@ -402,3 +402,58 @@ fn space_identity_marks_defaults_gates_on_compact_and_rejects_unknown() {
     );
     assert!(!bogus_live.diagnostics.is_empty());
 }
+
+#[test]
+fn legacy_indexed_modifier_combos_parse_and_preserve_default_switch_tab() {
+    use crate::config::BindingTrigger;
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    let loaded = load_text(
+        r#"
+[keys.indexed]
+tabs = "alt"
+workspaces = "ctrl"
+agents = "ctrl+shift"
+"#,
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    let (live, diags) = loaded.config.live_keybinds_with_diagnostics().unwrap();
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(live.keybinds.switch_tab.len(), 9);
+    assert_eq!(
+        live.keybinds.switch_tab[0].trigger,
+        BindingTrigger::Direct((KeyCode::Char('1'), KeyModifiers::ALT))
+    );
+    assert_eq!(live.keybinds.switch_workspace.len(), 9);
+    assert_eq!(
+        live.keybinds.switch_workspace[8].trigger,
+        BindingTrigger::Direct((KeyCode::Char('9'), KeyModifiers::CONTROL))
+    );
+    assert_eq!(live.keybinds.focus_agent.len(), 9);
+    assert_eq!(
+        live.keybinds.focus_agent[0].trigger,
+        BindingTrigger::Direct((
+            KeyCode::Char('1'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        ))
+    );
+
+    // When only workspaces/agents are configured, default prefix+1..9 switch_tab remains intact.
+    let partial = load_text(
+        r#"
+[keys.indexed]
+workspaces = "ctrl"
+agents = "ctrl+shift"
+"#,
+    );
+    assert!(partial.diagnostics.is_empty(), "{:?}", partial.diagnostics);
+    let (live, diags) = partial.config.live_keybinds_with_diagnostics().unwrap();
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(live.keybinds.switch_tab.len(), 9);
+    assert_eq!(
+        live.keybinds.switch_tab[0].trigger,
+        BindingTrigger::Prefix((KeyCode::Char('1'), KeyModifiers::empty()))
+    );
+    assert_eq!(live.keybinds.switch_workspace.len(), 9);
+    assert_eq!(live.keybinds.focus_agent.len(), 9);
+}

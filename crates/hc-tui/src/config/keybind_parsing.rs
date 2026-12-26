@@ -172,7 +172,7 @@ pub(super) fn parse_range_modifiers(s: &str) -> Option<KeyModifiers> {
     saw_range.then_some(modifiers)
 }
 
-pub(super) fn parse_modifier_combo(s: &str) -> Option<KeyModifiers> {
+pub(in crate::config) fn parse_modifier_combo(s: &str) -> Option<KeyModifiers> {
     let mut modifiers = KeyModifiers::empty();
     let parts: Vec<&str> = s.split('+').collect();
     if parts.is_empty() {
