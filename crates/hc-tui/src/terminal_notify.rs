@@ -10,6 +10,7 @@ pub enum TerminalNotificationBackend {
     Iterm2,
     Kitty,
     WezTerm,
+    WindowsTerminal,
 }
 
 /// Inside tmux the sequence needs the `tmux;` passthrough wrapper.
@@ -20,19 +21,38 @@ pub fn in_tmux() -> bool {
 pub fn detect_backend() -> Option<TerminalNotificationBackend> {
     let term_program = std::env::var("TERM_PROGRAM").ok();
     let term = std::env::var("TERM").ok();
+    let kitty_window_id = std::env::var_os("KITTY_WINDOW_ID").is_some();
+    let wt_session = std::env::var_os("WT_SESSION").is_some_and(|v| !v.is_empty());
+    detect_backend_for_env(
+        term_program.as_deref(),
+        kitty_window_id,
+        wt_session,
+        term.as_deref(),
+    )
+}
 
-    match term_program.as_deref() {
+fn detect_backend_for_env(
+    term_program: Option<&str>,
+    kitty_window_id: bool,
+    wt_session: bool,
+    term: Option<&str>,
+) -> Option<TerminalNotificationBackend> {
+    match term_program {
         Some("ghostty") => return Some(TerminalNotificationBackend::Ghostty),
         Some("iTerm.app") => return Some(TerminalNotificationBackend::Iterm2),
         Some("WezTerm") => return Some(TerminalNotificationBackend::WezTerm),
         _ => {}
     }
 
-    if std::env::var_os("KITTY_WINDOW_ID").is_some() {
+    if kitty_window_id {
         return Some(TerminalNotificationBackend::Kitty);
     }
 
-    match term.as_deref() {
+    if wt_session {
+        return Some(TerminalNotificationBackend::WindowsTerminal);
+    }
+
+    match term {
         Some("xterm-ghostty") => Some(TerminalNotificationBackend::Ghostty),
         Some("xterm-kitty") => Some(TerminalNotificationBackend::Kitty),
         Some(term) if term.contains("wezterm") => Some(TerminalNotificationBackend::WezTerm),
@@ -52,7 +72,8 @@ pub fn notification_bytes(
     let sequence = match backend? {
         TerminalNotificationBackend::Ghostty
         | TerminalNotificationBackend::Iterm2
-        | TerminalNotificationBackend::WezTerm => build_osc9_notification(title, body),
+        | TerminalNotificationBackend::WezTerm
+        | TerminalNotificationBackend::WindowsTerminal => build_osc9_notification(title, body),
         TerminalNotificationBackend::Kitty => build_osc99_notification(title, body),
     };
     Some(if in_tmux {
@@ -232,6 +253,30 @@ mod tests {
     #[test]
     fn no_backend_produces_no_bytes() {
         assert!(notification_bytes(None, false, "t", None).is_none());
+    }
+
+    #[test]
+    fn detects_windows_terminal_and_emits_osc9() {
+        assert_eq!(
+            detect_backend_for_env(None, false, true, Some("xterm-256color")),
+            Some(TerminalNotificationBackend::WindowsTerminal)
+        );
+        assert_eq!(
+            detect_backend_for_env(None, false, false, Some("xterm-256color")),
+            None
+        );
+        assert_eq!(
+            detect_backend_for_env(Some("WezTerm"), false, true, None),
+            Some(TerminalNotificationBackend::WezTerm)
+        );
+        let bytes = notification_bytes(
+            Some(TerminalNotificationBackend::WindowsTerminal),
+            false,
+            "agent done",
+            Some("ws · 1"),
+        )
+        .expect("osc9 bytes");
+        assert_eq!(bytes, b"\x1b]9;agent done: ws \xc2\xb7 1\x1b\\");
     }
 
     #[test]
