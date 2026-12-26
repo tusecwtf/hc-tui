@@ -251,36 +251,54 @@ fn partial_marker_len(bytes: &[u8]) -> usize {
 
 /// Applies already-released bytes directly to the VT or armed observer
 /// repaint (bypassing `SyncOutput` so timed-out bytes cannot re-open a hold).
-pub(super) fn apply_ready(live: &mut Live, vt: &mut Option<Vt>, ready: &[u8], now: Instant) {
+/// Returns `true` when an active repaint completed with `Marker`/`Fallback`
+/// (or errored) and any stale pre-repaint `SyncOutput` hold should be cleared.
+pub(super) fn apply_ready(
+    live: &mut Live,
+    vt: &mut Option<Vt>,
+    ready: &[u8],
+    now: Instant,
+) -> bool {
     if ready.is_empty() {
-        return;
+        return false;
     }
     let Some(vt) = vt.as_mut() else {
-        return;
+        return false;
     };
     if let Some(repaint) = &mut live.repaint {
         match repaint.feed(vt, ready, now) {
-            Ok(repaint::Release::Marker) | Ok(repaint::Release::NotCore) => live.repaint = None,
+            Ok(repaint::Release::Marker) => {
+                live.repaint = None;
+                true
+            }
+            Ok(repaint::Release::NotCore) => {
+                live.repaint = None;
+                false
+            }
             Ok(repaint::Release::Fallback) => {
                 live.repaint = None;
                 live.paint_fallback = Some(paint_gate::PAINT_FALLBACK_REASON);
+                true
             }
-            Ok(repaint::Release::Waiting) => {}
+            Ok(repaint::Release::Waiting) => false,
             Err(error) => {
                 live.repaint = None;
                 live.vt_broken = Some(format!("appearance restore: {error}"));
+                true
             }
         }
     } else {
         live.note_live_output(ready, now);
         vt.feed(ready);
+        false
     }
 }
 
 /// Feeds one DATA chunk: a synchronized frame is held back until it
 /// closes, so the VT is only ever a complete frame; an armed observer
 /// repaint absorbs what it receives and restores appearance at its own
-/// marker. Free of `Pane` so the caller can keep its `Live` borrow.
+/// marker, bypassing `SyncOutput` so DEC 2026 can never trap `?9001l`.
+/// Free of `Pane` so the caller can keep its `Live` borrow.
 pub(super) fn feed(
     sync: &mut SyncOutput,
     live: &mut Live,
@@ -289,6 +307,20 @@ pub(super) fn feed(
     now: Instant,
     max_held: usize,
 ) -> FeedOutcome {
+    if live.repaint.is_some() {
+        if bytes.is_empty() {
+            return FeedOutcome::Held;
+        }
+        let clear_sync = apply_ready(live, vt, bytes, now);
+        if clear_sync {
+            sync.clear();
+        }
+        return if live.repaint.is_some() {
+            FeedOutcome::Held
+        } else {
+            FeedOutcome::Applied
+        };
+    }
     // The common case borrows the wire payload. Only an open or split
     // synchronization sequence needs to retain any bytes across calls.
     let buffered;
@@ -305,7 +337,7 @@ pub(super) fn feed(
     if ready.is_empty() {
         return FeedOutcome::Held;
     }
-    apply_ready(live, vt, ready, now);
+    let _ = apply_ready(live, vt, ready, now);
     if ready == BEGIN_MARKER || live.repaint.is_some() {
         FeedOutcome::Held
     } else {
@@ -368,8 +400,12 @@ impl Pane {
     }
 
     /// Feeds a frame whose bounded wait expired. `true` when bytes landed
-    /// — the pane must repaint.
+    /// — the pane must repaint. Never releases stale pre-repaint bytes into
+    /// an active observer repaint.
     pub(super) fn fire_sync_output(&mut self, now: Instant) -> bool {
+        if matches!(&self.state, State::Live(live) if live.repaint.is_some()) {
+            return false;
+        }
         let Some(bytes) = self.sync_output.release(now) else {
             return false;
         };

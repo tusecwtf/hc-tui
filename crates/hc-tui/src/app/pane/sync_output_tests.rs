@@ -292,3 +292,85 @@ fn remote_streaming_frame_refreshes_deadline_up_to_cap_while_idle_still_times_ou
     assert!(sync.release(idle_due - Duration::from_millis(1)).is_none());
     assert_eq!(sync.release(idle_due), Some(b"start-mid".to_vec()));
 }
+
+/// An open DEC 2026 frame (before or inside an active `live.repaint`) must
+/// never trap `?9001l`, and subsequent DEC 2026 frames continue buffering.
+#[tokio::test]
+async fn sync_output_does_not_trap_repaint_marker() {
+    let (accepted, mut reqs) = mpsc::channel(4);
+    let open: OpenAttach = Arc::new(move |params| {
+        let accepted = accepted.clone();
+        Box::pin(async move {
+            let (core, read, write) = crate::testcore::pair(64 * 1024);
+            accepted.send((core, params.clone())).await.unwrap();
+            Attach::open(read, write, None, &params).await
+        })
+    });
+    let (ev_tx, mut ev_rx) = mpsc::channel(64);
+    let mut pane = Pane::new(ev_tx, open);
+    pane.want(Some(Spec {
+        terminal: "t1".into(),
+        role: Role::Observe,
+    }));
+    let (mut core, _) = tokio::time::timeout(crate::testcore::DEADLINE, reqs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    core.serve_attach(crate::testcore::attach_result(
+        1,
+        crate::testcore::minimal_terminal(),
+        true,
+    ))
+    .await;
+    let t0 = Instant::now();
+    core.send_stream(1, hc_proto::frame::Kind::Data, b"old\x1b[?9001l")
+        .await;
+    while !pane.has_fresh_paint() {
+        let ev = tokio::time::timeout(crate::testcore::DEADLINE, ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        pane.on_event(ev, t0);
+    }
+
+    // Open a DEC 2026 frame before Output::Resize arms live.repaint.
+    pane.on_data(b"\x1b[?2026hstale-partial", t0);
+    assert!(pane.sync_output.holding());
+
+    // Resize arms live.repaint on Role::Observe.
+    pane.on_output(Output::Resize { cols: 80, rows: 24 }, t0);
+    assert!(matches!(&pane.state, State::Live(live) if live.repaint.is_some()));
+
+    // Timeout during active repaint must not release stale pre-repaint bytes.
+    assert!(!pane.fire_sync_output(t0 + SYNC_OUTPUT_TIMEOUT + Duration::from_secs(1)));
+
+    // Replacement paint containing its own DEC 2026 begin + ?9001l completes
+    // immediately in two chunks without waiting for 2026l.
+    assert_eq!(
+        pane.on_data(b"\x1b[?2026h\x18\x1b[!prepainted ", t0),
+        FeedOutcome::Held
+    );
+    assert_eq!(pane.on_data(b"done\x1b[?9001l", t0), FeedOutcome::Applied);
+    assert!(matches!(&pane.state, State::Live(live) if live.repaint.is_none()));
+    assert!(!pane.sync_output.holding());
+    let text: String = pane
+        .vt()
+        .unwrap()
+        .frame(0)
+        .unwrap()
+        .rows
+        .iter()
+        .flat_map(|row| row.cells.iter().map(|cell| cell.text.as_str()))
+        .collect();
+    assert!(text.contains("repainted done"), "{text:?}");
+    assert!(!text.contains("stale-partial"), "{text:?}");
+
+    // Normal DEC 2026 buffering works again after repaint completes.
+    assert_eq!(
+        pane.on_data(b"\x1b[?2026hheld-after", t0),
+        FeedOutcome::Held
+    );
+    assert!(pane.sync_output.holding());
+    assert_eq!(pane.on_data(b"\x1b[?2026l", t0), FeedOutcome::Applied);
+    assert!(!pane.sync_output.holding());
+}
