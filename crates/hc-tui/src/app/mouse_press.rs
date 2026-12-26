@@ -118,10 +118,10 @@ impl App {
             self.shell_state.agent_scroll = 0;
             return;
         }
-        // Machine rows: collapse toggle (or the active endpoint's row)
-        // toggles the endpoint section; other online rows would activate
-        // the endpoint — hc-tui is single-endpoint, so the toggle case
-        // is the reachable one.
+        // Machine rows: collapse toggle, status badge, or the active endpoint's
+        // row toggles the endpoint section; other online rows activate that
+        // endpoint, and unavailable rows surface a notice (matching herdr's
+        // `handle_endpoint_machine_click`).
         if let Some(hit) = hits.machines.iter().find(|h| contains(h.rect, point)) {
             let id = hit.endpoint_id.clone();
             if contains(hit.collapse_toggle, point)
@@ -132,6 +132,35 @@ impl App {
                     self.shell_state.collapsed_endpoints.insert(id);
                 }
                 self.persist_chrome_preferences();
+            } else if id.is_local() || self.endpoint_is_online(&id) {
+                let target_pane = self
+                    .projection
+                    .endpoints
+                    .iter()
+                    .find(|ep| ep.endpoint_id == id)
+                    .and_then(|ep| ep.snapshot.as_deref())
+                    .and_then(|snap| {
+                        snap.focused_pane_id.clone().or_else(|| {
+                            snap.workspaces
+                                .first()
+                                .and_then(|ws| {
+                                    snap.panes
+                                        .iter()
+                                        .find(|p| p.tab_id == ws.active_tab_id)
+                                        .map(|p| p.pane_id.clone())
+                                })
+                                .or_else(|| snap.panes.first().map(|p| p.pane_id.clone()))
+                        })
+                    });
+                if let Some(pane_id) = target_pane {
+                    self.focus_pane(pane_id);
+                } else {
+                    let label = self.machine_row_label(&id);
+                    self.show_notice("Machine unavailable", &format!("{label} has no open panes"));
+                }
+            } else {
+                let label = self.machine_row_label(&id);
+                self.show_notice("Machine unavailable", &format!("{label} is not ready"));
             }
             return;
         }
@@ -292,5 +321,148 @@ impl App {
             }
             self.focus_pane(hit.pane_id.clone());
         }
+    }
+
+    fn machine_row_label(&self, id: &crate::chrome::snapshot::ClientEndpointId) -> String {
+        self.projection
+            .endpoints
+            .iter()
+            .find(|ep| &ep.endpoint_id == id)
+            .map(|ep| ep.label.clone())
+            .unwrap_or_else(|| match id {
+                crate::chrome::snapshot::ClientEndpointId::Local => "Local".to_owned(),
+                crate::chrome::snapshot::ClientEndpointId::Remote(name) => name.clone(),
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chrome::render::MachineHit;
+    use crate::chrome::snapshot::{
+        ClientEndpointId, ClientEndpointStatus, ClientShellEndpoint, ClientShellPane,
+        ClientShellSnapshot, ClientShellWorkspace,
+    };
+    use ratatui::layout::Rect;
+
+    fn snap_with_pane(pane_id: &str, ws_id: &str) -> ClientShellSnapshot {
+        ClientShellSnapshot {
+            boot_id: "1".into(),
+            revision: 1,
+            focused_workspace_id: Some(ws_id.into()),
+            focused_tab_id: Some(format!("{ws_id}/tab:1")),
+            focused_pane_id: Some(pane_id.into()),
+            tab_bar_right: Vec::new(),
+            tab_bar_right_separator: String::new(),
+            agent_order: Vec::new(),
+            agent_view_label: None,
+            workspaces: vec![ClientShellWorkspace {
+                workspace_id: ws_id.into(),
+                active_tab_id: format!("{ws_id}/tab:1"),
+                new_workspace_cwd: "/home/user/acme-shop".into(),
+                number: 1,
+                label: "acme-shop".into(),
+                custom_label: false,
+                branch: None,
+                git_ahead_behind: None,
+                tokens: Vec::new(),
+                checkout: None,
+                worktree: None,
+                focused: true,
+                agent_status: crate::chrome::status::AgentStatus::Unknown,
+            }],
+            tabs: Vec::new(),
+            panes: vec![ClientShellPane {
+                pane_id: pane_id.into(),
+                workspace_id: ws_id.into(),
+                tab_id: format!("{ws_id}/tab:1"),
+                label: None,
+                cwd: Some("/home/user/acme-shop".into()),
+                foreground_cwd: None,
+                focused: true,
+                right_click_passthrough: false,
+            }],
+            agents: Vec::new(),
+            commands: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn non_active_machine_row_click_switches_online_and_notifies_offline() {
+        let mut app = crate::app::tests::app();
+        let remote_id = ClientEndpointId::Remote("host-a".into());
+        let offline_id = ClientEndpointId::Remote("host-b".into());
+        app.projection.active_endpoint_id = ClientEndpointId::Local;
+        app.projection.endpoints = vec![
+            ClientShellEndpoint {
+                endpoint_id: ClientEndpointId::Local,
+                label: "Local".into(),
+                status: ClientEndpointStatus::Online,
+                detail: None,
+                snapshot: Some(Box::new(snap_with_pane("t1", "ws-local"))),
+                snapshot_generation: Some(1),
+                agent_recency: Default::default(),
+            },
+            ClientShellEndpoint {
+                endpoint_id: remote_id.clone(),
+                label: "host-a".into(),
+                status: ClientEndpointStatus::Online,
+                detail: None,
+                snapshot: Some(Box::new(snap_with_pane("host-a/t7", "ws-remote"))),
+                snapshot_generation: Some(1),
+                agent_recency: Default::default(),
+            },
+            ClientShellEndpoint {
+                endpoint_id: offline_id.clone(),
+                label: "host-b".into(),
+                status: ClientEndpointStatus::Attention,
+                detail: None,
+                snapshot: None,
+                snapshot_generation: Some(1),
+                agent_recency: Default::default(),
+            },
+        ];
+        app.hit_map.machines = vec![
+            MachineHit {
+                rect: Rect::new(0, 2, 20, 1),
+                status_badge: Rect::default(),
+                collapse_toggle: Rect::new(0, 2, 2, 1),
+                endpoint_id: remote_id,
+            },
+            MachineHit {
+                rect: Rect::new(0, 4, 20, 1),
+                status_badge: Rect::default(),
+                collapse_toggle: Rect::new(0, 4, 2, 1),
+                endpoint_id: offline_id,
+            },
+        ];
+
+        app.mouse_press(
+            &MouseInput {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 6,
+                row: 4,
+                mods: hc_vt::Mods::NONE,
+                sgr_position: None,
+            },
+            None,
+        );
+        assert_eq!(
+            app.notice.as_ref().map(|n| n.body.as_str()),
+            Some("host-b is not ready")
+        );
+
+        app.mouse_press(
+            &MouseInput {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 6,
+                row: 2,
+                mods: hc_vt::Mods::NONE,
+                sgr_position: None,
+            },
+            None,
+        );
+        assert_eq!(app.focused.as_deref(), Some("host-a/t7"));
     }
 }
