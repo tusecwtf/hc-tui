@@ -114,6 +114,21 @@ pub(super) fn draw_terminal_region(
     let surface = cache.as_mut().expect("surface initialized above");
     surface.reproject(source);
     if !frame.rows.is_empty() {
+        // Seed Kitty U=1 placeholder continuation state from clipped left
+        // columns only when at least one dirty row begins with U+10EEEE.
+        let prefix_rows = if source.x > 0
+            && frame.rows.iter().any(|row| {
+                row.cells.first().is_some_and(|cell| {
+                    cell.text
+                        .starts_with(crate::kitty_graphics::KITTY_PLACEHOLDER_CHAR)
+                })
+            }) {
+            vt.viewport_region(0..source.x, source.y..source.bottom(), true, |_| true)
+                .ok()
+                .map(|(prefix, _)| prefix.rows)
+        } else {
+            None
+        };
         // One scratch row, including for a full update. No old frame queue,
         // no wholesale clear when hc redraws the same screen.
         let mut line = Buffer::empty(Rect::new(0, 0, source.width, 1));
@@ -124,6 +139,10 @@ pub(super) fn draw_terminal_region(
             if y >= source.height {
                 continue;
             }
+            let prev_placeholder = prefix_rows
+                .as_deref()
+                .and_then(|rows| rows.iter().find(|r| r.y == row.y))
+                .and_then(|prefix| seed_prev_placeholder(&prefix.cells, source.x));
             line.reset();
             paint_row(
                 &mut line,
@@ -132,6 +151,8 @@ pub(super) fn draw_terminal_region(
                 &frame,
                 &paint,
                 source.width,
+                source.x,
+                prev_placeholder,
             );
             mark_row_wide_tail_slots(&mut line, 0);
             surface.patch_row(y, &mut line, vt);
@@ -176,10 +197,33 @@ pub(super) fn draw_terminal_region(
     )
 }
 
+fn seed_prev_placeholder(
+    prefix_cells: &[hc_vt::Cell],
+    origin_x: u16,
+) -> Option<crate::kitty_graphics::VirtualPlaceholderCell> {
+    let mut prev = None;
+    for (col, cell) in prefix_cells.iter().enumerate() {
+        if col >= usize::from(origin_x) {
+            break;
+        }
+        if cell
+            .text
+            .starts_with(crate::kitty_graphics::KITTY_PLACEHOLDER_CHAR)
+        {
+            prev = crate::kitty_graphics::parse_placeholder_cell(col as u16, cell, prev);
+        } else {
+            prev = None;
+        }
+    }
+    prev
+}
+
 /// Paint one VT row into a pane-local cache buffer: physical columns,
-/// spacer tails unwritten, wide heads blanked at the clip edge, and Kitty
-/// `U+10EEEE` virtual placeholder cells extracted & blanked so they never
-/// draw literal yellow fallback boxes.
+/// spacer tails unwritten (except when clipped at column 0 where background
+/// is preserved), wide heads blanked at the clip edge, and Kitty `U+10EEEE`
+/// virtual placeholder cells extracted & blanked so they never draw literal
+/// yellow fallback boxes.
+#[allow(clippy::too_many_arguments)]
 fn paint_row(
     surface: &mut Buffer,
     row_placeholders: &mut Vec<crate::kitty_graphics::VirtualPlaceholderCell>,
@@ -187,15 +231,24 @@ fn paint_row(
     frame: &hc_vt::Frame,
     paint: &Paint,
     max_cols: u16,
+    origin_x: u16,
+    initial_prev_placeholder: Option<crate::kitty_graphics::VirtualPlaceholderCell>,
 ) {
     row_placeholders.clear();
     let y = 0;
-    let mut prev_placeholder = None;
+    let mut prev_placeholder = initial_prev_placeholder;
     for (col, cell) in row.cells.iter().enumerate() {
         if col >= usize::from(max_cols) {
             break;
         }
         match cell.wide {
+            // Clipped left edge landed on a wide spacer tail: paint a blank
+            // with the cell's own style so its background color is preserved.
+            Wide::SpacerTail if col == 0 && origin_x > 0 => {
+                surface.set_string(0, y, " ", cell_style(frame, cell, paint));
+                prev_placeholder = None;
+                continue;
+            }
             // Covered by the wide head at col-1: paint nothing; the row
             // scan marks the slot Skip inside the cache.
             Wide::SpacerTail => continue,
@@ -212,10 +265,14 @@ fn paint_row(
             .text
             .starts_with(crate::kitty_graphics::KITTY_PLACEHOLDER_CHAR)
         {
+            let abs_col = origin_x.saturating_add(col as u16);
             if let Some(parsed) =
-                crate::kitty_graphics::parse_placeholder_cell(col as u16, cell, prev_placeholder)
+                crate::kitty_graphics::parse_placeholder_cell(abs_col, cell, prev_placeholder)
             {
-                row_placeholders.push(parsed);
+                row_placeholders.push(crate::kitty_graphics::VirtualPlaceholderCell {
+                    screen_col: col as u16,
+                    ..parsed
+                });
                 prev_placeholder = Some(parsed);
             } else {
                 prev_placeholder = None;
@@ -389,7 +446,7 @@ mod tests {
             host_fg: None,
             host_bg: None,
         };
-        paint_row(&mut buf, &mut ph, &row, &frame, &paint, 4);
+        paint_row(&mut buf, &mut ph, &row, &frame, &paint, 4, 0, None);
 
         assert_eq!(ph.len(), 2);
         assert_eq!(
@@ -416,5 +473,53 @@ mod tests {
         assert!(!buf[(0, 0)].modifier.contains(Modifier::UNDERLINED));
         assert!(!buf[(0, 0)].modifier.contains(Modifier::CROSSED_OUT));
         assert_eq!(buf[(2, 0)].symbol(), "A");
+    }
+
+    #[tokio::test]
+    async fn draw_terminal_region_seeds_placeholder_continuations_and_spacer_tail_bg() {
+        let mut vt = hc_vt::Vt::new(10, 2, 0);
+        // Row 0: image 7 placement 3 across cols 0..4 (col 0 specifies row=0, col=0;
+        // cols 1..3 omit diacritics as Kitty continuation cells).
+        vt.feed(
+            "\x1b[38;2;0;0;7m\x1b[58;2;0;0;3m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{10EEEE}\u{10EEEE}\x1b[0m"
+                .as_bytes(),
+        );
+        // Row 1: wide glyph with explicit background starting at col 1 (spacer tail at col 2).
+        vt.feed("\r\nA\x1b[48;2;12;34;56m中\x1b[0m".as_bytes());
+        let mut pane = crate::app::tests::app().new_pane();
+        pane.install_test_vt(vt);
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 2));
+        draw_terminal_region(
+            &mut pane,
+            Rect::new(0, 0, 4, 2),
+            &mut buf,
+            Instant::now(),
+            true,
+            (2, 0),
+        );
+
+        let row0 = &pane.cached_virtual_placeholders()[0];
+        assert_eq!(row0.len(), 2);
+        assert_eq!(
+            (
+                row0[0].screen_col,
+                row0[0].image_id,
+                row0[0].img_row,
+                row0[0].img_col
+            ),
+            (0, 7, 0, 2)
+        );
+        assert_eq!(
+            (
+                row0[1].screen_col,
+                row0[1].image_id,
+                row0[1].img_row,
+                row0[1].img_col
+            ),
+            (1, 7, 0, 3)
+        );
+        assert_eq!(buf[(0, 1)].symbol(), " ");
+        assert_eq!(buf[(0, 1)].bg, Color::Rgb(12, 34, 56));
     }
 }
