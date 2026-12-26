@@ -37,6 +37,21 @@ fn compact(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+fn is_volatile_chrome(raw: &str, compacted: &str) -> bool {
+    if raw
+        .chars()
+        .any(|c| ('\u{2800}'..='\u{28FF}').contains(&c) || matches!(c, '◐' | '◓' | '◑' | '◒'))
+    {
+        return true;
+    }
+    let total = compacted.chars().count();
+    let box_chars = compacted
+        .chars()
+        .filter(|c| ('\u{2500}'..='\u{257F}').contains(c))
+        .count();
+    total > 0 && box_chars * 4 > total
+}
+
 impl Checkpoint {
     fn capture(vt: &Vt, now: Instant) -> Option<Self> {
         if vt.alt_screen() != Ok(false) {
@@ -51,35 +66,45 @@ impl Checkpoint {
         let span = (bar.len as usize).min(64);
         let lines = vt.screen_line_window(end.saturating_sub(span), end).ok()?;
         let mut landmarks = Vec::new();
-        let collect = |rows: &[hc_vt::ScreenLineRow], landmarks: &mut Vec<String>| {
-            for row in rows.iter().rev() {
-                let text = compact(&row.text);
-                if text.len() < 6
-                    || text.chars().filter(|c| c.is_alphanumeric()).take(3).count() < 3
-                {
-                    continue;
+        let collect =
+            |rows: &[hc_vt::ScreenLineRow], skip_volatile: bool, landmarks: &mut Vec<String>| {
+                for row in rows.iter().rev() {
+                    let text = compact(&row.text);
+                    if text.len() < 6
+                        || text.chars().filter(|c| c.is_alphanumeric()).take(3).count() < 3
+                        || (skip_volatile && is_volatile_chrome(&row.text, &text))
+                    {
+                        continue;
+                    }
+                    let suffix = text
+                        .char_indices()
+                        .rev()
+                        .nth(LANDMARK_CHARS - 1)
+                        .map_or(0, |(i, _)| i);
+                    let mark = &text[suffix..];
+                    if !landmarks.iter().any(|s| s == mark) {
+                        landmarks.push(mark.to_owned());
+                    }
+                    if landmarks.len() == 2 {
+                        break;
+                    }
                 }
-                let suffix = text
-                    .char_indices()
-                    .rev()
-                    .nth(LANDMARK_CHARS - 1)
-                    .map_or(0, |(i, _)| i);
-                let mark = &text[suffix..];
-                if !landmarks.iter().any(|s| s == mark) {
-                    landmarks.push(mark.to_owned());
-                }
-                if landmarks.len() == 2 {
-                    break;
-                }
-            }
-        };
-        collect(&lines, &mut landmarks);
+            };
         // Inline tools can park the cursor above a multi-line prompt or footer.
-        if landmarks.len() < 2
-            && end < bar.total as usize
-            && let Ok(below) = vt.screen_line_window(end, bar.total as usize)
-        {
-            collect(&below, &mut landmarks);
+        let below = (end < bar.total as usize)
+            .then(|| vt.screen_line_window(end, bar.total as usize).ok())
+            .flatten();
+        // Prefer stable transcript rows over ticking spinner/status or framed
+        // prompt chrome; fall back only if fewer than two stable lines exist.
+        for skip_volatile in [true, false] {
+            if landmarks.len() < 2 {
+                collect(&lines, skip_volatile, &mut landmarks);
+            }
+            if landmarks.len() < 2
+                && let Some(below_rows) = below.as_deref()
+            {
+                collect(below_rows, skip_volatile, &mut landmarks);
+            }
         }
         (!landmarks.is_empty()).then_some(Self {
             landmarks,

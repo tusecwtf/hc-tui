@@ -397,3 +397,44 @@ async fn legacy_non_size_control_sent_resize_preserves_pinned_breakpoint() {
         "expected pinned line {prefix:?}, got {text:?}"
     );
 }
+
+#[tokio::test]
+async fn inline_tool_with_ticking_spinner_status_releases_immediately_without_idle_wait() {
+    let (mut app, mut requests) = test_app(vec![make_term("t1", "tab", 1, 80, 24)]);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    app.focused = Some("t1".into());
+    app.reconcile_published_view();
+    let (mut core, _) = serve_next(&mut requests, &app).await;
+    let mut bytes = numbered(0..198);
+    bytes.extend_from_slice(
+        "stable-answer-198\r\nstable-answer-199\r\n────────────────────────────\r\n⠋ Working 12s · 42%\x1b[?9001l"
+            .as_bytes(),
+    );
+    core.send_stream(CH, Kind::Data, &bytes).await;
+    while !app.pane.has_fresh_paint() {
+        drive_one(&mut app).await;
+    }
+    draw_now(&mut app, &mut term);
+    assert!(rendered(&term).contains("Working 12s"));
+
+    fit(&mut app, &mut core).await;
+    let now = Instant::now();
+    feed(&mut app, &mut core, b"\x1b[2J\x1b[3J\x1b[Hrewinding", now).await;
+    draw_now(&mut app, &mut term);
+    assert!(app.pane.replaying());
+    assert!(rendered(&term).contains("stable-answer-199"));
+    assert!(!rendered(&term).contains("rewinding"));
+
+    let mut replayed = numbered(0..198);
+    replayed.extend_from_slice(
+        "stable-answer-198\r\nstable-answer-199\r\n────────────────────────────\r\n⠙ Working 13s · 43%"
+            .as_bytes(),
+    );
+    feed(&mut app, &mut core, &replayed, now).await;
+    draw_now(&mut app, &mut term);
+    assert!(
+        !app.pane.replaying(),
+        "ticking spinner status must not block immediate checkpoint release"
+    );
+    assert!(rendered(&term).contains("Working 13s"));
+}
