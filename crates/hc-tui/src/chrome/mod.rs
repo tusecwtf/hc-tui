@@ -194,6 +194,9 @@ pub struct ClientShellConfig {
     pub cjk_ime_agents: Vec<crate::config::agent::Agent>,
     /// DECSCUSR-mapped `(shape, blinking)` for the forced CJK IME cursor.
     pub cjk_ime_cursor_shape: (hc_vt::CursorShape, bool),
+    /// `[experimental] switch_ascii_input_source_in_prefix` — switch the host
+    /// input source to ASCII in prefix/navigation/resize/copy modes and overlays.
+    pub switch_ascii_input_source_in_prefix: bool,
     pub right_click_passthrough_modifiers: Option<hc_vt::Mods>,
     pub redraw_on_focus_gained: bool,
     pub prompt_new_tab_name: bool,
@@ -340,6 +343,9 @@ impl ClientShellConfig {
             cjk_ime_agent_filter_configured: !config.experimental.cjk_ime_agents.is_empty(),
             cjk_ime_agents: parse_cjk_ime_agents(&config.experimental.cjk_ime_agents),
             cjk_ime_cursor_shape: ime_cursor_shape(config.experimental.cjk_ime_cursor_shape),
+            switch_ascii_input_source_in_prefix: config
+                .experimental
+                .switch_ascii_input_source_in_prefix,
             worktree_directory: config.worktrees.directory.clone(),
             toast_delivery: ui.toast.delivery,
             toast_delay_seconds: ui.toast.delay_seconds,

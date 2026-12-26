@@ -85,6 +85,7 @@ impl App {
             next.cjk_ime_agent_filter_configured = previous.cjk_ime_agent_filter_configured;
             next.cjk_ime_agents = previous.cjk_ime_agents.clone();
             next.cjk_ime_cursor_shape = previous.cjk_ime_cursor_shape;
+            next.switch_ascii_input_source_in_prefix = previous.switch_ascii_input_source_in_prefix;
         } else {
             next.register_herdr_app_terminals =
                 loaded.config.experimental.register_herdr_app_terminals;
@@ -96,6 +97,10 @@ impl App {
                 crate::chrome::parse_cjk_ime_agents(&loaded.config.experimental.cjk_ime_agents);
             next.cjk_ime_cursor_shape =
                 crate::chrome::ime_cursor_shape(loaded.config.experimental.cjk_ime_cursor_shape);
+            next.switch_ascii_input_source_in_prefix = loaded
+                .config
+                .experimental
+                .switch_ascii_input_source_in_prefix;
         }
         // Reload does not reset startup preferences or a user's current collapse state.
         next.sidebar_start_collapsed = previous.sidebar_start_collapsed;
@@ -166,6 +171,7 @@ impl App {
             self.notice_unsupported_kitty_graphics();
         }
         self.prefix.reset();
+        self.reconcile_input_source();
         self.release_pane_mouse();
         self.chrome_drag = None;
         self.tab_press = None;
@@ -312,6 +318,7 @@ switch_ascii_input_source_in_prefix = true
             app.shell.cjk_ime_cursor_shape,
             (hc_vt::CursorShape::Bar, false)
         );
+        assert!(app.shell.switch_ascii_input_source_in_prefix);
 
         std::fs::write(
             &cfg,
@@ -329,6 +336,7 @@ switch_ascii_input_source_in_prefix = false
             app.shell.cjk_ime_cursor_shape,
             (hc_vt::CursorShape::Bar, false)
         );
+        assert!(app.shell.switch_ascii_input_source_in_prefix);
         assert!(app.shell.startup_config_diagnostic.is_some());
     }
 }

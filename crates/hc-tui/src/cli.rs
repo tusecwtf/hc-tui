@@ -259,6 +259,9 @@ async fn run_with_config(
         input_control.written(bytes);
         Ok(())
     }));
+    app.set_prefix_input_source(Box::new(
+        crate::app::input_source::RealPrefixInputSource::default(),
+    ));
     app.set_prefer_osc52(crate::selection::should_prefer_osc52());
     // Linux and macOS invoke native wl-copy/xclip/pbcopy directly inside
     // App::write_host_clipboard with OSC 52 fallback, so cli.rs only installs

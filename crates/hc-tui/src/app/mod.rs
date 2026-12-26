@@ -55,6 +55,8 @@ mod image_paste;
 mod init;
 pub(crate) mod input;
 mod input_dispatch;
+#[path = "../input_source.rs"]
+pub(crate) mod input_source;
 mod install_flow;
 mod keep;
 mod key_leases;
@@ -588,6 +590,7 @@ pub struct App {
     tab_cmd_tx: mpsc::Sender<tab_status::TabCommandResult>,
     tab_cmd_rx: mpsc::Receiver<tab_status::TabCommandResult>,
     outer_focused: Option<bool>,
+    input_source: input_source::InputSourceState,
     probe: Arc<Probe>,
 }
 

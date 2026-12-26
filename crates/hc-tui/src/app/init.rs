@@ -360,6 +360,7 @@ impl App {
             tab_cmd_tx,
             tab_cmd_rx,
             outer_focused: None,
+            input_source: input_source::InputSourceState::default(),
             probe,
         }
     }

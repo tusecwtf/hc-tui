@@ -219,6 +219,7 @@ impl App {
             self.previous_pane = before.clone();
             self.persist_focus();
         }
+        self.reconcile_input_source();
         dirty || self.focused != before || self.mode != mode_before
     }
 
