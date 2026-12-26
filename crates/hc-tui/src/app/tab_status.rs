@@ -1,7 +1,11 @@
 // Derived from herdr src/app/tab_bar_status.rs and platform/unix_common.rs (Apache-2.0).
 use super::*;
 use crate::config::TabBarRightEntryConfig;
+use std::path::PathBuf;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
+
+const MAX_COMMAND_LINE_BYTES: usize = 4096;
 
 #[derive(Debug, Default)]
 pub(super) struct TabCommandCache {
@@ -16,13 +20,19 @@ pub(super) struct TabCommandResult {
     pub output: Option<String>,
 }
 
-fn spawn_tab_command(command: String, timeout_secs: u64, tx: mpsc::Sender<TabCommandResult>) {
+fn spawn_tab_command(
+    command: String,
+    timeout_secs: u64,
+    cwd: Option<PathBuf>,
+    env: Vec<(String, String)>,
+    tx: mpsc::Sender<TabCommandResult>,
+) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
     let timeout = Duration::from_secs(timeout_secs.clamp(1, 3600));
     handle.spawn(async move {
-        let output = tokio::time::timeout(timeout, run_tab_command(&command))
+        let output = tokio::time::timeout(timeout, run_tab_command(&command, cwd, env))
             .await
             .ok()
             .flatten();
@@ -30,12 +40,47 @@ fn spawn_tab_command(command: String, timeout_secs: u64, tx: mpsc::Sender<TabCom
     });
 }
 
-async fn run_tab_command(command: &str) -> Option<String> {
+#[cfg(unix)]
+struct StatusProcessGroup {
+    pgid: libc::pid_t,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl StatusProcessGroup {
+    fn new(child: &tokio::process::Child) -> Option<Self> {
+        let pid = child.id()?;
+        let pgid = libc::pid_t::try_from(pid).ok()?;
+        Some(Self { pgid, armed: true })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StatusProcessGroup {
+    fn drop(&mut self) {
+        if self.armed && self.pgid > 0 {
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+async fn run_tab_command(
+    command: &str,
+    cwd: Option<PathBuf>,
+    env: Vec<(String, String)>,
+) -> Option<String> {
     let mut cmd = {
         #[cfg(unix)]
         {
             let mut c = tokio::process::Command::new("sh");
             c.arg("-c").arg(command);
+            c.process_group(0);
             c
         }
         #[cfg(windows)]
@@ -48,18 +93,175 @@ async fn run_tab_command(command: &str) -> Option<String> {
         }
     };
     cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
+        .envs(env)
         .kill_on_drop(true);
-    let out = cmd.output().await.ok()?;
-    if !out.status.success() {
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
+    let mut child = cmd.spawn().ok()?;
+    #[cfg(unix)]
+    let mut group = StatusProcessGroup::new(&child);
+    let stdout = child.stdout.take();
+    let read_output = async {
+        match stdout {
+            Some(stdout) => read_last_output_line(stdout).await.ok(),
+            None => Some(Vec::new()),
+        }
+    };
+    let (status, output) = tokio::join!(child.wait(), read_output);
+    #[cfg(unix)]
+    if let Some(group) = group.as_mut() {
+        group.disarm();
+    }
+    if !status.ok()?.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let first = text.lines().next().unwrap_or("");
-    sanitize_status_text(first)
+    command_output_text(&output?)
+}
+
+#[derive(Clone, Copy)]
+enum ControlSequenceState {
+    Text,
+    Escape,
+    EscapeIntermediate,
+    Csi,
+    Osc,
+    StString,
+}
+
+fn strip_terminal_control_sequences(value: &[u8]) -> Vec<u8> {
+    use ControlSequenceState::*;
+    let mut output = Vec::with_capacity(value.len());
+    let mut state = Text;
+    for &byte in value {
+        state = match (state, byte) {
+            (Text, b'\x1b') => Escape,
+            (Text, _) => {
+                output.push(byte);
+                Text
+            }
+            (Escape, b'[') => Csi,
+            (Escape, b']') => Osc,
+            (Escape, b'P' | b'X' | b'^' | b'_') => StString,
+            (Escape, 0x20..=0x2f) => EscapeIntermediate,
+            (Escape, 0x30..=0x7e) => Text,
+            (Escape, b'\x1b') => Escape,
+            (Escape, b'\x18' | b'\x1a') => Text,
+            (Escape, byte) if byte.is_ascii_control() => Escape,
+            (Escape, _) => {
+                output.push(byte);
+                Text
+            }
+            (EscapeIntermediate, 0x20..=0x2f) => EscapeIntermediate,
+            (EscapeIntermediate, 0x30..=0x7e) => Text,
+            (EscapeIntermediate, b'\x1b') => Escape,
+            (EscapeIntermediate, b'\x18' | b'\x1a') => Text,
+            (EscapeIntermediate, byte) if byte.is_ascii_control() => EscapeIntermediate,
+            (EscapeIntermediate, _) => {
+                output.push(byte);
+                Text
+            }
+            (Csi, 0x20..=0x3f) => Csi,
+            (Csi, 0x40..=0x7e) => Text,
+            (Csi, b'\x1b') => Escape,
+            (Csi, b'\x18' | b'\x1a') => Text,
+            (Csi, byte) if byte.is_ascii_control() => Csi,
+            (Csi, _) => {
+                output.push(byte);
+                Text
+            }
+            (Osc, b'\x07') => Text,
+            (Osc, b'\x1b') => Escape,
+            (Osc, b'\x18' | b'\x1a') => Text,
+            (Osc, _) => Osc,
+            (StString, b'\x1b') => Escape,
+            (StString, b'\x18' | b'\x1a') => Text,
+            (StString, _) => StString,
+        };
+    }
+    output
+}
+
+fn command_output_text(output: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(output);
+    let stripped = strip_terminal_control_sequences(text.as_bytes());
+    let text = String::from_utf8_lossy(&stripped);
+    text.lines().rev().find_map(sanitize_status_text)
+}
+
+async fn read_last_output_line(
+    mut stdout: tokio::process::ChildStdout,
+) -> std::io::Result<Vec<u8>> {
+    let mut current_line = Vec::new();
+    let mut last_non_empty = Vec::new();
+    let mut buffer = [0_u8; 1024];
+    loop {
+        let count = stdout.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        for &byte in &buffer[..count] {
+            if byte == b'\n' {
+                if command_output_text(&current_line).is_some() {
+                    last_non_empty = std::mem::take(&mut current_line);
+                } else {
+                    current_line.clear();
+                }
+            } else if current_line.len() < MAX_COMMAND_LINE_BYTES {
+                current_line.push(byte);
+            }
+        }
+    }
+    Ok(if command_output_text(&current_line).is_some() {
+        current_line
+    } else {
+        last_non_empty
+    })
 }
 
 impl App {
+    fn tab_command_context(&self) -> (Option<PathBuf>, Vec<(String, String)>) {
+        let mut env: Vec<(String, String)> = self.focused_command_env().into_iter().collect();
+        let snapshot = &self.projection.snapshot;
+        if let Some(ws_id) = snapshot.focused_workspace_id.as_deref() {
+            env.push(("HERDR_ACTIVE_WORKSPACE_ID".into(), ws_id.to_owned()));
+        }
+        if let Some(tab_id) = snapshot.focused_tab_id.as_deref() {
+            env.push(("HERDR_ACTIVE_TAB_ID".into(), tab_id.to_owned()));
+        }
+        let active_cwd = self
+            .focused
+            .as_deref()
+            .and_then(|id| {
+                env.push(("HERDR_ACTIVE_PANE_ID".into(), id.to_owned()));
+                self.view.inventory.get(id)
+            })
+            .map(|term| {
+                term.foreground
+                    .as_ref()
+                    .map(|fg| fg.cwd.as_str())
+                    .filter(|cwd| !cwd.is_empty())
+                    .unwrap_or(term.cwd.as_str())
+                    .to_owned()
+            })
+            .filter(|cwd| !cwd.is_empty())
+            .or_else(|| {
+                snapshot
+                    .focused_workspace_id
+                    .as_deref()
+                    .and_then(|ws_id| snapshot.workspaces.iter().find(|w| w.workspace_id == ws_id))
+                    .map(|ws| ws.new_workspace_cwd.clone())
+                    .filter(|cwd| !cwd.is_empty())
+            });
+        let cwd = active_cwd.and_then(|raw| {
+            env.push(("HERDR_ACTIVE_PANE_CWD".into(), raw.clone()));
+            let path = PathBuf::from(raw);
+            (self.projection.active_endpoint_id.is_local() && path.is_dir()).then_some(path)
+        });
+        (cwd, env)
+    }
     pub(super) fn active_tab_zoomed(&self) -> bool {
         self.projection
             .snapshot
@@ -142,10 +344,13 @@ impl App {
                         .last_run
                         .is_none_or(|last| now.saturating_duration_since(last) >= interval);
                     if due && !state.in_flight {
+                        let (cwd, env) = self.tab_command_context();
+                        let state = self.tab_cmd_cache.entry(command.clone()).or_default();
                         state.in_flight = true;
                         state.last_run = Some(now);
-                        spawn_tab_command(command.clone(), *timeout_seconds, tx);
+                        spawn_tab_command(command.clone(), *timeout_seconds, cwd, env, tx);
                     }
+                    let state = self.tab_cmd_cache.entry(command.clone()).or_default();
                     if let Some(last) = state.last_run {
                         let next_due = last + interval;
                         earliest_cmd =
@@ -369,5 +574,35 @@ mod tick_tests {
         assert!(segs[0].accent);
         assert_eq!(segs[1].text, "status-ok");
         assert!(!segs[1].accent);
+    }
+
+    #[test]
+    fn command_output_strips_ansi_osc_and_picks_last_non_empty_line() {
+        let raw = b"first\n\x1b]0;title\x07\x1b[32msecond\x1b[0m line\n   \n";
+        assert_eq!(
+            super::command_output_text(raw).as_deref(),
+            Some("second line")
+        );
+        let csi_and_st = b"\x1bP1$rfoo\x1b\\\x1b[1;31mfinal\x1b[m";
+        assert_eq!(
+            super::command_output_text(csi_and_st).as_deref(),
+            Some("final")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_tab_command_uses_cwd_env_and_caps_line_length() {
+        let dir = crate::test_support::TestDir::new("hctui-tab-status");
+        let cwd = dir.path().to_path_buf();
+        let out = super::run_tab_command(
+            "printf 'first\\n\\033[33m%s:%s\\033[0m\\n\\n' \"$PWD\" \"$HERDR_ACTIVE_WORKSPACE_ID\"",
+            Some(cwd.clone()),
+            vec![("HERDR_ACTIVE_WORKSPACE_ID".into(), "ws-42".into())],
+        )
+        .await;
+        let expected = format!("{}:ws-42", cwd.display());
+        let expected_trimmed: String = expected.chars().take(80).collect();
+        assert_eq!(out.as_deref(), Some(expected_trimmed.as_str()));
     }
 }
