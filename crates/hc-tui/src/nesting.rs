@@ -15,13 +15,20 @@ pub const ALLOW_ENV: &str = "HC_TUI_ALLOW_NESTED";
 /// that `endpoint` names. A remote or Docker endpoint, another session's
 /// socket and `HC_TUI_ALLOW_NESTED` never count as nesting.
 pub fn check(env: &Env, endpoint: &Endpoint) -> Result<(), String> {
-    let allowed = env
+    check_with_config(env, endpoint, false)
+}
+
+/// Same as [`check`], also honoring `[experimental].allow_nested`.
+pub fn check_with_config(env: &Env, endpoint: &Endpoint, allow_nested: bool) -> Result<(), String> {
+    let env_allowed = env
         .get(OsStr::new(ALLOW_ENV))
         .is_some_and(|value| !value.is_empty());
+    let allowed = allow_nested || env_allowed;
     match self_caller(env, endpoint) {
         Some(terminal) if !allowed => Err(format!(
             "hc-tui is already running inside hc terminal {terminal}; nesting is blocked. \
-             Detach first, or set {ALLOW_ENV}=1 to start a nested client anyway."
+             Detach first, set {ALLOW_ENV}=1, or set [experimental] allow_nested = true \
+             to start a nested client anyway."
         )),
         _ => Ok(()),
     }
@@ -113,5 +120,57 @@ mod tests {
         let mut env = env_with(INSIDE);
         env.insert(ALLOW_ENV.into(), "".into());
         assert!(check(&env, &local("/run/scratch/hc.sock")).is_err());
+    }
+
+    /// `[experimental].allow_nested = true` allows nesting without the env var.
+    #[test]
+    fn config_allow_nested_true_allows_nesting() {
+        let dir = crate::test_support::TestDir::new("hctui-nesting-true");
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, "[experimental]\nallow_nested = true\n").unwrap();
+        let loaded = crate::config::load(&cfg);
+        assert!(loaded.config.experimental.allow_nested);
+        assert!(
+            check_with_config(
+                &env_with(INSIDE),
+                &local("/run/scratch/hc.sock"),
+                loaded.config.experimental.allow_nested,
+            )
+            .is_ok()
+        );
+    }
+
+    /// Default config (`allow_nested = false`) blocks nesting when env is unset.
+    #[test]
+    fn config_allow_nested_false_blocks_without_env() {
+        let dir = crate::test_support::TestDir::new("hctui-nesting-false");
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, "[experimental]\nallow_nested = false\n").unwrap();
+        let loaded = crate::config::load(&cfg);
+        assert!(!loaded.config.experimental.allow_nested);
+        let message = check_with_config(
+            &env_with(INSIDE),
+            &local("/run/scratch/hc.sock"),
+            loaded.config.experimental.allow_nested,
+        )
+        .unwrap_err();
+        assert!(message.contains("already running inside"), "{message}");
+        assert!(message.contains("allow_nested = true"), "{message}");
+    }
+
+    /// `HC_TUI_ALLOW_NESTED=1` overrides `allow_nested = false`.
+    #[test]
+    fn env_override_beats_config_allow_nested_false() {
+        let mut env = env_with(INSIDE);
+        env.insert(ALLOW_ENV.into(), "1".into());
+        assert!(check_with_config(&env, &local("/run/scratch/hc.sock"), false).is_ok());
+    }
+
+    /// An empty env override does not cancel `allow_nested = true`.
+    #[test]
+    fn config_allow_nested_true_holds_when_env_is_empty() {
+        let mut env = env_with(INSIDE);
+        env.insert(ALLOW_ENV.into(), "".into());
+        assert!(check_with_config(&env, &local("/run/scratch/hc.sock"), true).is_ok());
     }
 }

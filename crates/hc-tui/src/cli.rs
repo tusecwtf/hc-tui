@@ -161,6 +161,15 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
     // The user's herdr config drives prefix + keybindings, read-only.
     let config_path = crate::config::config_path();
     let loaded = crate::config::load(&config_path);
+    run_with_config(endpoint, env, config_path, loaded).await
+}
+
+async fn run_with_config(
+    endpoint: &Endpoint,
+    env: &Env,
+    config_path: PathBuf,
+    loaded: crate::config::LoadedConfig,
+) -> Result<Option<PathBuf>, String> {
     let live = loaded.config.live_keybinds();
     let shell = crate::chrome::ClientShellConfig::from_config(
         &loaded.config,
@@ -337,8 +346,10 @@ pub async fn run_options(
         platform,
     )
     .map_err(|e| format!("endpoint: {e}"))?;
-    crate::nesting::check(env, &endpoint)?;
-    run(&endpoint, env).await
+    let config_path = crate::config::config_path();
+    let loaded = crate::config::load(&config_path);
+    crate::nesting::check_with_config(env, &endpoint, loaded.config.experimental.allow_nested)?;
+    run_with_config(&endpoint, env, config_path, loaded).await
 }
 
 #[cfg(test)]
