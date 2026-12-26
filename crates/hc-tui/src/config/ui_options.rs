@@ -74,6 +74,9 @@ pub struct UiConfig {
     pub window_title: String,
     /// Agent sidebar ordering. Saved values are "spaces" or "priority". Default: "priority".
     pub agent_panel_sort: AgentPanelSortConfig,
+    /// Legacy herdr 0.9.5 key accepted silently for config compatibility.
+    #[serde(rename = "agent_panel_scope")]
+    _legacy_agent_panel_scope: Option<LegacyAgentPanelScopeConfig>,
     /// Head each space's agents with the space's name when the agent panel
     /// is sorted by space, as the herdr app's grouped list does. Default: true.
     pub agent_panel_space_headers: bool,
@@ -161,6 +164,7 @@ impl Default for UiConfig {
             tab_bar_right_separator: " ".into(),
             window_title: super::window_title::default_window_title(),
             agent_panel_sort: AgentPanelSortConfig::Priority,
+            _legacy_agent_panel_scope: None,
             agent_panel_space_headers: true,
             nest_worker_terminals: true,
             fold_worker_helpers: true,
@@ -247,12 +251,20 @@ pub struct TerminalConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ExperimentalConfig {
+    /// Herdr 0.9.5 nesting override; hc-tui accepts and ignores it.
+    pub allow_nested: bool,
     /// Deprecated compatibility key for `terminal.kitty_graphics`.
     pub kitty_graphics: Option<bool>,
     /// While prefix mode is active, switch the host input source to ASCII.
     pub switch_ascii_input_source_in_prefix: bool,
     /// Herdr-side session history flag; hc-tui accepts and ignores it.
     pub pane_history: Option<bool>,
+    /// Herdr 0.9.5 CJK IME cursor-reveal flag; hc-tui accepts and ignores it.
+    pub reveal_hidden_cursor_for_cjk_ime: bool,
+    /// Herdr 0.9.5 CJK IME agent allowlist; hc-tui accepts and ignores it.
+    pub cjk_ime_agents: Vec<String>,
+    /// Herdr 0.9.5 CJK IME cursor shape; hc-tui accepts and ignores it.
+    pub cjk_ime_cursor_shape: ImeCursorShape,
     /// Opt-in: register newly created spaces and single-terminal tabs in `herdr-app`.
     pub register_herdr_app_terminals: bool,
 }

@@ -36,6 +36,10 @@ mod tab_rows_key_tests;
 #[path = "status_message_key_tests.rs"]
 mod status_message_key_tests;
 
+#[cfg(test)]
+#[path = "parity_tests.rs"]
+mod parity_tests;
+
 /// Top-level sections the reference config model recognizes. Sections
 /// hc-tui does not consume still count as known — they are ignored
 /// silently like the reference ignores sections this client skips, never
@@ -151,7 +155,7 @@ pub fn load(path: &Path) -> LoadedConfig {
                     .collect(),
                 None,
             ));
-            diagnostics.extend(config.collect_diagnostics());
+            diagnostics.extend(config.collect_diagnostics_for_config(path));
             LoadedConfig {
                 config,
                 diagnostics,

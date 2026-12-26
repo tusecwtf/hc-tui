@@ -139,6 +139,8 @@ pub struct Config {
     pub worktrees: WorktreesConfig,
     pub experimental: ExperimentalConfig,
     pub terminal: TerminalConfig,
+    /// `[remote]`: herdr 0.9.5 key set; accepted for compatibility.
+    pub remote: RemoteConfig,
     /// `[advanced]`: Herdr's scrollback budget and hc-tui's attach history.
     pub advanced: AdvancedConfig,
 }
@@ -178,6 +180,13 @@ impl Config {
     /// The reference `collect_diagnostics`: binding parse/conflict findings
     /// plus model-level checks for the surfaces hc-tui consumes.
     pub fn collect_diagnostics(&self) -> Vec<String> {
+        self.collect_diagnostics_for_config(&config_path())
+    }
+
+    pub(crate) fn collect_diagnostics_for_config(
+        &self,
+        config_path: &std::path::Path,
+    ) -> Vec<String> {
         let (prefix_diag, _, keybind_diags, _) = self.validated_keybinds();
         prefix_diag
             .into_iter()
@@ -186,11 +195,22 @@ impl Config {
             .chain(self.theme.diagnostics())
             .chain(tab_bar::tab_bar_right_diagnostics(&self.ui.tab_bar_right))
             .chain(self.invalid_sidebar_bounds_diagnostic())
+            .chain(self.unsupported_right_click_passthrough_diagnostic())
             .chain(self.invalid_file_link_opener_diagnostic())
             .chain(window_title::window_title_diagnostics(
                 &self.ui.window_title,
             ))
+            .chain(self.ui.sound.diagnostics_for_config(config_path))
             .collect()
+    }
+
+    pub(crate) fn unsupported_right_click_passthrough_diagnostic(&self) -> Option<String> {
+        let mods = self.ui.right_click_passthrough_modifiers()?;
+        mods.intersects(KeyModifiers::META | KeyModifiers::HYPER)
+            .then(|| {
+                "ui.right_click_passthrough_modifier uses unsupported modifier (meta/hyper); disabling passthrough"
+                    .into()
+            })
     }
 
     pub(crate) fn invalid_sidebar_bounds_diagnostic(&self) -> Option<String> {
@@ -245,6 +265,21 @@ impl Config {
             Err(std::iter::once(prefix_diag).chain(diagnostics).collect())
         } else {
             Ok((LiveKeybindConfig { prefix, keybinds }, diagnostics))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct RemoteConfig {
+    /// Herdr 0.9.5 SSH config management flag; hc-tui accepts and ignores it.
+    pub manage_ssh_config: bool,
+}
+
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self {
+            manage_ssh_config: true,
         }
     }
 }

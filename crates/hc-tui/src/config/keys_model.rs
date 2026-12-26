@@ -75,6 +75,7 @@ pub struct KeysConfigOverlay {
     pub split_vertical: Option<BindingConfig>,
     pub split_horizontal: Option<BindingConfig>,
     pub close_pane: Option<BindingConfig>,
+    #[serde(alias = "fullscreen")]
     pub zoom: Option<BindingConfig>,
     pub resize_mode: Option<BindingConfig>,
     pub resize_pane_left: Option<BindingConfig>,

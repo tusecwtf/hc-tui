@@ -95,6 +95,10 @@ pub(crate) fn is_unmodified_printable(combo: KeyCombo) -> bool {
 }
 
 pub fn format_key_combo(binding: KeyCombo) -> String {
+    format_key_combo_for_platform(binding, cfg!(target_os = "macos"))
+}
+
+pub(in crate::config) fn format_key_combo_for_platform(binding: KeyCombo, macos: bool) -> String {
     let (code, modifiers) = binding;
     let mut parts = Vec::new();
     if modifiers.contains(KeyModifiers::CONTROL) {
@@ -107,7 +111,7 @@ pub fn format_key_combo(binding: KeyCombo) -> String {
         parts.push("shift".to_string());
     }
     if modifiers.contains(KeyModifiers::SUPER) {
-        parts.push("super".to_string());
+        parts.push(if macos { "cmd" } else { "super" }.to_string());
     }
     if modifiers.contains(KeyModifiers::HYPER) {
         parts.push("hyper".to_string());

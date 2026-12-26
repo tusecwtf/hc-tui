@@ -48,6 +48,10 @@ impl App {
             UiEvent::Focus(focused) => {
                 self.outer_focused = Some(focused);
                 if focused {
+                    dirty = self.shell.redraw_on_focus_gained;
+                    if dirty {
+                        self.sched.mark_dirty(Instant::now());
+                    }
                     let now = Instant::now();
                     let due = self.last_focus_reassert.is_none_or(|last| {
                         now.saturating_duration_since(last) >= std::time::Duration::from_secs(1)
@@ -84,6 +88,7 @@ impl App {
                     if self.pane.has_size_mismatch() {
                         self.pane.take_control();
                     }
+                    dirty = true;
                     self.sched.mark_dirty(Instant::now());
                 }
             }

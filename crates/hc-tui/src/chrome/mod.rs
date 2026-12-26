@@ -186,6 +186,7 @@ pub struct ClientShellConfig {
     /// newly created workspaces and single-terminal tabs in `herdr-app`.
     pub register_herdr_app_terminals: bool,
     pub right_click_passthrough_modifiers: Option<hc_vt::Mods>,
+    pub redraw_on_focus_gained: bool,
     pub prompt_new_tab_name: bool,
     pub prompt_new_workspace_name: bool,
     pub confirm_close: bool,
@@ -298,20 +299,30 @@ impl ClientShellConfig {
             scrollback_limit_bytes: config.advanced.scrollback_limit_bytes,
             kitty_graphics: config.kitty_graphics_enabled(),
             kitty_graphics_explicit: config.kitty_graphics_explicit(),
-            right_click_passthrough_modifiers: ui.right_click_passthrough_modifiers().map(|mods| {
-                let mut value = hc_vt::Mods::NONE;
-                for (key, bit) in [
-                    (crossterm::event::KeyModifiers::SHIFT, hc_vt::Mods::SHIFT),
-                    (crossterm::event::KeyModifiers::CONTROL, hc_vt::Mods::CTRL),
-                    (crossterm::event::KeyModifiers::ALT, hc_vt::Mods::ALT),
-                    (crossterm::event::KeyModifiers::SUPER, hc_vt::Mods::SUPER),
-                ] {
-                    if mods.contains(key) {
-                        value = value.union(bit);
+            right_click_passthrough_modifiers: ui.right_click_passthrough_modifiers().and_then(
+                |mods| {
+                    let supported = crossterm::event::KeyModifiers::SHIFT
+                        | crossterm::event::KeyModifiers::CONTROL
+                        | crossterm::event::KeyModifiers::ALT
+                        | crossterm::event::KeyModifiers::SUPER;
+                    if !mods.difference(supported).is_empty() {
+                        return None;
                     }
-                }
-                value
-            }),
+                    let mut value = hc_vt::Mods::NONE;
+                    for (key, bit) in [
+                        (crossterm::event::KeyModifiers::SHIFT, hc_vt::Mods::SHIFT),
+                        (crossterm::event::KeyModifiers::CONTROL, hc_vt::Mods::CTRL),
+                        (crossterm::event::KeyModifiers::ALT, hc_vt::Mods::ALT),
+                        (crossterm::event::KeyModifiers::SUPER, hc_vt::Mods::SUPER),
+                    ] {
+                        if mods.contains(key) {
+                            value = value.union(bit);
+                        }
+                    }
+                    (!value.is_empty()).then_some(value)
+                },
+            ),
+            redraw_on_focus_gained: ui.redraw_on_focus_gained,
             prompt_new_tab_name: ui.prompt_new_tab_name,
             prompt_new_workspace_name: ui.prompt_new_workspace_name,
             confirm_close: ui.confirm_close,
