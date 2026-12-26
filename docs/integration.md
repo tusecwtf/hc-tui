@@ -28,8 +28,11 @@ HC_TUI_TEST_CORE=$PWD/target/test-core/herdr-core \
 a PTY over the same scratch isolation. It covers the default
 workspace of an empty core (with two clients as well), sidebar rows, attach and
 echo, pane cycling, tab and split creation, an OSC 7501 report, and a clean
-detach with restored terminal modes. It asserts only facts both cores share, so
-the same suite covers fork and official builds:
+detach with restored terminal modes. On Linux, the navigation cases run
+Bash probes with long scrollback. They count actual SIGWINCH signals in the
+children, compare core grids and check attach traffic and cell counters on
+two differently sized clients. Each client has its own temporary HOME and XDG
+directories. The same suite covers fork and official builds.
 
 ```sh
 HC_TUI_TEST_CORE=$(command -v hc) \
