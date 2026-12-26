@@ -99,6 +99,16 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
     let restart_ready = app.restart_ready.clone();
     let update_badge =
         crate::chrome::render::UpdateBadge::new(update_latest.as_deref(), restart_ready.as_deref());
+    let (dragged_workspace_id, workspace_drop_indicator_row) = match &app.chrome_drag {
+        Some(super::mouse::ChromeDrag::Workspace {
+            source_workspace_id,
+            target,
+        }) => (
+            Some(source_workspace_id.as_str()),
+            target.as_ref().map(|(_, row)| *row),
+        ),
+        _ => (None, None),
+    };
     let state = crate::chrome::render::ShellRenderState {
         machine_diagnostics: &app.shell_state.machine_diagnostics,
         endpoints: &app.projection.endpoints,
@@ -127,8 +137,8 @@ pub fn draw(app: &mut App, frame: &mut ratatui::Frame, now: Instant) {
         tab_drag_insert_index: app.tab_drag_index,
         selected_workspace_id: app.navigate_target.as_ref(),
         reveal_navigation_workspace: &mut app.shell_state.reveal_navigation_workspace,
-        dragged_workspace_id: None,
-        workspace_drop_indicator_row: None,
+        dragged_workspace_id,
+        workspace_drop_indicator_row,
         update_badge,
         compact: app
             .shell_state

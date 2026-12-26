@@ -1,5 +1,6 @@
 //! Rebase user intentions on the latest document after a CAS conflict.
-// Derived from herdr src/layout.rs and src/client/shell/actions.rs (Apache-2.0).
+// Derived from herdr src/layout.rs, src/client/shell/actions.rs,
+// and src/client/hc/model/operations.rs (Apache-2.0).
 use crate::layout::NavDirection;
 use crate::structure::{Document, Tree};
 use ratatui::layout::{Direction, Rect};
@@ -68,6 +69,11 @@ pub enum Change {
     MoveTab {
         tab_id: String,
         direction: isize,
+        fallback: Vec<String>,
+    },
+    MoveWorkspaceBlock {
+        workspace_ids: Vec<String>,
+        before_workspace_id: Option<String>,
         fallback: Vec<String>,
     },
 }
@@ -139,6 +145,15 @@ impl Edit {
                 direction: *direction,
                 fallback: fallback.clone(),
             },
+            Change::MoveWorkspaceBlock {
+                workspace_ids,
+                before_workspace_id,
+                fallback,
+            } => Change::MoveWorkspaceBlock {
+                workspace_ids: workspace_ids.clone(),
+                before_workspace_id: before_workspace_id.clone(),
+                fallback: fallback.clone(),
+            },
         };
         let incarnations = self
             .incarnations
@@ -183,7 +198,9 @@ impl Edit {
                     ..Default::default()
                 }
             }
-            Change::Name(_) | Change::MoveTab { .. } => LocalLayoutEffect::default(),
+            Change::Name(_) | Change::MoveTab { .. } | Change::MoveWorkspaceBlock { .. } => {
+                LocalLayoutEffect::default()
+            }
         }
     }
 
@@ -232,6 +249,39 @@ impl Edit {
             tab.root = None;
             document.focus = Some(terminal.clone());
             document.active.insert(self.space.clone(), self.tab.clone());
+            return Ok(());
+        }
+        if let Change::MoveWorkspaceBlock {
+            workspace_ids,
+            before_workspace_id,
+            fallback,
+        } = &self.change
+        {
+            let unique: BTreeSet<&str> = workspace_ids.iter().map(String::as_str).collect();
+            if workspace_ids.is_empty()
+                || unique.len() != workspace_ids.len()
+                || before_workspace_id
+                    .as_deref()
+                    .is_some_and(|id| unique.contains(id))
+            {
+                return Err("Invalid workspace block".into());
+            }
+            let machine_key = self.target_machine().unwrap_or_default().to_owned();
+            let order = document.workspace_order.entry(machine_key).or_default();
+            let mut next = fallback.clone();
+            for id in workspace_ids {
+                if !next.contains(id) {
+                    next.push(id.clone());
+                }
+            }
+            let live = next.clone();
+            next.retain(|id| !unique.contains(id.as_str()));
+            let insert_at = before_workspace_id
+                .as_ref()
+                .and_then(|target| next.iter().position(|id| id == target))
+                .unwrap_or(next.len());
+            next.splice(insert_at..insert_at, workspace_ids.iter().cloned());
+            merge_order(order, &live, next);
             return Ok(());
         }
         if let Change::MoveTab {
@@ -363,7 +413,7 @@ impl Edit {
                 tab.name = Some(name.clone());
                 focus = Some(terminal.clone());
             }
-            Change::MoveTab { .. } => unreachable!(),
+            Change::MoveTab { .. } | Change::MoveWorkspaceBlock { .. } => unreachable!(),
         }
         tab.root = Tree::from_layout(&layout, &ids);
         if tab.root.as_ref().is_none_or(|r| !r.valid()) {
@@ -469,4 +519,70 @@ pub(super) fn local_key(key: &str) -> Option<&str> {
 fn tab_key_from_space(space: &str, local_tab: &str) -> String {
     let local = local_key(space).unwrap_or(space);
     format!("{}{local_tab}", &space[..space.len() - local.len()])
+}
+
+/// Reorder only known entries, keeping opaque/stale IDs in place — matching
+/// herdr `src/client/hc/model/operations.rs::merge_order`.
+fn merge_order(order: &mut Vec<String>, live: &[String], next: Vec<String>) {
+    let mut next = next.into_iter();
+    for entry in &mut *order {
+        if live.contains(entry)
+            && let Some(id) = next.next()
+        {
+            *entry = id;
+        }
+    }
+    order.extend(next);
+}
+
+#[cfg(test)]
+mod move_workspace_tests {
+    use super::*;
+
+    #[test]
+    fn move_workspace_block_persists_order_and_keeps_stale_ids() {
+        let mut doc = Document::default();
+        doc.workspace_order.insert(
+            String::new(),
+            vec!["stale".into(), "w1".into(), "w2".into(), "w3".into()],
+        );
+        let edit = Edit {
+            tab: String::new(),
+            space: "0:/w3".into(),
+            fallback: Tree::pane("t1"),
+            incarnations: Default::default(),
+            change: Change::MoveWorkspaceBlock {
+                workspace_ids: vec!["w3".into(), "w2".into()],
+                before_workspace_id: Some("w1".into()),
+                fallback: vec!["w1".into(), "w2".into(), "w3".into()],
+            },
+        };
+        edit.apply(&mut doc).unwrap();
+        assert_eq!(
+            doc.workspace_order.get(""),
+            Some(&vec![
+                "stale".to_owned(),
+                "w3".to_owned(),
+                "w2".to_owned(),
+                "w1".to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn move_workspace_block_rejects_invalid_target_inside_block() {
+        let mut doc = Document::default();
+        let edit = Edit {
+            tab: String::new(),
+            space: "0:/w1".into(),
+            fallback: Tree::pane("t1"),
+            incarnations: Default::default(),
+            change: Change::MoveWorkspaceBlock {
+                workspace_ids: vec!["w1".into(), "w2".into()],
+                before_workspace_id: Some("w2".into()),
+                fallback: vec!["w1".into(), "w2".into()],
+            },
+        };
+        assert!(edit.apply(&mut doc).is_err());
+    }
 }

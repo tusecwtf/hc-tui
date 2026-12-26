@@ -113,6 +113,13 @@ pub(crate) fn merge_remote_owner(
         }
     }
 
+    let mut workspace_order = local_own.workspace_order.clone();
+    if let Some(owner_spaces) = owner.workspace_order.get("") {
+        workspace_order.insert(machine.to_owned(), owner_spaces.clone());
+    } else {
+        workspace_order.remove(machine);
+    }
+
     let mut adoptions = BTreeMap::new();
     for (k, a) in &owner.adoptions {
         if a.machine.is_none()
@@ -197,6 +204,7 @@ pub(crate) fn merge_remote_owner(
         tabs,
         order,
         active,
+        workspace_order,
         closed,
         adoptions,
         extra: BTreeMap::new(),

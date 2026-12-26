@@ -71,6 +71,8 @@ pub struct Document {
     pub order: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub active: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workspace_order: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub closed: BTreeMap<String, u64>,
     #[serde(default)]
@@ -87,6 +89,7 @@ impl Default for Document {
             tabs: BTreeMap::new(),
             order: BTreeMap::new(),
             active: BTreeMap::new(),
+            workspace_order: BTreeMap::new(),
             closed: BTreeMap::new(),
             adoptions: BTreeMap::new(),
             extra: BTreeMap::new(),

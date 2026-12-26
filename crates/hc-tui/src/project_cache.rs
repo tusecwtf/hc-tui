@@ -395,7 +395,13 @@ fn endpoint_document_in(
             return Arc::clone(&cache.document);
         }
     }
-    let document = match remote_source.as_deref().filter(|d| remote_hc_tui_ready(d)) {
+    // An initialized-as-null remote document (`read == true` with `value == Null`)
+    // means the remote never stored an `hc-tui` doc yet; keep local overrides and
+    // tombstones rather than wiping them against an empty default owner doc.
+    let document = match remote_source
+        .as_deref()
+        .filter(|d| remote_hc_tui_ready(d) && !d.value.is_null())
+    {
         Some(remote) => match structure::Document::decode_ref(&remote.value) {
             Ok(owner) => Arc::new(structure::scope::merge_remote_owner(
                 &local_own, &owner, machine,
@@ -413,6 +419,28 @@ fn endpoint_document_in(
         },
     );
     document
+}
+
+fn ordered_spaces<'a>(
+    spaces: &'a [Space],
+    own: &structure::Document,
+    machine: Option<&str>,
+) -> std::borrow::Cow<'a, [Space]> {
+    let Some(order) = own
+        .workspace_order
+        .get(machine.unwrap_or_default())
+        .filter(|order| !order.is_empty())
+    else {
+        return std::borrow::Cow::Borrowed(spaces);
+    };
+    let mut ordered = spaces.to_vec();
+    ordered.sort_by_key(|space| {
+        order
+            .iter()
+            .position(|id| id == &space.id)
+            .unwrap_or(usize::MAX)
+    });
+    std::borrow::Cow::Owned(ordered)
 }
 
 /// `project_with`'s per-endpoint builder: reuse the cached snapshot when
@@ -482,8 +510,9 @@ fn endpoint(
                 (entry.snapshot.clone(), entry.layouts.clone())
             } else {
                 builds += 1;
+                let spaces = ordered_spaces(&entry.spaces, own, machine);
                 structured_snapshot_from_spaces(
-                    &entry.spaces,
+                    &spaces,
                     terms,
                     selected,
                     view.generation,
@@ -512,8 +541,9 @@ fn endpoint(
         machine,
         opts,
     ));
+    let ordered = ordered_spaces(&spaces, own, machine);
     let (snapshot, layouts) = structured_snapshot_from_spaces(
-        &spaces,
+        &ordered,
         terms,
         selected,
         view.generation,
@@ -554,3 +584,91 @@ mod tests;
 #[cfg(test)]
 #[path = "project_cache_options_tests.rs"]
 mod options_tests;
+
+#[cfg(test)]
+mod ui_sync_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn null_read_remote_doc_preserves_local_overrides_and_tombstones() {
+        let mut view = View::default();
+        let mut local_doc = structure::Document::default();
+        local_doc.closed.insert("host-a/t1".into(), 123);
+        local_doc
+            .workspace_order
+            .insert("host-a".into(), vec!["w2".into(), "w1".into()]);
+        let docs = std::sync::Arc::make_mut(&mut view.documents);
+        docs.insert(
+            DocKey {
+                machine: None,
+                name: "hc-tui".into(),
+            },
+            Arc::new(WatchDocument {
+                value: serde_json::to_value(&local_doc).unwrap(),
+                version: 1,
+                read: true,
+                fetching: false,
+                error: None,
+            }),
+        );
+        docs.insert(
+            DocKey {
+                machine: Some("host-a".into()),
+                name: "hc-tui".into(),
+            },
+            Arc::new(WatchDocument {
+                value: serde_json::Value::Null,
+                version: 0,
+                read: true,
+                fetching: false,
+                error: None,
+            }),
+        );
+        let mut cache = ProjectCache::default();
+        let resolved = cache.endpoint_document(&view, Some("host-a"));
+        assert_eq!(resolved.closed.get("host-a/t1"), Some(&123));
+        assert_eq!(
+            resolved.workspace_order.get("host-a"),
+            Some(&vec!["w2".to_owned(), "w1".to_owned()])
+        );
+    }
+
+    #[test]
+    fn workspace_order_reorders_projected_workspaces_and_invalidates_cache() {
+        let mut view = View::default();
+        let mut t1 = crate::sidebar::fixture::term("t1");
+        t1.cwd = "/home/user/alpha".into();
+        let mut t2 = crate::sidebar::fixture::term("t2");
+        t2.cwd = "/home/user/beta".into();
+        let mut inv = hc_proto::inventory::Inventory::default();
+        let _ = inv.replace(1, vec![t1, t2]);
+        view.inventory = Arc::new(inv);
+        view.generation = 1;
+
+        let mut cache = ProjectCache::default();
+        let first = cache.project_with(&view, Some("t1"), ReadOptions::default());
+        let w1 = first.snapshot.workspaces[0].workspace_id.clone();
+        let w2 = first.snapshot.workspaces[1].workspace_id.clone();
+        assert_eq!(first.snapshot.workspaces[0].label, "alpha");
+
+        std::sync::Arc::make_mut(&mut view.documents).insert(
+            DocKey {
+                machine: None,
+                name: "hc-tui".into(),
+            },
+            Arc::new(WatchDocument {
+                value: json!({"schema": 1, "workspace_order": {"": [w2, w1]}}),
+                version: 1,
+                read: true,
+                fetching: false,
+                error: None,
+            }),
+        );
+        assert!(!cache.is_unchanged_with(&view, Some("t1"), ReadOptions::default()));
+        let second = cache.project_with(&view, Some("t1"), ReadOptions::default());
+        assert_eq!(second.snapshot.workspaces[0].workspace_id, w2);
+        assert_eq!(second.snapshot.workspaces[1].workspace_id, w1);
+        assert_eq!(second.snapshot.workspaces[0].label, "beta");
+    }
+}

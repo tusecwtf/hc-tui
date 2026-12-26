@@ -258,3 +258,34 @@ fn windows_paths_use_last_directory_component_for_labels_and_jobs() {
         .expect("fg tab");
     assert_eq!(fg_tab.label, "pwsh.exe");
 }
+
+#[test]
+fn workspace_order_round_trips_and_merges_from_remote_owner() {
+    let mut owner = Document::default();
+    owner
+        .workspace_order
+        .insert(String::new(), vec!["space:1:b".into(), "space:1:a".into()]);
+    let encoded = serde_json::to_value(&owner).unwrap();
+    let decoded = Document::decode(encoded).unwrap();
+    assert_eq!(
+        decoded.workspace_order.get(""),
+        Some(&vec!["space:1:b".to_owned(), "space:1:a".to_owned()])
+    );
+
+    let mut local = Document::default();
+    local
+        .workspace_order
+        .insert(String::new(), vec!["local-1".into()]);
+    let merged = scope::merge_remote_owner(&local, &decoded, "host-a");
+    assert_eq!(
+        merged.workspace_order.get(""),
+        Some(&vec!["local-1".to_owned()])
+    );
+    assert_eq!(
+        merged.workspace_order.get("host-a"),
+        Some(&vec!["space:1:b".to_owned(), "space:1:a".to_owned()])
+    );
+    // Omitted when empty for backwards compatibility.
+    let empty = serde_json::to_value(Document::default()).unwrap();
+    assert!(empty.get("workspace_order").is_none());
+}

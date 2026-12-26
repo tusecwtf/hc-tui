@@ -42,6 +42,10 @@ pub(crate) enum ChromeDrag {
     },
     SidebarWidth,
     SidebarSection,
+    Workspace {
+        source_workspace_id: String,
+        target: Option<(Option<String>, u16)>,
+    },
     WorkspaceScrollbar {
         grab_row_offset: u16,
     },
